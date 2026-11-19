@@ -111,6 +111,14 @@ impl Request {
         self.parsed.get_or_init(|| parse_request_head(&self.raw))
     }
 
+    /// Decoded query parameters of the request URL.
+    pub fn query_pairs(&self) -> Vec<(String, String)> {
+        self.url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         let lname = name.to_ascii_lowercase();
         self.parsed()
@@ -181,6 +189,17 @@ impl Response {
             .iter()
             .find(|h| h.name == lname)
             .map(|h| h.value.as_str())
+    }
+
+    /// All values for a (possibly repeated) header, in order — Set-Cookie etc.
+    pub fn headers_all(&self, name: &str) -> Vec<&str> {
+        let lname = name.to_ascii_lowercase();
+        self.parsed()
+            .headers
+            .iter()
+            .filter(|h| h.name == lname)
+            .map(|h| h.value.as_str())
+            .collect()
     }
 
     pub fn body(&self) -> &[u8] {

@@ -92,6 +92,8 @@ pub struct ExecutionConfig {
     pub crawl_time_limit: Option<Duration>,
     /// Maximum crawl depth.
     pub crawl_max_depth: usize,
+    /// Maximum distinct pages fetched per scan.
+    pub crawl_max_pages: usize,
 }
 
 impl Default for ExecutionConfig {
@@ -108,6 +110,7 @@ impl Default for ExecutionConfig {
             request_timeout: Duration::from_secs(20),
             crawl_time_limit: Some(Duration::from_secs(600)),
             crawl_max_depth: 5,
+            crawl_max_pages: 100,
         }
     }
 }

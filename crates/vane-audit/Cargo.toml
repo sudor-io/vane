@@ -1,0 +1,21 @@
+[package]
+name = "vane-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Audit runner for the vane VA engine"
+
+[dependencies]
+vane-core = { workspace = true }
+vane-http = { workspace = true }
+vane-checks = { path = "../vane-checks" }
+vane-crawl = { path = "../vane-crawl" }
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+anyhow = { workspace = true }
+url = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }

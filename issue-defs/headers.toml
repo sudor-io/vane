@@ -1,0 +1,111 @@
+# Header & transport hygiene issue definitions (passive group D).
+
+[[def]]
+id = 2098441
+slug = "csp-not-enforced"
+name = "Content security policy not enforced"
+typical_severity = "info"
+cwe = []
+phase = "P1"
+summary = "The response does not carry a Content-Security-Policy header, so the browser applies no restriction on where scripts, styles, or connections may originate. A missing CSP removes a containment layer that limits the impact of cross-site scripting and content injection flaws."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy"]
+
+[[def]]
+id = 2098438
+slug = "csp-malformed-syntax"
+name = "Content security policy malformed"
+typical_severity = "info"
+cwe = []
+phase = "P1"
+summary = "The Content-Security-Policy header could not be parsed into valid directives. Browsers ignore directives they cannot understand, so parts of the intended policy may silently provide no protection."
+references = ["https://www.w3.org/TR/CSP2/#parsing"]
+
+[[def]]
+id = 2098436
+slug = "csp-untrusted-script"
+name = "CSP allows untrusted script execution"
+typical_severity = "info"
+cwe = ["CWE-79"]
+phase = "P1"
+summary = "The script-src (or default-src) policy contains unsafe-inline, unsafe-eval, or wildcard sources such as *. These constructs allow injected markup to execute script, substantially weakening the policy's protection against cross-site scripting."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy/script-src"]
+
+[[def]]
+id = 2098437
+slug = "csp-untrusted-style"
+name = "CSP allows untrusted style execution"
+typical_severity = "info"
+cwe = ["CWE-116"]
+phase = "P1"
+summary = "The style-src (or default-src) policy contains unsafe-inline or wildcard sources, allowing injected markup to apply arbitrary styling, which enables interface redressing attacks such as data exfiltration via attribute selectors."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy/style-src"]
+
+[[def]]
+id = 2098435
+slug = "csp-allowlisted-scripts"
+name = "CSP allowlisted script resources"
+typical_severity = "info"
+cwe = ["CWE-79"]
+phase = "P1"
+summary = "The script-src policy whitelists broad external origins (for example entire domains or open CDNs). If any allowlisted origin hosts JSONP endpoints or user-controlled content, script execution can still be reached despite the policy."
+references = ["https://research.google/pubs/pub45530/"]
+
+[[def]]
+id = 5245360
+slug = "xss-filter-disabled"
+name = "Browser XSS filter disabled"
+typical_severity = "info"
+cwe = ["CWE-16"]
+phase = "P1"
+summary = "The response sets X-XSS-Protection to 0, disabling the legacy browser cross-site scripting auditor. The header is obsolete in modern browsers; where it still applies, disabling it removes a minor reflected-XSS mitigation."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-XSS-Protection"]
+
+[[def]]
+id = 16777984
+slug = "hsts-not-enforced"
+name = "Strict transport security not enforced"
+typical_severity = "low"
+cwe = ["CWE-523"]
+phase = "P1"
+summary = "The HTTPS response does not set the Strict-Transport-Security header, allowing an active network attacker to downgrade initial or repeat visits to plain HTTP."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Strict-Transport-Security"]
+
+[[def]]
+id = 8389888
+slug = "content-type-missing"
+name = "Content type is not specified"
+typical_severity = "info"
+cwe = ["CWE-16"]
+phase = "P1"
+summary = "The response omits a Content-Type header. Browsers may then sniff the payload and interpret it as a different type than intended, which can turn uploaded or reflected content into script execution."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Content-Type-Options"]
+
+[[def]]
+id = 8389632
+slug = "content-type-incorrect"
+name = "Content type incorrectly stated"
+typical_severity = "low"
+cwe = ["CWE-436"]
+phase = "P1"
+summary = "The stated Content-Type does not match the response body's actual structure. The mismatch invites differential interpretation between browser and intermediary software."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type"]
+
+[[def]]
+id = 7340288
+slug = "cacheable-response"
+name = "Cacheable response with sensitive content"
+typical_severity = "info"
+cwe = ["CWE-524"]
+phase = "P1"
+summary = "The response is delivered over HTTPS with no Cache-Control: no-store (or equivalent), so shared or on-disk caches may retain its content beyond the session."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control"]
+
+[[def]]
+id = 16777728
+slug = "unencrypted-communications"
+name = "Unencrypted communications"
+typical_severity = "low"
+cwe = ["CWE-326"]
+phase = "P1"
+summary = "The site is reachable over plain HTTP. Content and credentials traveling on this channel are observable and modifiable by a network attacker."
+references = ["https://developer.mozilla.org/en-US/docs/Web/Security"]

@@ -21,3 +21,10 @@ toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+vane-audit = { path = "../vane-audit" }
+vane-report = { path = "../vane-report" }
+vane-crawl = { path = "../vane-crawl" }
+vane-checks = { path = "../vane-checks" }
+tokio-util = { version = "0.7", features = ["rt"] }
+serde_json = "1"
+url = { workspace = true }

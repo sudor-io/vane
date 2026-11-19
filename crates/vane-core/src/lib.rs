@@ -4,6 +4,7 @@
 //! scan configuration, the audit phase ladder, insertion points, findings,
 //! and task models. Async and network concerns live in `vane-http`/`vane-audit`.
 
+pub mod check;
 pub mod config;
 pub mod http;
 pub mod insertion;
@@ -11,6 +12,7 @@ pub mod issue;
 pub mod phase;
 pub mod task;
 
+pub use check::{Catalog, Check, CheckContext, IssueDef};
 pub use config::{
     ExecutionConfig, FailureBudgetConfig, InsertionPointConfig, RedirectPolicy, ScanConfig,
     SelectionConfig,

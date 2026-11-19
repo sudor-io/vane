@@ -1,0 +1,31 @@
+# Cookie hygiene issue definitions (passive group D).
+
+[[def]]
+id = 5244416
+slug = "cookie-no-httponly"
+name = "Cookie without HttpOnly flag"
+typical_severity = "low"
+cwe = ["CWE-16"]
+phase = "P1"
+summary = "A cookie is set without the HttpOnly attribute, keeping it readable from JavaScript. Any cross-site scripting flaw then exposes the cookie value directly."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie"]
+
+[[def]]
+id = 5243392
+slug = "cookie-no-secure"
+name = "Cookie without Secure flag"
+typical_severity = "medium"
+cwe = ["CWE-614"]
+phase = "P1"
+summary = "A cookie is set without the Secure attribute, so the browser may transmit it over unencrypted HTTP where a network attacker can capture it."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie"]
+
+[[def]]
+id = 5243648
+slug = "cookie-parent-domain"
+name = "Cookie scoped to parent domain"
+typical_severity = "low"
+cwe = ["CWE-16"]
+phase = "P1"
+summary = "The cookie's Domain attribute widens its scope beyond the issuing host, exposing it to every sibling subdomain and broadening the impact of any compromise on those hosts."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie"]

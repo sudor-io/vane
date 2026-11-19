@@ -1,0 +1,18 @@
+[package]
+name = "vane-crawl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Crawler and site-map for the vane VA engine"
+
+[dependencies]
+vane-core = { workspace = true }
+vane-http = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+scraper = "0.20"
+url = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }

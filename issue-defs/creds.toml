@@ -1,0 +1,51 @@
+# Credential and session hygiene issue definitions (passive group D).
+
+[[def]]
+id = 5244672
+slug = "session-token-in-url"
+name = "Session token in URL"
+typical_severity = "medium"
+cwe = ["CWE-200", "CWE-384", "CWE-598"]
+phase = "P1"
+summary = "A query parameter appears to carry a session identifier. Tokens in URLs leak into Referer headers, browser history, proxy logs, and analytics pipelines."
+references = ["https://owasp.org/www-community/attacks/Session_fixation"]
+
+[[def]]
+id = 5244928
+slug = "password-autocomplete"
+name = "Password field with autocomplete enabled"
+typical_severity = "low"
+cwe = ["CWE-200"]
+phase = "P1"
+summary = "A password input explicitly opts in to autocomplete, causing conforming browsers to persist the credential in local storage where other local users or malware may recover it."
+references = ["https://developer.mozilla.org/en-US/docs/Web/Security/Securing_your_site/Turning_off_form_autocompletion"]
+
+[[def]]
+id = 4195328
+slug = "password-in-url"
+name = "Password returned in URL query string"
+typical_severity = "low"
+cwe = ["CWE-598"]
+phase = "P1"
+summary = "A query parameter name suggests a password is transmitted in the URL. URLs are recorded in histories, logs, and Referer headers, persisting the secret well beyond the request."
+references = ["https://owasp.org/www-community/vulnerabilities/Information_exposure_through_query_strings_in_url"]
+
+[[def]]
+id = 7340544
+slug = "b64-param"
+name = "Base64-encoded data in parameter"
+typical_severity = "info"
+cwe = ["CWE-311"]
+phase = "P1"
+summary = "A parameter carries base64-looking data. Encoding is routinely mistaken for protection; decoded values may reveal internal identifiers or unencrypted sensitive data."
+references = ["https://owasp.org/www-community/attacks/Insecure_Direct_Object_References"]
+
+[[def]]
+id = 2098944
+slug = "csrf-missing-token"
+name = "Cross-site request forgery"
+typical_severity = "medium"
+cwe = ["CWE-352"]
+phase = "P1"
+summary = "A state-changing form carries no anti-CSRF token or equivalent challenge, so an attacker-crafted page can submit it using the victim's ambient credentials."
+references = ["https://owasp.org/www-community/attacks/csrf"]

@@ -43,13 +43,16 @@ enum Commands {
         /// Path to a preset TOML (defaults to built-in light profile).
         preset: Option<String>,
     },
-    /// Scan a URL (Phase 1: crawl + passive checks — scaffold).
+    /// Scan a URL: crawl + passive checks → HTML/JSON report.
     Scan {
         /// Start URL.
         url: String,
         /// Preset TOML path.
         #[arg(long)]
         preset: Option<String>,
+        /// Report output base path (writes <base>.html and <base>.json).
+        #[arg(long, default_value = "vane-report")]
+        out: String,
     },
 }
 
@@ -179,11 +182,49 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Scan {
-            url: _url,
-            preset: _preset,
-        } => {
-            anyhow::bail!("scan lands in Phase 1 (crawl + passive checks). `vane send` and `vane phases` are live.")
+        Commands::Scan { url, preset, out } => {
+            let target: url::Url = url.parse().context("parsing start URL")?;
+            let cfg = match preset {
+                Some(p) => {
+                    let text =
+                        std::fs::read_to_string(&p).with_context(|| format!("reading {p}"))?;
+                    ScanConfig::from_toml_str(&text)?
+                }
+                None => ScanConfig::default(),
+            };
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let output = vane_audit::run_passive_scan(target, cfg, cancel, |msg| {
+                eprintln!("· {msg}");
+            })
+            .await?;
+
+            let html_path = format!("{out}.html");
+            let json_path = format!("{out}.json");
+            std::fs::write(
+                &html_path,
+                vane_report::html(&output.target, &output.findings),
+            )
+            .with_context(|| format!("writing {html_path}"))?;
+            std::fs::write(
+                &json_path,
+                serde_json::to_string_pretty(&vane_report::json(&output.target, &output.findings))
+                    .unwrap(),
+            )
+            .with_context(|| format!("writing {json_path}"))?;
+
+            println!(
+                "vane scan: {} pages, {} findings",
+                output.sitemap.pages.len(),
+                output.findings.len()
+            );
+            for (sev, n) in vane_report::severity_counts(&output.findings) {
+                println!("  {sev}: {n}");
+            }
+            for f in &output.findings {
+                println!("  [{}] {} — {}", f.severity.as_str(), f.name, f.url);
+            }
+            println!("reports: {html_path}, {json_path}");
+            Ok(())
         }
     }
 }
