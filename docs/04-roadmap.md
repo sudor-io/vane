@@ -21,7 +21,7 @@ assume solo dev, part-time; treat as relative sizing, not dates.
 → `200 OK`, `— status 200 | server 3.3ms | total 3.4ms`; `vane phases presets/tiers/*.toml`
 → correct passive/A1–A2/A1–A5 activation ladder.
 
-## Phase 1 — Passive engine (first real findings)
+## Phase 1 — Passive engine (first real findings) — ✅ DONE
 
 **Goal:** crawl-lite + passive checks produce an HTML report.
 
