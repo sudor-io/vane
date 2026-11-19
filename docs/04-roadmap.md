@@ -3,19 +3,23 @@
 Phased build plan. Each phase ends in a working, demoable artifact. Estimates
 assume solo dev, part-time; treat as relative sizing, not dates.
 
-## Phase 0 — Foundation (the skeleton runs)
+## Phase 0 — Foundation (the skeleton runs) — ✅ DONE (commit 42c5277)
 
 **Goal:** workspace compiles; a hardcoded request flows through the stack end-to-end.
 
-- [ ] Cargo workspace, crate skeleton per `02-architecture.md`
-- [ ] `va-core`: `Request`/`Response` bytes+parsed views, `Scope`, config structs,
+- [x] Cargo workspace, crate skeleton per `02-architecture.md`
+- [x] `vane-core`: `Request`/`Response` bytes+parsed views, `Scope`, config structs,
       `Phase` enum with gating, `Finding` model, severity/confidence types
-- [ ] `va-http`: hyper client wrapper — send, redirect policy, timeouts, per-host
+- [x] `vane-http`: hyper client wrapper — send, redirect policy, timeouts, per-host
       semaphore, global rate limit, traffic log (in-memory first)
-- [ ] `va-cli`: `va scan --preset light.toml URL` scaffold with tracing + progress
-- [ ] CI: fmt, clippy, test, cargo-deny licenses
+- [x] `vane-cli`: `vane send` (raw request → response with timings) and
+      `vane phases` (tier-ladder introspection per preset) — 20 tests, fmt+clippy clean
+- [ ] CI pipeline file — deferred until the repo has a remote; local toolchain
+      (rustup stable 1.100) runs fmt/clippy/test green
 
-**Exit demo:** `va send examples/req.txt` → response printed with timings.
+**Exit demo (verified):** `vane send /tmp/local-req.txt --url http://127.0.0.1:8472/`
+→ `200 OK`, `— status 200 | server 3.3ms | total 3.4ms`; `vane phases presets/tiers/*.toml`
+→ correct passive/A1–A2/A1–A5 activation ladder.
 
 ## Phase 1 — Passive engine (first real findings)
 
