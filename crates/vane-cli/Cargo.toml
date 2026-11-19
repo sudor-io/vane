@@ -1,0 +1,23 @@
+[package]
+name = "vane-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "vane VA engine command-line interface"
+
+[[bin]]
+name = "vane"
+path = "src/main.rs"
+
+[dependencies]
+vane-core = { workspace = true }
+vane-http = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }

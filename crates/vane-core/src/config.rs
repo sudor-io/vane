@@ -1,0 +1,344 @@
+//! Layered scan configuration.
+//!
+//! Two axes, mirroring the researched design:
+//! - **selection** (`SelectionConfig`): what runs — the tier flags that gate phases.
+//! - **execution** (`ExecutionConfig`): how it runs — speed, accuracy, redirects,
+//!   throttling, failure budgets, insertion-point derivation knobs.
+//!
+//! Configs merge layeredly (defaults ⊕ preset ⊕ user): every field is
+//! `#[serde(default)]`, so presets are thin diffs.
+
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[derive(Default)]
+pub struct ScanConfig {
+    pub selection: SelectionConfig,
+    pub execution: ExecutionConfig,
+    pub insertion_points: InsertionPointConfig,
+    pub failure_budget: FailureBudgetConfig,
+}
+
+/// Selection axis: the tier ladder flags.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SelectionConfig {
+    pub passive: bool,
+    pub light_active: bool,
+    pub medium_active: bool,
+    pub intrusive_active: bool,
+    /// Explicitly selected issue categories (overrides tier flags when non-empty).
+    pub selected_issues: Vec<String>,
+}
+
+impl Default for SelectionConfig {
+    fn default() -> Self {
+        // Defaults mirror a sane "light" profile.
+        Self {
+            passive: true,
+            light_active: true,
+            medium_active: false,
+            intrusive_active: false,
+            selected_issues: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Speed {
+    Fast,
+    Normal,
+    Thorough,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accuracy {
+    MinimiseFalsePositives,
+    Balanced,
+    MinimiseFalseNegatives,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RedirectPolicy {
+    Never,
+    Follow,
+    /// Follow redirects but audit the pre-redirect response only.
+    AuditOnlyFirst,
+}
+
+/// Execution axis: how the audit runs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ExecutionConfig {
+    pub speed: Speed,
+    pub accuracy: Accuracy,
+    pub redirect: RedirectPolicy,
+    pub skip_ineffective_checks: bool,
+    pub javascript_analysis: bool,
+    /// Concurrent audit items in flight.
+    pub parallelism: usize,
+    /// Global request rate cap (requests per second), None = uncapped.
+    pub max_requests_per_second: Option<f64>,
+    /// Per-host concurrent request cap.
+    pub per_host_concurrency: usize,
+    /// Per-request timeout.
+    pub request_timeout: Duration,
+    /// Crawl wall-clock cap.
+    pub crawl_time_limit: Option<Duration>,
+    /// Maximum crawl depth.
+    pub crawl_max_depth: usize,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self {
+            speed: Speed::Normal,
+            accuracy: Accuracy::Balanced,
+            redirect: RedirectPolicy::Follow,
+            skip_ineffective_checks: true,
+            javascript_analysis: true,
+            parallelism: 4,
+            max_requests_per_second: Some(10.0),
+            per_host_concurrency: 2,
+            request_timeout: Duration::from_secs(20),
+            crawl_time_limit: Some(Duration::from_secs(600)),
+            crawl_max_depth: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct InsertionPointConfig {
+    pub max_per_request: usize,
+    pub kinds: Vec<String>,
+    /// "Quick scan" subset used at low coverage: kinds to keep first.
+    pub quick_kinds: Vec<String>,
+    pub use_nested: bool,
+    pub use_location_swapping: bool,
+    /// Parameter names to skip entirely.
+    pub skip_parameters: Vec<String>,
+}
+
+impl Default for InsertionPointConfig {
+    fn default() -> Self {
+        Self {
+            max_per_request: 120,
+            kinds: vec![
+                "param_url",
+                "param_body",
+                "param_cookie",
+                "param_json",
+                "header",
+                "entire_body",
+                "url_path_filename",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            quick_kinds: vec!["param_url".into(), "param_body".into()],
+            use_nested: false,
+            use_location_swapping: false,
+            skip_parameters: Vec::new(),
+        }
+    }
+}
+
+/// Per-item failure budget (consecutive failures → skip IP → fail item).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FailureBudgetConfig {
+    pub skip_insertion_point_after: u32,
+    pub fail_item_after: u32,
+}
+
+impl Default for FailureBudgetConfig {
+    fn default() -> Self {
+        Self {
+            skip_insertion_point_after: 2,
+            fail_item_after: 2,
+        }
+    }
+}
+
+impl ScanConfig {
+    /// Layered merge: `self` is the base; `overlay` fields override when they
+    /// differ from serde defaults of their own type (i.e. presets are diffs
+    /// expressed as sparse TOML; absent keys fall through).
+    pub fn overlay(&self, overlay: &ScanConfig) -> ScanConfig {
+        // Field-wise overlay for bools/options; for plain values, overlay wins
+        // when the overlay was explicitly authored. We approximate "explicit"
+        // by overlay differing from its own Default.
+        let od = ScanConfig::default();
+        let mut out = self.clone();
+        macro_rules! pick {
+            ($field:expr, $oval:expr, $odef:expr) => {
+                if $oval != $odef {
+                    $field = $oval.clone();
+                }
+            };
+        }
+        let s = &overlay.selection;
+        let sd = &od.selection;
+        pick!(out.selection.passive, s.passive, sd.passive);
+        pick!(out.selection.light_active, s.light_active, sd.light_active);
+        pick!(
+            out.selection.medium_active,
+            s.medium_active,
+            sd.medium_active
+        );
+        pick!(
+            out.selection.intrusive_active,
+            s.intrusive_active,
+            sd.intrusive_active
+        );
+        if !s.selected_issues.is_empty() {
+            out.selection.selected_issues = s.selected_issues.clone();
+        }
+
+        let e = &overlay.execution;
+        let ed = &od.execution;
+        pick!(out.execution.speed, e.speed, ed.speed);
+        pick!(out.execution.accuracy, e.accuracy, ed.accuracy);
+        pick!(out.execution.redirect, e.redirect, ed.redirect);
+        pick!(
+            out.execution.skip_ineffective_checks,
+            e.skip_ineffective_checks,
+            ed.skip_ineffective_checks
+        );
+        pick!(
+            out.execution.javascript_analysis,
+            e.javascript_analysis,
+            ed.javascript_analysis
+        );
+        if e.parallelism != ed.parallelism {
+            out.execution.parallelism = e.parallelism;
+        }
+        if e.max_requests_per_second != ed.max_requests_per_second {
+            out.execution.max_requests_per_second = e.max_requests_per_second;
+        }
+        if e.per_host_concurrency != ed.per_host_concurrency {
+            out.execution.per_host_concurrency = e.per_host_concurrency;
+        }
+        if e.request_timeout != ed.request_timeout {
+            out.execution.request_timeout = e.request_timeout;
+        }
+        if e.crawl_time_limit != ed.crawl_time_limit {
+            out.execution.crawl_time_limit = e.crawl_time_limit;
+        }
+        if e.crawl_max_depth != ed.crawl_max_depth {
+            out.execution.crawl_max_depth = e.crawl_max_depth;
+        }
+
+        let ip = &overlay.insertion_points;
+        let ipd = &od.insertion_points;
+        if ip.max_per_request != ipd.max_per_request {
+            out.insertion_points.max_per_request = ip.max_per_request;
+        }
+        if !ip.kinds.is_empty() {
+            out.insertion_points.kinds = ip.kinds.clone();
+        }
+        if !ip.quick_kinds.is_empty() {
+            out.insertion_points.quick_kinds = ip.quick_kinds.clone();
+        }
+        pick!(
+            out.insertion_points.use_nested,
+            ip.use_nested,
+            ipd.use_nested
+        );
+        pick!(
+            out.insertion_points.use_location_swapping,
+            ip.use_location_swapping,
+            ipd.use_location_swapping
+        );
+        if !ip.skip_parameters.is_empty() {
+            out.insertion_points.skip_parameters = ip.skip_parameters.clone();
+        }
+
+        let f = &overlay.failure_budget;
+        let fd = &od.failure_budget;
+        if f.skip_insertion_point_after != fd.skip_insertion_point_after {
+            out.failure_budget.skip_insertion_point_after = f.skip_insertion_point_after;
+        }
+        if f.fail_item_after != fd.fail_item_after {
+            out.failure_budget.fail_item_after = f.fail_item_after;
+        }
+        out
+    }
+
+    pub fn from_toml_str(s: &str) -> Result<Self, toml::de::Error> {
+        // toml is re-exported via serde only; caller-facing parse helper
+        toml::from_str(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_light_profile() {
+        let c = ScanConfig::default();
+        assert!(c.selection.passive && c.selection.light_active);
+        assert!(!c.selection.medium_active && !c.selection.intrusive_active);
+    }
+
+    #[test]
+    fn overlay_merges_sparse_presets() {
+        let base = ScanConfig::default();
+        let preset = ScanConfig {
+            selection: SelectionConfig {
+                medium_active: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = base.overlay(&preset);
+        assert!(merged.selection.medium_active, "overlay flips medium");
+        assert_eq!(
+            merged.selection.passive, base.selection.passive,
+            "untouched fields survive"
+        );
+        assert_eq!(merged.execution.parallelism, base.execution.parallelism);
+    }
+
+    #[test]
+    fn overlay_of_intrusive_tier() {
+        let preset = ScanConfig {
+            selection: SelectionConfig {
+                passive: true,
+                light_active: true,
+                medium_active: true,
+                intrusive_active: true,
+                selected_issues: vec![],
+            },
+            ..Default::default()
+        };
+        let merged = ScanConfig::default().overlay(&preset);
+        assert!(merged.selection.intrusive_active);
+    }
+
+    #[test]
+    fn parse_toml_preset() {
+        let toml = r#"
+[selection]
+passive = true
+light_active = false
+medium_active = true
+
+[execution]
+parallelism = 8
+"#;
+        let c = ScanConfig::from_toml_str(toml).unwrap();
+        assert!(c.selection.medium_active);
+        assert!(!c.selection.light_active);
+        assert_eq!(c.execution.parallelism, 8);
+        // untouched defaults survive
+        assert_eq!(c.execution.per_host_concurrency, 2);
+    }
+}

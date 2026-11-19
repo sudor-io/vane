@@ -1,0 +1,13 @@
+[package]
+name = "vane-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure domain types for the vane VA engine"
+
+[dependencies]
+bytes = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+url = { workspace = true }

@@ -1,0 +1,6 @@
+# Tier preset: adds medium active phases (A3/A4).
+[selection]
+passive = true
+light_active = true
+medium_active = true
+intrusive_active = false

@@ -1,0 +1,6 @@
+# Tier preset: passive checks only (no outbound audit traffic).
+[selection]
+passive = true
+light_active = false
+medium_active = false
+intrusive_active = false

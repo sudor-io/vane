@@ -1,0 +1,10 @@
+# Tier preset: full ladder including A5 (smuggling/desync-class probes).
+[selection]
+passive = true
+light_active = true
+medium_active = true
+intrusive_active = true
+
+[execution]
+speed = "thorough"
+accuracy = "minimise_false_negatives"

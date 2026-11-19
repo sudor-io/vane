@@ -1,0 +1,6 @@
+# Tier preset: passive + light active (A1/A2). Default profile.
+[selection]
+passive = true
+light_active = true
+medium_active = false
+intrusive_active = false

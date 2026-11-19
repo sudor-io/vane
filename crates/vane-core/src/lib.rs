@@ -1,0 +1,24 @@
+//! vane-core — pure domain types for the vane VA engine.
+//!
+//! Everything here is I/O-free and deterministic: HTTP message views,
+//! scan configuration, the audit phase ladder, insertion points, findings,
+//! and task models. Async and network concerns live in `vane-http`/`vane-audit`.
+
+pub mod config;
+pub mod http;
+pub mod insertion;
+pub mod issue;
+pub mod phase;
+pub mod task;
+
+pub use config::{
+    ExecutionConfig, FailureBudgetConfig, InsertionPointConfig, RedirectPolicy, ScanConfig,
+    SelectionConfig,
+};
+pub use http::{
+    HttpExchange, HttpHeader, ParsedRequest, ParsedResponse, Request, Response, ResponseMeta,
+};
+pub use insertion::{InsertionKind, InsertionPoint};
+pub use issue::{Confidence, ConsolidationAction, Finding, FindingFingerprint, Severity};
+pub use phase::Phase;
+pub use task::{AuditItem, AuditTask, CheckScope, TaskId, WorkUnit};

@@ -1,0 +1,97 @@
+# VA Engine — Roadmap
+
+Phased build plan. Each phase ends in a working, demoable artifact. Estimates
+assume solo dev, part-time; treat as relative sizing, not dates.
+
+## Phase 0 — Foundation (the skeleton runs)
+
+**Goal:** workspace compiles; a hardcoded request flows through the stack end-to-end.
+
+- [ ] Cargo workspace, crate skeleton per `02-architecture.md`
+- [ ] `va-core`: `Request`/`Response` bytes+parsed views, `Scope`, config structs,
+      `Phase` enum with gating, `Finding` model, severity/confidence types
+- [ ] `va-http`: hyper client wrapper — send, redirect policy, timeouts, per-host
+      semaphore, global rate limit, traffic log (in-memory first)
+- [ ] `va-cli`: `va scan --preset light.toml URL` scaffold with tracing + progress
+- [ ] CI: fmt, clippy, test, cargo-deny licenses
+
+**Exit demo:** `va send examples/req.txt` → response printed with timings.
+
+## Phase 1 — Passive engine (first real findings)
+
+**Goal:** crawl-lite + passive checks produce an HTML report.
+
+- [ ] `va-crawl`: robots/sitemap/HTML link extraction; depth/time-capped frontier; site map store
+- [ ] `va-checks`: Group D passive corpus (~20: CSP family, cookies, HSTS, TLS,
+      content-type, password hygiene, session-in-URL)
+- [ ] `issue-defs`: catalog data crate + loader; first ~40 definitions (our own text)
+- [ ] `va-report`: HTML (evidence inline) + JSON
+- [ ] Runner: P-phase pipeline, progress, cancellation token
+- [ ] Mock-target test suite v1 (axum fixtures for every check)
+
+**Exit demo:** scan a test site → HTML report with evidence-backed passive findings.
+
+## Phase 2 — Active audit MVP (the tier ladder works)
+
+**Goal:** light/medium/intrusive presets change behavior end-to-end.
+
+- [ ] Insertion-point derivation: 8 core kinds + caps + quick-scan subset (pure fn + proptests)
+- [ ] `AuditItem`/work-unit model; `CheckScope` fan-out; failure budgets
+- [ ] Reflection engine: context-aware reflection + sink classification
+- [ ] First active checks: reflected XSS, SQLi error+boolean, path traversal,
+      open redirect, JWT family
+- [ ] Tier presets (TOML) + activation-matrix test (preset → expected phase×check set)
+- [ ] Time-based detection helper (baseline sampling)
+
+**Exit demo:** DVWA-style target: light preset finds X, intrusive finds Y; matrix test green.
+
+## Phase 3 — OAST + blind detection
+
+**Goal:** out-of-band findings correlate and carry evidence.
+
+- [ ] `va-oast`: payload minting with metadata binding; hickory DNS catch-all +
+      HTTP catch-all (self-hosted); poller; correlator
+- [ ] Blind checks: SSRF-oast, blind XXE, blind cmdi, log4shell-style probe
+- [ ] `Finding.oast` evidence rendering in report
+- [ ] Opt: Interactsh-client adapter (use external server in CI without infra)
+
+**Exit demo:** DNS callback on vulnerable endpoint appears as HIGH finding with interaction evidence.
+
+## Phase 4 — Depth & breadth (toward v0.9)
+
+- [ ] Stored XSS/second-order registry (revisit mechanism)
+- [ ] Template/code-injection breadth (SSTI engines, EL, language RCEs)
+- [ ] HTTP smuggling/desync probes (A5)
+- [ ] Nested insertion points + location swapping
+- [ ] Session profiles (login macro, re-auth), cookie jar per task
+- [ ] `va-store`: SQLite persistence, task checkpoints, resume
+- [ ] Fuzzer subcommand (`va fuzz`, positions from insertion points, Nuclei-style matchers)
+- [ ] Consolidation/dedup + finding fingerprints + delta scans
+
+## Phase 5 — v1.0 (product surface)
+
+- [ ] `va-dsl`: YAML check schema + interpreter (BCheck-inspired: given/send/report + oast)
+- [ ] SARIF output; `--fail-on severity` CI mode; Docker image
+- [ ] MCP server adapter (rmcp): tasks/issues/OAST/tools control plane
+- [ ] Docs site; preset registry; first external users
+
+## Phase 6+ — differentiation
+
+- WASM check sandbox; distributed queue mode; headless DOM analysis;
+  agent-driven orchestration (subtask spawning); sequencer-class token analysis.
+
+## Risk register (top 5)
+
+| Risk | Mitigation |
+|---|---|
+| False positives erode trust | confidence axes + evidence-first findings from day 1; golden tests pin behavior |
+| Insertion-point derivation complexity | pure function + exhaustive proptests before any check depends on it |
+| OAST infra burden at dev time | Interactsh adapter until self-hosted lands; metadata model fixed early |
+| Check-corpus scale (190 defs) | catalog-as-data; checks grouped by machinery; community DSL later |
+| Scope creep toward Burp parity | feature map priorities are law; every PR cites a feature-map row |
+
+## Definition of done (v1.0)
+
+Single binary + Docker; crawl→audit→OAST→report on 3 canonical test targets
+(DVWA, juice-shop, mock suite) with documented detection matrix; resumable scans;
+SARIF + HTML outputs; DSL authoring guide; MCP surface; ≥60 checks across P/A tiers.
