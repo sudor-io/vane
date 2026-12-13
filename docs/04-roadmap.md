@@ -63,17 +63,30 @@ XSS (`2097920`), SQLi (`1049088`), traversal (`1049344`), open redirect
 `name`); passive-only preset produces zero active findings; intrusive
 activates all five checks. 63 tests green, fmt+clippy clean.
 
-## Phase 3 — OAST + blind detection
+## Phase 3 — OAST + blind detection — ✅ DONE
 
 **Goal:** out-of-band findings correlate and carry evidence.
 
-- [ ] `va-oast`: payload minting with metadata binding; hickory DNS catch-all +
-      HTTP catch-all (self-hosted); poller; correlator
-- [ ] Blind checks: SSRF-oast, blind XXE, blind cmdi, log4shell-style probe
-- [ ] `Finding.oast` evidence rendering in report
-- [ ] Opt: Interactsh-client adapter (use external server in CI without infra)
+- [x] `vane-oast`: payload minting with metadata binding; self-hosted UDP DNS
+      catch-all + TCP HTTP catch-all (hand-rolled wire parsing, no DNS crate in
+      the trust path); poller; correlator
+- [x] Blind checks: `ssrf.oast` (A2), `xxe.oast` (A2), `cmdi.oast` (A3),
+      `log4shell.jndi` (A3) — `vane-checks/src/blind_checks.rs`
+- [x] `Finding.oast` evidence rendering in HTML + JSON reports
+- [x] Late correlation: callbacks arriving after a check's wait window become
+      findings at end of scan (`late_interactions`)
+- [x] `OastConfig` in `ScanConfig`; `medium`/`intrusive` presets enable it;
+      `run_scan_with_oast` lets a caller share a listener
+- [ ] Opt: Interactsh-client adapter (deferred — self-hosted listener works for
+      CI already; the adapter is a portability nicety, not a blocker)
 
-**Exit demo:** DNS callback on vulnerable endpoint appears as HIGH finding with interaction evidence.
+**Exit demo (verified):** fixture target with planted SSRF, blind command
+injection, and a Log4Shell-style JNDI lookup performs **real** HTTP GETs and a
+**real** UDP DNS query against a self-hosted listener; the scan reports
+`3146256`, `1048832`, `3146240` with interaction evidence; blind XXE proven
+separately against a fixture XML parser. 77 tests green (14 new: listener,
+e2e, config, parser), fmt+clippy clean, release build ok. Reproduce with
+`examples/oast-demo/`.
 
 ## Phase 4 — Depth & breadth (toward v0.9)
 
@@ -104,7 +117,7 @@ activates all five checks. 63 tests green, fmt+clippy clean.
 |---|---|
 | False positives erode trust | confidence axes + evidence-first findings from day 1; golden tests pin behavior |
 | Insertion-point derivation complexity | pure function + exhaustive proptests before any check depends on it |
-| OAST infra burden at dev time | Interactsh adapter until self-hosted lands; metadata model fixed early |
+| OAST infra burden at dev time | self-hosted listener shipped in Phase 3; Interactsh adapter remains optional for CI portability |
 | Check-corpus scale (190 defs) | catalog-as-data; checks grouped by machinery; community DSL later |
 | Scope creep toward Burp parity | feature map priorities are law; every PR cites a feature-map row |
 

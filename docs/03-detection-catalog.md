@@ -9,6 +9,14 @@ mappings: `../../burp-va-research/resources/knowledge-base/Issues/`.
 **This catalog is factual reference data** (issue names, severity conventions are
 not copyrightable expression; remediation TEXT must be rewritten in our own words).
 
+> **As-built (Phase 3):** shipped checks so far — passive: 18 (Group D core),
+> active: `xss.reflected`, `sqli.error`, `traversal.file`, `redirect.open`,
+> `jwt.none` (see [`05-active-audit.md`](05-active-audit.md) §4); blind/OAST:
+> `ssrf.oast`, `xxe.oast`, `cmdi.oast`, `log4shell.jndi` (see
+> [`06-oast.md`](06-oast.md) §3). The `check id` column below is the *target
+> corpus*; unfilled ids are roadmap, marked per group. 48 issue definitions
+> shipped in `issue-defs/*.toml`; the full 190 remain the coverage target.
+
 ## Group A — Injection family (reflection/context analysis + error signatures)
 
 Detection machinery: payload canaries → context-aware reflection → sink classification; error-signature DB; OAST for blind cases.
@@ -120,18 +128,27 @@ Detection machinery: payload canaries → context-aware reflection → sink clas
    DOM static analysis, dependency scanning (RetireJS DB).
 4. **P3**: second-order, cache attacks, dynamic DOM (headless), sequencer-class stats.
 
-## Catalog data format (`issue-defs/*.yaml`)
+## Catalog data format (`issue-defs/*.toml`)
 
-```yaml
-id: 1049344            # stable numeric (Burp typeIndex kept for migration familiarity)
-slug: path-traversal
-name: "File path traversal"
-typical_severity: high
-cwe: ["CWE-22"]
-summary: |
-  <our own words — Burp's remediation text is copyrighted, write fresh>
-references:
-  - https://owasp.org/www-community/attacks/Path_Traversal
-detection: traversal.file
-phase: A2
+> **As-built (Phase 3):** the shipped catalog is TOML — `issue-defs/
+> {headers,cookies,creds,cors,active,oast}.toml`, 48 definitions embedded into
+> the binary via `include_str!` and loaded by `vane-checks`' `TomlCatalog`
+> (`crates/vane-checks/src/catalog.rs`). The 5 active defs use real Burp
+> typeIndexes (`2097920` XSS, `1049088` SQLi, `1049344` traversal,
+> `5243136` redirect, `2099457` JWT-none); the 4 blind defs use
+> `3146256` (external HTTP interaction), `1049600` (XXE), `1048832`
+> (OS command injection), `3146240` (external DNS interaction / JNDI).
+> All prose is our own — clean-room. The `detection:` field below remains a
+> plan item (needed once the check DSL lands in Phase 5).
+
+```toml
+[[def]]
+id = 1049344            # stable numeric (Burp typeIndex kept for migration familiarity)
+slug = "file-path-traversal"
+name = "File path traversal"
+typical_severity = "high"
+cwe = ["CWE-22"]
+phase = "A2"
+summary = "..."          # our own words — Burp's remediation text is copyrighted, write fresh
+references = ["https://owasp.org/www-community/attacks/Path_Traversal"]
 ```

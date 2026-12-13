@@ -1,10 +1,76 @@
-# va-engine
+# vane
 
 Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
-clean-room: concepts only, no vendor code.
+clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Planning complete — implementation starts at Phase 0.
+**Status:** Phase 3 complete — passive engine, active audit MVP, and
+out-of-band (OAST) blind detection work end-to-end (77 tests green, clippy
+clean, release build ok). See [docs/04-roadmap.md](docs/04-roadmap.md) for the
+phase history, [docs/05-active-audit.md](docs/05-active-audit.md) for the
+as-built active engine, and [docs/06-oast.md](docs/06-oast.md) for OAST.
+
+## What it does today
+
+- **Crawls** a site (robots/sitemap/HTML links, depth- and page-capped).
+- **Passively audits** every exchange: 18 checks over headers, cookies,
+  content-type, CSP, HSTS, CORS, credentials-in-URL, cache headers…
+- **Actively audits** insertion points (query/body/cookie/JSON params,
+  headers, path filename): reflected XSS with context-aware breakout and
+  execution proof, error-based SQL injection, path traversal, open redirect,
+  JWT `alg=none` — each finding carries the probe request/response as
+  evidence.
+- **Proves blind bugs out-of-band**: a self-hosted OAST listener (UDP DNS +
+  TCP HTTP catch-alls) plus four blind probes — SSRF, blind XXE, blind OS
+  command injection, and Log4Shell-style JNDI lookups. A callback is Certain
+  proof; callbacks that arrive after a check's wait window are correlated at
+  end of scan.
+- **Tier presets** gate everything: `passive` sends no probes at all,
+  `light` runs A1, `medium` adds A2 and OAST, `intrusive` enables the full
+  ladder. The activation matrix is proven by test, not promise.
+- **Reports** HTML (evidence inline, OAST interactions highlighted) and JSON.
+
+## Quickstart
+
+```sh
+cargo build --release
+cargo test
+
+# send a raw request file against a URL (Phase 0 plumbing)
+./target/release/vane send request.txt --url http://127.0.0.1:8000/
+
+# see which phases each preset activates (the tier ladder)
+./target/release/vane phases presets/tiers/*.toml
+
+# OAST demo: a fixture with planted blind bugs, scanned end-to-end
+python3 examples/oast-demo/target.py 18081 &
+./target/release/vane scan http://127.0.0.1:18081/ \
+  --preset examples/oast-demo/preset.toml --out /tmp/oast-report
+```
+
+Run a scan from the library (see `vane-audit` tests for a full worked
+example against a live fixture):
+
+```rust
+let findings = vane_audit::run_passive_scan(seed_url, config).await?;
+```
+
+## Workspace layout
+
+| Crate | Role |
+|---|---|
+| `vane-core` | Domain model: Request/Response byte algebra, insertion points, `Phase` gating, findings, failure budgets, active-check contracts |
+| `vane-http` | Throttled hyper stack: per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line |
+| `vane-crawl` | Frontier + link extraction |
+| `vane-oast` | Self-hosted DNS/HTTP catch-alls, payload minting, poller, correlator |
+| `vane-checks` | Passive + active + blind check corpus, reflection engine, issue catalog |
+| `vane-audit` | The runner: crawl → passive → active fan-out → late OAST correlation → consolidation |
+| `vane-report` | HTML/JSON renderers |
+| `vane-cli` | `vane send`, `vane phases` |
+
+Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
+numeric ids, our own text) and `presets/tiers/*.toml` (passive/light/
+medium/intrusive).
 
 ## Documentation
 
@@ -12,11 +78,13 @@ clean-room: concepts only, no vendor code.
 |---|---|
 | [docs/00-overview.md](docs/00-overview.md) | Vision, principles, scope, success criteria |
 | [docs/01-feature-map.md](docs/01-feature-map.md) | Every subsystem & feature, prioritized (P0–P3) |
-| [docs/02-architecture.md](docs/02-architecture.md) | Crates, data model, traits, pipeline, testing strategy |
-| [docs/03-detection-catalog.md](docs/03-detection-catalog.md) | 190-issue detection catalog + check-id mapping + build order |
+| [docs/02-architecture.md](docs/02-architecture.md) | Crates, data model, trait contracts, pipeline, testing strategy |
+| [docs/03-detection-catalog.md](docs/03-detection-catalog.md) | Detection catalog + check-id mapping + build order |
 | [docs/04-roadmap.md](docs/04-roadmap.md) | Phased build plan with exit demos and risk register |
+| [docs/05-active-audit.md](docs/05-active-audit.md) | **As-built** active-audit engine (Phase 2): insertion-point algebra, contracts, reflection, checks, probe routing, extension guide |
+| [docs/06-oast.md](docs/06-oast.md) | **As-built** OAST & blind detection (Phase 3): listener, payload algebra, blind checks, late correlation, config, extension guide |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:
 `../burp-va-research/` (engine bytecode, API dumps, KB, docs) and
-`../burp-analysis/` (scan-engine crawl, AI stack).
+`../burp-analysis/` (scan-engine + AI-engine extracts).

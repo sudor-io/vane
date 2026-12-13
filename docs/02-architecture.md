@@ -3,6 +3,11 @@
 Workspace layout, data model, trait contracts, and the audit pipeline design.
 Maps every subsystem from the feature map to concrete Rust structure.
 
+> **Read alongside [`05-active-audit.md`](05-active-audit.md)** — that file
+> documents the engine *as built* (Phase 2). This file keeps the full design;
+> sections marked with an "As-built status" note state what exists today vs.
+> what is still planned.
+
 ## 1. Workspace layout
 
 ```
@@ -27,7 +32,7 @@ va-engine/
 │   ├── vane-dsl/           # declarative check schema + interpreter (P2)
 │   ├── vane-store/         # SQLite persistence, blob store, checkpoints (P1)
 │   └── vane-cli/           # clap CLI: scan/crawl/send/decode/diff/report subcommands
-├── issue-defs/           # DATA: catalog YAML/JSON (190+ definitions)
+├── issue-defs/           # DATA: catalog TOML (44 defs shipped; 190 catalogued)
 ├── presets/              # DATA: tier + coverage presets (TOML)
 ├── docs/                 # this documentation
 └── tests/                # integration: mock-target test suite (see §8)
@@ -46,8 +51,10 @@ vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
 
 ```rust
 // ---- HTTP (immutable, bytes-backed, cheap clones) ----
-pub struct Request  { raw: Bytes, parsed: OnceCell<ParsedRequest> }   // headers, path, query, body
-pub struct Response { raw: Bytes, parsed: OnceCell<ParsedResponse>, meta: ResponseMeta /* timings, peer */ }
+// (as-built: std::sync::OnceLock, not OnceCell — parsed views must be
+//  Send+Sync for the boxed active-check futures)
+pub struct Request  { raw: Bytes, parsed: OnceLock<ParsedRequest> }   // headers, path, query, body
+pub struct Response { raw: Bytes, parsed: OnceLock<ParsedResponse>, meta: ResponseMeta /* timings, peer */ }
 pub struct HttpExchange { pub request: Request, pub response: Option<Response>, pub annotations: Annotations }
 
 // ---- Phases (the tier ladder) ----
@@ -102,6 +109,18 @@ pub enum WorkUnit { Host(TaskId, HostId), Request(TaskId, ItemId),
 
 ## 3. Trait contracts
 
+> **As-built status (Phase 2, commit 7e9119f):** the passive/active check and
+> scoped-HTTP contracts are *implemented*, with two deviations from the sketch
+> below — no `#[async_trait]` (plain `Pin<Box<dyn Future>>`), and `AuditHttp`
+> takes no policy argument: the `StackAuditHttp` impl binds throttle/redirect/
+> traffic policy at construction, so checks *cannot* bypass it. Exact
+> signatures: [`05-active-audit.md`](05-active-audit.md) §2 and
+> `crates/vane-core/src/active.rs`. **Phase 3 (as-built):** the `Oast` trait
+> ships in `vane-core/src/oast.rs` with a self-hosted listener in `vane-oast`;
+> `ActiveCheckContext` carries `insertion_points` and `oast: Option<&dyn Oast>`
+> ([`06-oast.md`](06-oast.md)). Consolidation still uses
+> `default_consolidation` on finding fingerprints.
+
 ```rust
 // A check: pure decision logic + I/O through the context
 #[async_trait]
@@ -119,11 +138,12 @@ pub trait HttpStack: Send + Sync {
     async fn send(&self, req: Request, policy: &SendPolicy) -> Result<Response>;
 }
 
-// OAST
-#[async_trait]
+// OAST (as-built — see 06-oast.md)
 pub trait Oast: Send + Sync {
-    fn mint(&self, meta: OastMeta) -> OastPayload;       // binds task/check/ip metadata
-    async fn poll(&self, since: Instant) -> Vec<OastInteraction>;
+    fn mint(&self, spec: OastSpec) -> OastPayload;      // binds issue/url/parameter
+    fn timeout(&self) -> Duration;
+    fn wait_any<'a>(&'a self, ids: &'a [String], timeout: Duration) -> OastWaitFuture<'a>;
+    fn late_interactions(&self) -> Vec<(OastSpec, Vec<OastInteraction>)>;
 }
 
 // Consolidation
@@ -132,6 +152,14 @@ pub enum ConsolidationAction { KeepBoth, KeepNew, KeepExisting, MergeDetails(Str
 ```
 
 ## 4. The audit pipeline (`vane-audit`)
+
+> **As-built status:** `run_scan_with_oast` (and `run_passive_scan`, which
+> delegates to it) implements crawl → passive → active fan-out → late OAST
+> correlation → consolidation today (sequential per phase, `CheckScope`-based
+> fan-out, RefCell failure budgets). The streaming / `for_each_concurrent` /
+> cancellation-token shape below is the Phase 4+ target. Host-scope active
+> checks remain roadmap; OAST is per-request and its callbacks are flushed
+> after the active stage (see `crates/vane-audit/src/lib.rs`).
 
 ```rust
 pub async fn run_audit(task: AuditTask, deps: Deps) -> ScanReport {
