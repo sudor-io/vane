@@ -270,12 +270,22 @@ fn parse_request_head(raw: &[u8]) -> ParsedRequest {
     let head = &text[..head_end];
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split(' ');
-    let method = parts.next().unwrap_or("GET").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
+    // Request line is `METHOD SP request-target SP HTTP-version`. Split at the
+    // first and *last* space: a spliced payload may itself contain spaces, and
+    // the routing layer is responsible for percent-encoding them later. Using
+    // `split(' ')` here would silently truncate the target for such probes.
+    let (method, rest) = match request_line.split_once(' ') {
+        Some((m, r)) => (m, r),
+        None => (request_line, ""),
+    };
+    let target = match rest.rsplit_once(' ') {
+        Some((t, _version)) => t,
+        None => rest,
+    }
+    .to_string();
     let headers = lines.filter_map(HttpHeader::parse).collect();
     ParsedRequest {
-        method,
+        method: method.to_string(),
         target,
         headers,
         head: 0..head_end,
@@ -334,6 +344,19 @@ mod tests {
         // and the identity property: splicing the original bytes back
         let back = spliced.splice(body_start..body_start + 5, b"hello");
         assert_eq!(back.raw(), r.raw());
+    }
+
+    #[test]
+    fn keeps_spaces_inside_the_request_target() {
+        // Spliced payloads can contain spaces; only the first and last spaces
+        // delimit method and version.
+        let raw = "GET /x?q=<script> alert(1) </script> HTTP/1.1\r\nHost: t.test\r\n\r\n";
+        let r = Request::from_raw(
+            "http://t.test/x?q=1".parse().unwrap(),
+            Bytes::from(raw.to_string()),
+        );
+        assert_eq!(r.parsed().method, "GET");
+        assert_eq!(r.parsed().target, "/x?q=<script> alert(1) </script>");
     }
 
     #[test]

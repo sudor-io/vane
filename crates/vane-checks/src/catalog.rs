@@ -15,49 +15,37 @@ pub struct TomlCatalog {
     by_id: HashMap<u32, usize>,
 }
 
+const EMBEDDED_FILES: &[(&str, &str)] = &[
+    (
+        "headers.toml",
+        include_str!("../../../issue-defs/headers.toml"),
+    ),
+    (
+        "cookies.toml",
+        include_str!("../../../issue-defs/cookies.toml"),
+    ),
+    ("creds.toml", include_str!("../../../issue-defs/creds.toml")),
+    ("cors.toml", include_str!("../../../issue-defs/cors.toml")),
+    (
+        "active.toml",
+        include_str!("../../../issue-defs/active.toml"),
+    ),
+    ("oast.toml", include_str!("../../../issue-defs/oast.toml")),
+];
+
 impl TomlCatalog {
     /// Load from embedded repo catalog files.
     pub fn embedded() -> Self {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "headers.toml",
-                include_str!("../../../issue-defs/headers.toml"),
-            ),
-            (
-                "cookies.toml",
-                include_str!("../../../issue-defs/cookies.toml"),
-            ),
-            ("creds.toml", include_str!("../../../issue-defs/creds.toml")),
-            ("cors.toml", include_str!("../../../issue-defs/cors.toml")),
-            (
-                "active.toml",
-                include_str!("../../../issue-defs/active.toml"),
-            ),
-        ];
-        Self::from_sources(FILES.iter().map(|(n, s)| (*n, *s)))
+        Self::from_sources(EMBEDDED_FILES.iter().map(|(n, s)| (*n, *s)))
     }
 
     /// Load from extra (caller-supplied) TOML sources, merged on top of the
     /// embedded catalog. Later definitions with the same id override earlier.
     pub fn with_overrides(extra: &[(&str, &str)]) -> Self {
-        let mut files: Vec<(String, String)> = vec![
-            (
-                "headers.toml".into(),
-                include_str!("../../../issue-defs/headers.toml").into(),
-            ),
-            (
-                "cookies.toml".into(),
-                include_str!("../../../issue-defs/cookies.toml").into(),
-            ),
-            (
-                "creds.toml".into(),
-                include_str!("../../../issue-defs/creds.toml").into(),
-            ),
-            (
-                "cors.toml".into(),
-                include_str!("../../../issue-defs/cors.toml").into(),
-            ),
-        ];
+        let mut files: Vec<(String, String)> = EMBEDDED_FILES
+            .iter()
+            .map(|(n, s)| (n.to_string(), s.to_string()))
+            .collect();
         for (n, s) in extra {
             files.push((n.to_string(), s.to_string()));
         }
@@ -111,14 +99,29 @@ mod tests {
 
     #[test]
     fn every_check_id_resolves_in_catalog() {
+        let catalog = TomlCatalog::embedded();
         for check in crate::checks::all_checks() {
-            let def = TomlCatalog::embedded().lookup(check.issue_def_id());
             assert!(
-                def.is_some(),
-                "check {} references unknown def {}",
+                catalog.lookup(check.issue_def_id()).is_some(),
+                "passive check {} references unknown def {}",
                 check.id(),
                 check.issue_def_id()
             );
         }
+        for check in crate::active_checks::all_active_checks() {
+            assert!(
+                catalog.lookup(check.issue_def_id()).is_some(),
+                "active check {} references unknown def {}",
+                check.id(),
+                check.issue_def_id()
+            );
+        }
+    }
+
+    #[test]
+    fn overrides_keep_the_embedded_catalog() {
+        let c = TomlCatalog::with_overrides(&[]);
+        assert!(c.lookup(2097920).is_some(), "active defs survive");
+        assert!(c.lookup(3146256).is_some(), "oast defs survive");
     }
 }

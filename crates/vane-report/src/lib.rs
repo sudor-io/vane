@@ -69,6 +69,23 @@ pub fn html(target: &str, findings: &[Finding]) -> String {
                 esc(&resp)
             ));
         }
+        let oast = if f.oast.is_empty() {
+            String::new()
+        } else {
+            let items: String = f
+                .oast
+                .iter()
+                .map(|i| {
+                    format!(
+                        "<li><code>{}</code> from {} — {}</li>",
+                        esc(&i.protocol),
+                        esc(&i.remote),
+                        esc(&i.detail)
+                    )
+                })
+                .collect();
+            format!("<div class=\"oast\"><b>Out-of-band evidence:</b><ul>{items}</ul></div>")
+        };
         let cwe = if f.cwe.is_empty() {
             String::new()
         } else {
@@ -83,6 +100,7 @@ pub fn html(target: &str, findings: &[Finding]) -> String {
 <p class="url">{}</p>
 <p>{}</p>
 <p class="remediation"><b>Guidance:</b> {}</p>
+{oast}
 {evidence}
 </section>"#,
             esc(&f.name),
@@ -111,6 +129,8 @@ h1 {{ border-bottom: 2px solid #16213e; padding-bottom: .3rem; }}
 pre {{ background: #f8f9fa; border: 1px solid #e0e0e0; border-radius: 4px; padding: .6rem; overflow-x: auto; font-size: .8rem; white-space: pre-wrap; word-break: break-all; }}
 details {{ margin-top: .4rem; }} summary {{ cursor: pointer; color: #1a73e8; }}
 .remediation {{ color: #333; }}
+.oast {{ background: #fff8e1; border: 1px solid #ffe082; border-radius: 4px; padding: .4rem .8rem; margin: .5rem 0; font-size: .9rem; }}
+.oast ul {{ margin: .3rem 0 0 1rem; padding: 0; }}
 </style></head><body>
 <h1>vane scan report</h1>
 <p><b>Target:</b> {}</p>
@@ -141,6 +161,16 @@ pub struct JsonFinding {
     pub detail: String,
     pub cwe: Vec<String>,
     pub evidence_count: usize,
+    pub oast_count: usize,
+    pub oast: Vec<JsonOast>,
+}
+
+#[derive(serde::Serialize)]
+pub struct JsonOast {
+    pub payload_id: String,
+    pub protocol: String,
+    pub remote: String,
+    pub detail: String,
 }
 
 pub fn json<'a>(target: &'a str, findings: &[Finding]) -> JsonReport<'a> {
@@ -159,6 +189,17 @@ pub fn json<'a>(target: &'a str, findings: &[Finding]) -> JsonReport<'a> {
                 detail: f.detail.clone(),
                 cwe: f.cwe.iter().cloned().collect(),
                 evidence_count: f.evidence.len(),
+                oast_count: f.oast.len(),
+                oast: f
+                    .oast
+                    .iter()
+                    .map(|i| JsonOast {
+                        payload_id: i.payload_id.clone(),
+                        protocol: i.protocol.clone(),
+                        remote: i.remote.clone(),
+                        detail: i.detail.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
     }

@@ -37,12 +37,16 @@ pub enum Confidence {
     Certain,
 }
 
-/// OAST interaction attached as evidence (full type lands in vane-oast).
+/// An out-of-band callback observed by the OAST listener, attached as proof.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OastInteraction {
     pub payload_id: String,
-    pub protocol: String, // "dns" | "http" | "smtp"
+    /// "dns" | "http" | "smtp" | "tcp"
+    pub protocol: String,
+    /// Peer address that made the callback.
     pub remote: String,
+    /// What was requested: query name, HTTP request line, etc.
+    pub detail: String,
     pub at: std::time::SystemTime,
 }
 

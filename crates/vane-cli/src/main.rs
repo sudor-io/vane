@@ -167,6 +167,10 @@ async fn main() -> Result<()> {
                     s.intrusive_active,
                 )
             });
+            println!(
+                "oast: enabled={} zone={} advertised={:?}",
+                cfg.oast.enabled, cfg.oast.zone, cfg.oast.advertised_host
+            );
             println!("active phases:");
             for phase in Phase::enabled_phases(&cfg) {
                 println!(
@@ -220,7 +224,25 @@ async fn main() -> Result<()> {
             for (sev, n) in vane_report::severity_counts(&output.findings) {
                 println!("  {sev}: {n}");
             }
-            for f in &output.findings {
+            let oast_findings: Vec<_> = output
+                .findings
+                .iter()
+                .filter(|f| !f.oast.is_empty())
+                .collect();
+            if !oast_findings.is_empty() {
+                println!("out-of-band confirmations: {}", oast_findings.len());
+                for f in &oast_findings {
+                    let callbacks: Vec<&str> = f.oast.iter().map(|i| i.protocol.as_str()).collect();
+                    println!(
+                        "  [{}] {} — {} (callbacks: {})",
+                        f.severity.as_str(),
+                        f.name,
+                        f.url,
+                        callbacks.join(", ")
+                    );
+                }
+            }
+            for f in output.findings.iter().filter(|f| f.oast.is_empty()) {
                 println!("  [{}] {} — {}", f.severity.as_str(), f.name, f.url);
             }
             println!("reports: {html_path}, {json_path}");

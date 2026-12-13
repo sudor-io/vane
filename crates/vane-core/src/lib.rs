@@ -11,20 +11,24 @@ pub mod derive;
 pub mod http;
 pub mod insertion;
 pub mod issue;
+pub mod oast;
 pub mod phase;
 pub mod task;
 
 pub use active::{ActiveCheck, ActiveCheckContext, AuditHttp};
 pub use check::{Catalog, Check, CheckContext, IssueDef};
 pub use config::{
-    ExecutionConfig, FailureBudgetConfig, InsertionPointConfig, RedirectPolicy, ScanConfig,
-    SelectionConfig,
+    ExecutionConfig, FailureBudgetConfig, InsertionPointConfig, OastConfig, RedirectPolicy,
+    ScanConfig, SelectionConfig,
 };
 pub use derive::derive_insertion_points;
 pub use http::{
     HttpExchange, HttpHeader, ParsedRequest, ParsedResponse, Request, Response, ResponseMeta,
 };
 pub use insertion::{InsertionKind, InsertionPoint};
-pub use issue::{Confidence, ConsolidationAction, Finding, FindingFingerprint, Severity};
+pub use issue::{
+    Confidence, ConsolidationAction, Finding, FindingFingerprint, OastInteraction, Severity,
+};
+pub use oast::{Oast, OastPayload, OastSpec};
 pub use phase::Phase;
 pub use task::{AuditItem, AuditTask, CheckScope, TaskId, WorkUnit};

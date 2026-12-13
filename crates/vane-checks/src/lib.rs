@@ -5,6 +5,7 @@
 //! exchange (Phase 1: passive, `CheckScope::Request`).
 
 pub mod active_checks;
+pub mod blind_checks;
 pub mod catalog;
 pub mod checks;
 pub mod helpers;

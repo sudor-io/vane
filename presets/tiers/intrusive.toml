@@ -8,3 +8,6 @@ intrusive_active = true
 [execution]
 speed = "thorough"
 accuracy = "minimise_false_negatives"
+
+[oast]
+enabled = true

@@ -11,6 +11,7 @@ vane-core = { workspace = true }
 vane-http = { workspace = true }
 vane-checks = { path = "../vane-checks" }
 vane-crawl = { path = "../vane-crawl" }
+vane-oast = { path = "../vane-oast" }
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 anyhow = { workspace = true }

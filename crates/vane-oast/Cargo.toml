@@ -1,0 +1,16 @@
+[package]
+name = "vane-oast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Self-hosted out-of-band (OAST) listener and correlator for vane"
+
+[dependencies]
+vane-core = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

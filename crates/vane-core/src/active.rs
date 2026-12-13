@@ -8,6 +8,7 @@
 use crate::http::{HttpExchange, Request, Response};
 use crate::insertion::InsertionPoint;
 use crate::issue::Finding;
+use crate::oast::Oast;
 use crate::task::CheckScope;
 use crate::Phase;
 use std::future::Future;
@@ -22,13 +23,19 @@ pub trait AuditHttp: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response>> + Send + 'a>>;
 }
 
-/// What an active check sees: the base exchange, the insertion point under
-/// test, the catalog, and a scoped HTTP handle.
+/// What an active check sees: the base exchange, the insertion points, the
+/// catalog, a scoped HTTP handle, and the OAST handle (when enabled).
+///
+/// `insertion_point` is set for `CheckScope::InsertionPoint` checks.
+/// `insertion_points` is the full derived set; Request-scope checks (blind
+/// probes that must fan out and then wait once for callbacks) use it.
 pub struct ActiveCheckContext<'a> {
     pub exchange: &'a HttpExchange,
     pub insertion_point: Option<&'a InsertionPoint>,
+    pub insertion_points: &'a [InsertionPoint],
     pub catalog: &'a dyn crate::check::Catalog,
     pub http: &'a dyn AuditHttp,
+    pub oast: Option<&'a dyn Oast>,
 }
 
 impl<'a> ActiveCheckContext<'a> {
@@ -70,6 +77,11 @@ pub trait ActiveCheck: Send + Sync {
     fn phase(&self) -> Phase;
     fn scope(&self) -> CheckScope;
     fn issue_def_id(&self) -> u32;
+    /// True when the check needs the out-of-band listener. The runner starts
+    /// OAST only if a selected check declares it.
+    fn uses_oast(&self) -> bool {
+        false
+    }
     /// Run over one (exchange, insertion point) unit. For
     /// `CheckScope::Request` checks the insertion point is None.
     fn run<'a>(

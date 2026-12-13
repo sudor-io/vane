@@ -19,6 +19,42 @@ pub struct ScanConfig {
     pub execution: ExecutionConfig,
     pub insertion_points: InsertionPointConfig,
     pub failure_budget: FailureBudgetConfig,
+    pub oast: OastConfig,
+}
+
+/// Out-of-band listener settings.
+///
+/// Callbacks only work when the target can reach the listener. Defaults bind
+/// loopback for local fixtures/tests; point `advertised_host` at an address
+/// the target can route to for real remote scans.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OastConfig {
+    /// Start the listener and enable blind checks that need it.
+    pub enabled: bool,
+    /// Base zone; payload names are `<id>.<zone>`.
+    pub zone: String,
+    /// Public `host[:port]` the target can reach. Empty/None means loopback
+    /// (callbacks carry the payload id in the HTTP path instead of the host).
+    pub advertised_host: Option<String>,
+    /// How long a check waits for in-flight callbacks before returning.
+    pub wait_ms: u64,
+    /// Listener bind addresses (`host:port`, port 0 = ephemeral).
+    pub dns_bind: String,
+    pub http_bind: String,
+}
+
+impl Default for OastConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            zone: "oast.vane.test".into(),
+            advertised_host: None,
+            wait_ms: 1200,
+            dns_bind: "127.0.0.1:0".into(),
+            http_bind: "127.0.0.1:0".into(),
+        }
+    }
 }
 
 /// Selection axis: the tier ladder flags.
@@ -271,6 +307,25 @@ impl ScanConfig {
         if f.fail_item_after != fd.fail_item_after {
             out.failure_budget.fail_item_after = f.fail_item_after;
         }
+
+        let o = &overlay.oast;
+        let od_oast = &od.oast;
+        pick!(out.oast.enabled, o.enabled, od_oast.enabled);
+        if o.zone != od_oast.zone {
+            out.oast.zone = o.zone.clone();
+        }
+        if o.advertised_host != od_oast.advertised_host {
+            out.oast.advertised_host = o.advertised_host.clone();
+        }
+        if o.wait_ms != od_oast.wait_ms {
+            out.oast.wait_ms = o.wait_ms;
+        }
+        if o.dns_bind != od_oast.dns_bind {
+            out.oast.dns_bind = o.dns_bind.clone();
+        }
+        if o.http_bind != od_oast.http_bind {
+            out.oast.http_bind = o.http_bind.clone();
+        }
         out
     }
 
@@ -324,6 +379,24 @@ mod tests {
         };
         let merged = ScanConfig::default().overlay(&preset);
         assert!(merged.selection.intrusive_active);
+    }
+
+    #[test]
+    fn oast_preset_overlays() {
+        let preset = ScanConfig::from_toml_str(
+            r#"
+[oast]
+enabled = true
+zone = "callbacks.example.test"
+wait_ms = 500
+"#,
+        )
+        .unwrap();
+        let merged = ScanConfig::default().overlay(&preset);
+        assert!(merged.oast.enabled);
+        assert_eq!(merged.oast.zone, "callbacks.example.test");
+        assert_eq!(merged.oast.wait_ms, 500);
+        assert_eq!(merged.oast.dns_bind, "127.0.0.1:0");
     }
 
     #[test]

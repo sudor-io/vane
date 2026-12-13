@@ -7,11 +7,13 @@
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
 use vane_checks::TomlCatalog;
-use vane_core::check::{Check, CheckContext};
-use vane_core::issue::{ConsolidationAction, Finding, FindingFingerprint};
+use vane_core::check::{Catalog, Check, CheckContext};
+use vane_core::issue::{ConsolidationAction, Finding, FindingFingerprint, OastInteraction};
+use vane_core::oast::{Oast, OastSpec};
 use vane_core::{Phase, ScanConfig};
 use vane_crawl::{crawl, CrawlLimits, SiteMap};
 use vane_http::{HttpStack, SendPolicy};
+use vane_oast::OastServer;
 
 /// One phase's outcome over the scan (coverage accounting).
 #[derive(Debug, Clone)]
@@ -32,12 +34,25 @@ pub struct ScanOutput {
     pub coverage: Vec<PhaseCoverage>,
 }
 
-/// Run a passive (Phase 1) scan.
+/// Run a scan, starting a self-hosted OAST listener when the config asks for
+/// one and a selected check needs it.
 pub async fn run_passive_scan(
     target: url::Url,
     config: ScanConfig,
     cancel: CancellationToken,
     on_progress: impl Fn(String),
+) -> anyhow::Result<ScanOutput> {
+    run_scan_with_oast(target, config, cancel, on_progress, None).await
+}
+
+/// Same scan, with an optional caller-provided OAST listener. Tests and
+/// embedders use this to share one listener with their fixture target.
+pub async fn run_scan_with_oast(
+    target: url::Url,
+    config: ScanConfig,
+    cancel: CancellationToken,
+    on_progress: impl Fn(String),
+    provided_oast: Option<OastServer>,
 ) -> anyhow::Result<ScanOutput> {
     let catalog = TomlCatalog::embedded();
     #[allow(clippy::let_and_return)]
@@ -114,6 +129,39 @@ pub async fn run_passive_scan(
             "active audit: {} checks over insertion points",
             active_selected.len()
         ));
+        // OAST: use the caller's listener, else start our own when config
+        // enables it and at least one selected check needs callbacks.
+        let oast_server: Option<OastServer> = match provided_oast {
+            Some(server) => {
+                on_progress(format!(
+                    "OAST listener (provided): dns={} http={}",
+                    server.dns_addr(),
+                    server.http_addr()
+                ));
+                Some(server)
+            }
+            None if config.oast.enabled && active_selected.iter().any(|c| c.uses_oast()) => {
+                match OastServer::start(&config.oast).await {
+                    Ok(server) => {
+                        on_progress(format!(
+                            "OAST listener: dns={} http={}",
+                            server.dns_addr(),
+                            server.http_addr()
+                        ));
+                        Some(server)
+                    }
+                    Err(e) => {
+                        on_progress(format!("OAST unavailable, blind checks skipped: {e}"));
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let oast_handle: Option<&dyn vane_core::oast::Oast> = oast_server
+            .as_ref()
+            .map(|s| s as &dyn vane_core::oast::Oast);
+
         // Active probes audit the response they get: redirects are observed,
         // not followed (the crawler already followed them for discovery).
         let mut probe_policy = policy.clone();
@@ -143,8 +191,10 @@ pub async fn run_passive_scan(
                         let ctx = vane_core::active::ActiveCheckContext {
                             exchange: &page.exchange,
                             insertion_point: None,
+                            insertion_points: &ips,
                             catalog: &catalog,
                             http: &audit_http,
+                            oast: oast_handle,
                         };
                         let raised = check.run(&ctx).await;
                         let entry = per_phase.entry(check.phase()).or_insert((0, 0));
@@ -167,8 +217,10 @@ pub async fn run_passive_scan(
                             let ctx = vane_core::active::ActiveCheckContext {
                                 exchange: &page.exchange,
                                 insertion_point: Some(ip),
+                                insertion_points: &ips,
                                 catalog: &catalog,
                                 http: &audit_http,
+                                oast: oast_handle,
                             };
                             let raised = check.run(&ctx).await;
                             budget.borrow_mut().record_success();
@@ -179,9 +231,25 @@ pub async fn run_passive_scan(
                         }
                     }
                     vane_core::task::CheckScope::Host => {
-                        // Host-scope active checks arrive with OAST (Phase 3).
+                        // Host-scope checks (config/TLS probes) are roadmap;
+                        // OAST is per-request today.
                     }
                 }
+            }
+        }
+
+        // Late correlation: callbacks that arrived after the checks stopped
+        // waiting still prove the vulnerability.
+        if let Some(server) = &oast_server {
+            let late = server.late_interactions();
+            if !late.is_empty() {
+                on_progress(format!(
+                    "{} late out-of-band interaction(s) correlated",
+                    late.len()
+                ));
+                findings.extend(late.into_iter().filter_map(|(spec, interactions)| {
+                    oast_late_finding(&catalog, spec, interactions)
+                }));
             }
         }
     }
@@ -208,6 +276,47 @@ pub async fn run_passive_scan(
         crawl_errors: result.errors,
         findings,
         coverage,
+    })
+}
+
+/// Turn a late OAST interaction into a finding anchored at the request and
+/// parameter the payload was minted for. Evidence is the interaction itself;
+/// the check that sent the probe already returned, so there is no exchange.
+fn oast_late_finding(
+    catalog: &dyn Catalog,
+    spec: OastSpec,
+    interactions: Vec<OastInteraction>,
+) -> Option<Finding> {
+    let url = url::Url::parse(&spec.url).ok()?;
+    let def = catalog.lookup(spec.issue_def_id);
+    let callbacks: Vec<String> = interactions
+        .iter()
+        .map(|i| format!("{} {}", i.protocol, i.detail))
+        .collect();
+    Some(Finding {
+        issue_def_id: spec.issue_def_id,
+        name: def
+            .as_ref()
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| format!("unknown #{}", spec.issue_def_id)),
+        severity: def
+            .as_ref()
+            .map(|d| d.typical_severity)
+            .unwrap_or(vane_core::issue::Severity::Info),
+        confidence: vane_core::issue::Confidence::Certain,
+        detail: format!(
+            "A late out-of-band callback confirmed this issue after the check's wait window. {} Callback(s): {}",
+            spec.detail,
+            callbacks.join("; ")
+        ),
+        remediation: def.as_ref().map(|d| d.summary.clone()).unwrap_or_default(),
+        url,
+        parameter: spec.parameter,
+        evidence: vec![],
+        oast: interactions,
+        cwe: def
+            .map(|d| d.cwe.iter().cloned().collect())
+            .unwrap_or_default(),
     })
 }
 

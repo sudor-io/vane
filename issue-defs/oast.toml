@@ -1,0 +1,41 @@
+# Out-of-band (blind) issue definitions — Phase 3.
+
+[[def]]
+id = 3146256
+slug = "external-service-interaction-http"
+name = "External service interaction (HTTP)"
+typical_severity = "high"
+cwe = ["CWE-918"]
+phase = "A2"
+summary = "Server-side code fetched an attacker-controlled URL. Depending on the network position this is a pivot into internal services, cloud metadata endpoints, or loopback-only administration interfaces."
+references = ["https://owasp.org/www-community/attacks/Server_Side_Request_Forgery"]
+
+[[def]]
+id = 1049600
+slug = "xml-external-entity-injection"
+name = "XML external entity injection"
+typical_severity = "high"
+cwe = ["CWE-611"]
+phase = "A2"
+summary = "An XML parser resolved an external entity supplied in user input, allowing filesystem disclosure, internal network requests, and denial of service through entity expansion."
+references = ["https://owasp.org/www-community/vulnerabilities/XML_External_Entity_(XXE)_Processing"]
+
+[[def]]
+id = 1048832
+slug = "os-command-injection"
+name = "OS command injection"
+typical_severity = "high"
+cwe = ["CWE-78"]
+phase = "A3"
+summary = "User input reached a shell command interpreter without neutralisation, so shell metacharacters can append attacker-chosen commands that execute with the server's privileges."
+references = ["https://owasp.org/www-community/attacks/Command_Injection"]
+
+[[def]]
+id = 3146240
+slug = "external-service-interaction-dns"
+name = "External service interaction (DNS)"
+typical_severity = "high"
+cwe = ["CWE-917"]
+phase = "A3"
+summary = "User input caused the server to resolve an attacker-controlled hostname. A JNDI lookup expression is the classic case; the DNS callback proves the expression was evaluated even when no visible response changes."
+references = ["https://owasp.org/www-community/attacks/Log_Injection"]

@@ -4,3 +4,6 @@ passive = true
 light_active = true
 medium_active = true
 intrusive_active = false
+
+[oast]
+enabled = true

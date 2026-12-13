@@ -8,13 +8,15 @@ use vane_core::task::CheckScope;
 use vane_core::{InsertionPoint, Phase};
 
 pub fn all_active_checks() -> Vec<Box<dyn ActiveCheck>> {
-    vec![
+    let mut checks: Vec<Box<dyn ActiveCheck>> = vec![
         Box::new(ReflectedXss),
         Box::new(SqlInjectionError),
         Box::new(FilePathTraversal),
         Box::new(OpenRedirect),
         Box::new(JwtNoneAlg),
-    ]
+    ];
+    checks.extend(crate::blind_checks::all_blind_checks());
+    checks
 }
 
 /// Unique per-probe canary so evidence is attributable.
