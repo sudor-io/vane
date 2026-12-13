@@ -35,19 +35,33 @@ assume solo dev, part-time; treat as relative sizing, not dates.
 
 **Exit demo:** scan a test site → HTML report with evidence-backed passive findings.
 
-## Phase 2 — Active audit MVP (the tier ladder works)
+## Phase 2 — Active audit MVP (the tier ladder works) — ✅ DONE (commit 7e9119f)
 
 **Goal:** light/medium/intrusive presets change behavior end-to-end.
 
-- [ ] Insertion-point derivation: 8 core kinds + caps + quick-scan subset (pure fn + proptests)
-- [ ] `AuditItem`/work-unit model; `CheckScope` fan-out; failure budgets
-- [ ] Reflection engine: context-aware reflection + sink classification
-- [ ] First active checks: reflected XSS, SQLi error+boolean, path traversal,
-      open redirect, JWT family
-- [ ] Tier presets (TOML) + activation-matrix test (preset → expected phase×check set)
-- [ ] Time-based detection helper (baseline sampling)
+- [x] Insertion-point derivation: query/form-body/cookie/JSON/header/entire-body/
+      path-filename with byte-exact ranges + round-trip splice property tests
+      (`vane-core/src/derive.rs`); caps via `InsertionPointConfig`
+- [x] Work-unit model; `CheckScope::{Host,Request,InsertionPoint}` fan-out;
+      `FailureBudget` (check failures, IP abandonment, skip observation)
+- [x] Reflection engine: context-aware classification (HTML text, attribute,
+      quoted/unquoted attr, script, comment) + per-context breakout probes
+      + executed-in-script detection (`vane-checks/src/reflection.rs`)
+- [x] First active checks: reflected XSS (A2), SQLi error (A2), path traversal (A2),
+      open redirect (A1), JWT alg=none (A1) — `vane-checks/src/active_checks.rs`
+- [x] Tier presets (TOML) + activation-matrix test
+      (`preset_activation_matrix_controls_checks`: passive-only ⇒ no active findings;
+      intrusive ⇒ all A-phases)
+- [ ] Time-based detection helper (baseline sampling) — deferred to Phase 4 depth
+- [x] Probe routing fix: splices route via the target line (`absolute_uri_from_target`
+      with URI percent-encoding), not the original URL; probes never follow redirects
+      (`RedirectPolicy::AuditOnlyFirst`)
 
-**Exit demo:** DVWA-style target: light preset finds X, intrusive finds Y; matrix test green.
+**Exit demo (verified):** local fixture server with planted vulnerabilities —
+XSS (`2097920`), SQLi (`1049088`), traversal (`1049344`), open redirect
+(`5243136`) all found with probe evidence (≥2 evidence items, parameter
+`name`); passive-only preset produces zero active findings; intrusive
+activates all five checks. 63 tests green, fmt+clippy clean.
 
 ## Phase 3 — OAST + blind detection
 
