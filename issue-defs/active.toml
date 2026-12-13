@@ -51,6 +51,26 @@ summary = "The service accepts tokens signed with the 'none' algorithm (or an un
 references = ["https://portswigger.net/web-security/jwt"]
 
 [[def]]
+id = 1052800
+slug = "server-side-template-injection"
+name = "Server-side template injection"
+typical_severity = "high"
+cwe = ["CWE-1336"]
+phase = "A2"
+summary = "User input is rendered as part of a server-side template rather than as data. Template expressions are evaluated before the page is returned, which in most engines escalates from expression evaluation to reading application objects and executing code."
+references = ["https://owasp.org/www-community/attacks/Server_Side_Template_Injection"]
+
+[[def]]
+id = 1052448
+slug = "expression-language-injection"
+name = "Expression language injection"
+typical_severity = "high"
+cwe = ["CWE-917"]
+phase = "A2"
+summary = "User input is evaluated by an expression language (Spring EL, JSP EL, Freemarker, Velocity, Mako). Arithmetic evaluation proves the expression was interpreted, and most such engines expose object graphs or class loaders that lead to code execution."
+references = ["https://owasp.org/www-community/attacks/Expression_Language_Injection"]
+
+[[def]]
 id = 2099459
 slug = "jwt-weak-hmac"
 name = "JWT weak HMAC secret"

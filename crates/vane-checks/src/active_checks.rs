@@ -15,6 +15,7 @@ pub fn all_active_checks() -> Vec<Box<dyn ActiveCheck>> {
         Box::new(OpenRedirect),
         Box::new(JwtNoneAlg),
     ];
+    checks.extend(crate::injection::injection_checks());
     checks.extend(crate::blind_checks::all_blind_checks());
     checks
 }

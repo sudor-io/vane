@@ -34,18 +34,6 @@ struct Probe {
     exchange: HttpExchange,
 }
 
-/// Encode `value` for the insertion point's syntax. JSON string values include
-/// their quotes in the range, so payloads there must be re-quoted.
-fn encode_for(ip: &InsertionPoint, value: &str) -> Vec<u8> {
-    match ip.kind {
-        InsertionKind::ParamJson => {
-            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{escaped}\"").into_bytes()
-        }
-        _ => value.as_bytes().to_vec(),
-    }
-}
-
 /// Parameter names and values that typically carry a URL / host the server
 /// will fetch. Kept deliberately broad; the callback is what decides.
 fn url_like(ip: &InsertionPoint) -> bool {
@@ -192,7 +180,8 @@ impl ActiveCheck for SsrfOast {
                     &ip.name,
                     "The server fetched an attacker-supplied URL.".into(),
                 ));
-                let request = ip.build_request(base, &encode_for(ip, &payload.url));
+                let request =
+                    ip.build_request(base, &crate::helpers::encode_splice(ip, &payload.url));
                 let Ok(response) = ctx.http.send(request.clone()).await else {
                     continue;
                 };
@@ -352,7 +341,8 @@ impl ActiveCheck for BlindCmdInjection {
                     format!(";curl {};", payload.url),
                     format!("|curl {}|", payload.url),
                 ] {
-                    let request = ip.build_request(base, &encode_for(ip, &value));
+                    let request =
+                        ip.build_request(base, &crate::helpers::encode_splice(ip, &value));
                     if let Ok(response) = ctx.http.send(request.clone()).await {
                         probes.push(Probe {
                             id: payload.id.clone(),
@@ -436,7 +426,8 @@ impl ActiveCheck for Log4ShellJndi {
                     format!("${{jndi:ldap://{}/a}}", payload.domain),
                     format!("${{${{lower:j}}ndi:ldap://{}/a}}", payload.domain),
                 ] {
-                    let request = ip.build_request(base, &encode_for(ip, &expression));
+                    let request =
+                        ip.build_request(base, &crate::helpers::encode_splice(ip, &expression));
                     if let Ok(response) = ctx.http.send(request.clone()).await {
                         probes.push(Probe {
                             id: payload.id.clone(),
@@ -488,8 +479,14 @@ mod tests {
             base_value: b"\"x\"".to_vec(),
             range: 0..0,
         };
-        assert_eq!(encode_for(&json_ip, "a\"b"), b"\"a\\\"b\"".to_vec());
-        assert_eq!(encode_for(&ip("url", "x"), "plain"), b"plain".to_vec());
+        assert_eq!(
+            crate::helpers::encode_splice(&json_ip, "a\"b"),
+            b"\"a\\\"b\"".to_vec()
+        );
+        assert_eq!(
+            crate::helpers::encode_splice(&ip("url", "x"), "plain"),
+            b"plain".to_vec()
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod blind_checks;
 pub mod catalog;
 pub mod checks;
 pub mod helpers;
+pub mod injection;
 pub mod reflection;
 
 pub use catalog::TomlCatalog;
