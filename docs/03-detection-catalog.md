@@ -9,12 +9,13 @@ mappings: `../../burp-va-research/resources/knowledge-base/Issues/`.
 **This catalog is factual reference data** (issue names, severity conventions are
 not copyrightable expression; remediation TEXT must be rewritten in our own words).
 
-> **As-built (Phase 3):** shipped checks so far — passive: 18 (Group D core),
+> **As-built (Phase 4b):** shipped checks so far — passive: 18 (Group D core),
 > active: `xss.reflected`, `sqli.error`, `traversal.file`, `redirect.open`,
-> `jwt.none` (see [`05-active-audit.md`](05-active-audit.md) §4); blind/OAST:
+> `jwt.none`, `ssti.expression`, `el.expression` (see
+> [`05-active-audit.md`](05-active-audit.md) §4); blind/OAST:
 > `ssrf.oast`, `xxe.oast`, `cmdi.oast`, `log4shell.jndi` (see
 > [`06-oast.md`](06-oast.md) §3). The `check id` column below is the *target
-> corpus*; unfilled ids are roadmap, marked per group. 48 issue definitions
+> corpus*; unfilled ids are roadmap, marked per group. 50 issue definitions
 > shipped in `issue-defs/*.toml`; the full 190 remain the coverage target.
 
 ## Group A — Injection family (reflection/context analysis + error signatures)
@@ -130,12 +131,13 @@ Detection machinery: payload canaries → context-aware reflection → sink clas
 
 ## Catalog data format (`issue-defs/*.toml`)
 
-> **As-built (Phase 3):** the shipped catalog is TOML — `issue-defs/
-> {headers,cookies,creds,cors,active,oast}.toml`, 48 definitions embedded into
+> **As-built (Phase 4b):** the shipped catalog is TOML — `issue-defs/
+> {headers,cookies,creds,cors,active,oast}.toml`, 50 definitions embedded into
 > the binary via `include_str!` and loaded by `vane-checks`' `TomlCatalog`
-> (`crates/vane-checks/src/catalog.rs`). The 5 active defs use real Burp
+> (`crates/vane-checks/src/catalog.rs`). The 7 active defs use real Burp
 > typeIndexes (`2097920` XSS, `1049088` SQLi, `1049344` traversal,
-> `5243136` redirect, `2099457` JWT-none); the 4 blind defs use
+> `5243136` redirect, `2099457` JWT-none, `1052800` SSTI, `1052448` EL
+> injection); the 4 blind defs use
 > `3146256` (external HTTP interaction), `1049600` (XXE), `1048832`
 > (OS command injection), `3146240` (external DNS interaction / JNDI).
 > All prose is our own — clean-room. The `detection:` field below remains a

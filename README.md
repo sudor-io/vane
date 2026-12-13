@@ -4,9 +4,9 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 4a complete — passive engine, active audit MVP, out-of-band
-(OAST) blind detection, and authenticated sessions work end-to-end (90 tests
-green, clippy clean, release build ok). See
+**Status:** Phase 4b complete — passive engine, active audit MVP, out-of-band
+(OAST) blind detection, authenticated sessions, and template/expression
+injection work end-to-end (95 tests green, clippy clean, release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
@@ -20,8 +20,10 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
 - **Actively audits** insertion points (query/body/cookie/JSON params,
   headers, path filename): reflected XSS with context-aware breakout and
   execution proof, error-based SQL injection, path traversal, open redirect,
-  JWT `alg=none` — each finding carries the probe request/response as
-  evidence.
+  JWT `alg=none`, server-side template injection and expression-language
+  injection — each finding carries the probe request/response as evidence.
+  Template-family findings require the expression's arithmetic product in the
+  response, with the literal payload absent: reflection is never reported.
 - **Proves blind bugs out-of-band**: a self-hosted OAST listener (UDP DNS +
   TCP HTTP catch-alls) plus four blind probes — SSRF, blind XXE, blind OS
   command injection, and Log4Shell-style JNDI lookups. A callback is Certain
@@ -57,6 +59,11 @@ python3 examples/oast-demo/target.py 18081 &
 python3 examples/session-demo/target.py 18082 &
 ./target/release/vane scan http://127.0.0.1:18082/ \
   --preset examples/session-demo/auth.toml --out /tmp/auth-report
+
+# injection demo: template evaluation on /render vs plain reflection on /reflect
+python3 examples/injection-demo/target.py 18083 &
+./target/release/vane scan http://127.0.0.1:18083/ \
+  --preset examples/injection-demo/preset.toml --out /tmp/injection-report
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked

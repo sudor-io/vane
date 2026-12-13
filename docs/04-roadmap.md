@@ -109,10 +109,28 @@ without a session never discovers the page. Tests also expire the session
 server-side and prove one re-login + retry. 90 tests green, fmt+clippy clean,
 release build ok.
 
+### Phase 4b — Template & expression injection — ✅ DONE
+
+- [x] `ssti.expression` (1052800): `{{a*b}}`, `<%= a*b %>`, `#{a*b}`,
+      Velocity `#set` — Jinja2/Twig/Nunjucks/ERB/EJS/Velocity surface
+- [x] `el.expression` (1052448): `${a*b}`, `*{a*b}`, `#{a*b}`,
+      `[[${a*b}]]` — JSP EL/Spring EL/Freemarker/Thymeleaf/JSF surface
+- [x] Evaluation proof, not reflection: parameter-derived arithmetic product
+      must appear while the literal payload does not; unattributable probes
+      (product already on the page) are skipped
+- [x] Catalog entries added; both checks A2, so `light` and up enable them
+      with no runner/preset changes
+
+**Exit demo (verified):** `e2e_injection.rs` fixture evaluates expressions in
+`/tpl` and only echoes in `/reflect`. The scan reports SSTI and EL on `/tpl`
+with probe evidence, and no injection finding on `/reflect`. 95 tests green,
+fmt+clippy clean, release build ok.
+
 ### Remaining
 
 - [ ] Stored XSS/second-order registry (revisit mechanism)
-- [ ] Template/code-injection breadth (SSTI engines, EL, language RCEs)
+- [ ] Broader code-injection corpus (OGNL/SpEL gadget chains, PHP/Perl/Ruby/
+      Python code wrappers)
 - [ ] HTTP smuggling/desync probes (A5)
 - [ ] Nested insertion points + location swapping
 - [ ] `va-store`: SQLite persistence, task checkpoints, resume

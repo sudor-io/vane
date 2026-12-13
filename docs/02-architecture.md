@@ -32,7 +32,7 @@ va-engine/
 │   ├── vane-dsl/           # declarative check schema + interpreter (P2)
 │   ├── vane-store/         # SQLite persistence, blob store, checkpoints (P1)
 │   └── vane-cli/           # clap CLI: scan/crawl/send/decode/diff/report subcommands
-├── issue-defs/           # DATA: catalog TOML (44 defs shipped; 190 catalogued)
+├── issue-defs/           # DATA: catalog TOML (50 defs shipped; 190 catalogued)
 ├── presets/              # DATA: tier + coverage presets (TOML)
 ├── docs/                 # this documentation
 └── tests/                # integration: mock-target test suite (see §8)

@@ -141,7 +141,7 @@ check escalates confidence only when a breakout **actually executes** in the
 response (`executed`: marker lands inside a live `<script>` block), not
 merely when it's reflected.
 
-## 4. The shipped checks (`vane-checks/src/active_checks.rs`)
+## 4. The shipped checks (`vane-checks/src/{active_checks,injection}.rs`)
 
 | Check | `id()` | typeIndex | Phase | Scope | Detection logic (short) |
 |---|---|---|---|---|---|
@@ -150,8 +150,16 @@ merely when it's reflected.
 | path traversal | `traversal.file` | 1049344 | A2 | InsertionPoint | `../../../etc/passwd` payloads; response contains `root:x:0:0` ⇒ Firm |
 | open redirect | `redirect.open` | 5243136 | A1 | InsertionPoint | absolute-URL payload with `vane-redirect-canary.test` host; response `Location:` points at canary host |
 | JWT alg=none | `jwt.none` | 2099457 | A1 | Request | parse `Authorization: Bearer` JWT; strip signature, forge header `{"alg":"none"}` (base64url, no HMAC); server accepts ⇒ Certain |
+| server-side template injection | `ssti.expression` | 1052800 | A2 | InsertionPoint | per-parameter arithmetic product; probes `{{a*b}}`, `<%= a*b %>`, Velocity `#set`; response has product and not payload ⇒ Certain |
+| expression-language injection | `el.expression` | 1052448 | A2 | InsertionPoint | same proof; probes `${a*b}`, `*{a*b}`, `#{a*b}`, Thymeleaf `[[${a*b}]]` |
 
 Notes:
+- The two injection checks prove **evaluation**, not reflection: operands are
+  derived from the parameter name and byte range, so the product (~10 digits)
+  is parameter-specific. A response containing it while no longer containing
+  the literal payload means an engine computed the expression. If the product
+  already appears in the unmodified page the probe is skipped as
+  unattributable.
 - Every probe carries a **unique per-probe canary** (`marker(check, nonce)`),
   so evidence is attributable to one probe even when a page reflects many.
 - `jwt-none-alg` is Request-scope (`insertion_point: None`) — it attacks the
@@ -217,6 +225,11 @@ The fixture percent-decodes like a real server (a gap found by the E2E itself).
 presets and asserts the finding *sets* differ exactly as the tier ladder
 predicts.
 
+Phase 4b adds `e2e_injection.rs`: `/tpl` evaluates `{{a*b}}`, `${a*b}`,
+`*{a*b}`, `#{a*b}` and `[[${a*b}]]`; `/reflect` only echoes. The scan must
+report SSTI (1052800) and EL (1052448) on `/tpl` with probe evidence, and
+nothing on `/reflect` — the reflection negative control.
+
 ## 8. Adding a new active check (the extension path)
 
 1. Define the issue in `issue-defs/*.toml` (`[[def]]`, stable id — we keep
@@ -233,6 +246,8 @@ automatic via `phase()`). That is the whole point of the contract design.
 
 - Boolean/time-based SQLi, baseline sampling → Phase 4 depth.
 - Nested insertion points, location swapping → Phase 4.
+- Broader code-injection corpus (OGNL/SpEL object graphs, PHP/Perl/Ruby/
+  Python code wrappers) → Phase 4b incremental.
 - Blind/OAST checks (SSRF, XXE, cmdi, JNDI) → shipped in Phase 3, see
   [`06-oast.md`](06-oast.md).
 - Boolean/time-based SQLi over OAST (delayed callbacks) → Phase 4 depth.
