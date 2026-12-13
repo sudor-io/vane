@@ -2,9 +2,8 @@
 //!
 //! An insertion point is `(kind, name, base_value, byte-range into the request)`.
 //! Everything a check does to mutate a request reduces to
-//! [`crate::http::Request::splice`] over these ranges. Derivation from a
-//! parsed request is a pure function (Phase 2 builds the full derivation;
-//! Phase 0 fixes the types).
+//! [`crate::http::Request::splice`] over these ranges. Derivation
+//! ([`derive_insertion_points`]) is a pure function of (request, config).
 
 use crate::http::Request;
 use serde::{Deserialize, Serialize};

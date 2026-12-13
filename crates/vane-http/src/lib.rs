@@ -6,6 +6,7 @@
 //! and traffic logging are enforced centrally and cannot be bypassed.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -175,9 +176,14 @@ impl HttpStack {
             let raw = request.raw().clone();
             // hyper needs the absolute URI for the connector to route correctly;
             // framing headers are hyper's, everything else passes through.
+            // Route by the RAW TARGET LINE, not request.url: insertion-point
+            // splices change the target line only. Characters invalid in a
+            // URI are percent-encoded (servers decode; existing % left alone).
+            let target = request.parsed().target.clone();
+            let absolute_uri = absolute_uri_from_target(&request.url, &target)?;
             let mut parts = hyper::http::Request::builder()
                 .method(request.parsed().method.as_str())
-                .uri(request.url.as_str());
+                .uri(absolute_uri);
             for h in &request.parsed().headers {
                 if matches!(
                     h.name.as_str(),
@@ -292,6 +298,35 @@ fn redirect_location(response: &Response, base: &url::Url) -> Option<url::Url> {
     base.join(loc).ok()
 }
 
+/// Build the absolute URI hyper routes on: scheme://authority + target line,
+/// percent-encoding bytes that are invalid in a URI (existing % sequences and
+/// sub-delims like ' are preserved).
+fn absolute_uri_from_target(base: &url::Url, target: &str) -> Result<String, SendError> {
+    if !target.starts_with('/') {
+        return Ok(target.to_string()); // absolute-form or authority-form
+    }
+    let host = base
+        .host_str()
+        .ok_or_else(|| SendError::Transport("URL has no host".into()))?;
+    let authority = match base.port() {
+        Some(p) => format!("{}:{p}", host),
+        None => host.to_string(),
+    };
+    // URI-safe bytes: unreserved, reserved (gen+sub delims), and `'`.
+    const URI_SAFE: &[u8] = b"%()*-._~!$&+,;=:@/?#[]'";
+    let encoded: String = target
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || URI_SAFE.contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    Ok(format!("{}://{authority}{encoded}", base.scheme()))
+}
+
 fn serialize_response(
     status: u16,
     reason: &str,
@@ -307,6 +342,35 @@ fn serialize_response(
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body);
     Bytes::from(out)
+}
+
+/// Adapter: HttpStack as the scoped audit I/O gate for active checks.
+pub struct StackAuditHttp<'a> {
+    stack: &'a HttpStack,
+    policy: SendPolicy,
+}
+
+impl<'a> StackAuditHttp<'a> {
+    pub fn new(stack: &'a HttpStack, policy: SendPolicy) -> Self {
+        Self { stack, policy }
+    }
+}
+
+impl vane_core::active::AuditHttp for StackAuditHttp<'_> {
+    fn send<'b>(
+        &'b self,
+        request: vane_core::Request,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<vane_core::Response>> + Send + 'b>>
+    {
+        let stack = self.stack;
+        let policy = self.policy.clone();
+        Box::pin(async move {
+            stack
+                .send(request, &policy)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })
+    }
 }
 
 #[cfg(test)]

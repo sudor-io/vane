@@ -1,0 +1,79 @@
+//! Active-check contract and scoped audit I/O.
+//!
+//! `Check` (passive) observes an exchange; `ActiveCheck` drives requests
+//! through [`AuditHttp`] — the same politeness/session/redirect envelope the
+//! crawler uses, so no check can bypass the scan's throttling. Phase 2 adds
+//! this beside the passive contract without touching it.
+
+use crate::http::{HttpExchange, Request, Response};
+use crate::insertion::InsertionPoint;
+use crate::issue::Finding;
+use crate::task::CheckScope;
+use crate::Phase;
+use std::future::Future;
+use std::pin::Pin;
+
+/// Scoped send interface handed to active checks. Implementations enforce
+/// the task's throttle, per-host concurrency, timeout, and traffic logging.
+pub trait AuditHttp: Send + Sync {
+    fn send<'a>(
+        &'a self,
+        request: Request,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response>> + Send + 'a>>;
+}
+
+/// What an active check sees: the base exchange, the insertion point under
+/// test, the catalog, and a scoped HTTP handle.
+pub struct ActiveCheckContext<'a> {
+    pub exchange: &'a HttpExchange,
+    pub insertion_point: Option<&'a InsertionPoint>,
+    pub catalog: &'a dyn crate::check::Catalog,
+    pub http: &'a dyn AuditHttp,
+}
+
+impl<'a> ActiveCheckContext<'a> {
+    /// Prefilled finding anchored at the audited parameter.
+    pub fn finding(
+        &self,
+        issue_def_id: u32,
+        detail: String,
+        confidence: crate::issue::Confidence,
+    ) -> Finding {
+        let def = self.catalog.lookup(issue_def_id);
+        Finding {
+            issue_def_id,
+            name: def
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| format!("unknown #{issue_def_id}")),
+            severity: def
+                .as_ref()
+                .map(|d| d.typical_severity)
+                .unwrap_or(crate::issue::Severity::Info),
+            confidence,
+            detail,
+            remediation: def.as_ref().map(|d| d.summary.clone()).unwrap_or_default(),
+            url: self.exchange.request.url.clone(),
+            parameter: self.insertion_point.map(|ip| ip.name.clone()),
+            evidence: vec![self.exchange.clone()],
+            oast: vec![],
+            cwe: def
+                .map(|d| d.cwe.iter().cloned().collect())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The active check contract: per-insertion-point (or per-request) probes.
+pub trait ActiveCheck: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn phase(&self) -> Phase;
+    fn scope(&self) -> CheckScope;
+    fn issue_def_id(&self) -> u32;
+    /// Run over one (exchange, insertion point) unit. For
+    /// `CheckScope::Request` checks the insertion point is None.
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ActiveCheckContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Vec<Finding>> + Send + 'a>>;
+}

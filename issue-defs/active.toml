@@ -1,0 +1,61 @@
+# Active-check issue definitions (Phase 2 group A/B).
+
+[[def]]
+id = 2097920
+slug = "xss-reflected"
+name = "Cross-site scripting (reflected)"
+typical_severity = "high"
+cwe = ["CWE-79"]
+phase = "A2"
+summary = "Input from a parameter is echoed into the response in an HTML context that allows script breakout, so an attacker-crafted link executes script in a victim's browser session for the affected origin."
+references = ["https://owasp.org/www-community/attacks/xss/"]
+
+[[def]]
+id = 1049088
+slug = "sql-injection"
+name = "SQL injection"
+typical_severity = "high"
+cwe = ["CWE-89"]
+phase = "A2"
+summary = "Input reaches a database query without neutralization. Error-based detection observes database error signatures; boolean-based detection observes differential responses to logically opposed injected conditions."
+references = ["https://owasp.org/www-community/attacks/SQL_Injection"]
+
+[[def]]
+id = 1049344
+slug = "file-path-traversal"
+name = "File path traversal"
+typical_severity = "high"
+cwe = ["CWE-22"]
+phase = "A2"
+summary = "A parameter is used in a file operation such that traversal sequences reach outside the intended directory, allowing disclosure of arbitrary files on the server."
+references = ["https://owasp.org/www-community/attacks/Path_Traversal"]
+
+[[def]]
+id = 5243136
+slug = "open-redirect-reflected"
+name = "Open redirection (reflected)"
+typical_severity = "low"
+cwe = ["CWE-601"]
+phase = "A1"
+summary = "A parameter controls the redirect target without validation, allowing an attacker to craft links that hand the victim to an arbitrary origin — a phishing and OAuth-token-theft primitive."
+references = ["https://owasp.org/www-community/attacks/Open_redirect"]
+
+[[def]]
+id = 2099457
+slug = "jwt-none-alg"
+name = "JWT none algorithm supported"
+typical_severity = "high"
+cwe = ["CWE-345"]
+phase = "A1"
+summary = "The service accepts tokens signed with the 'none' algorithm (or an unsigned token), so anyone can mint valid tokens for any claims."
+references = ["https://portswigger.net/web-security/jwt"]
+
+[[def]]
+id = 2099459
+slug = "jwt-weak-hmac"
+name = "JWT weak HMAC secret"
+typical_severity = "high"
+cwe = ["CWE-321"]
+phase = "A1"
+summary = "The token's HMAC signature verifies against a trivially guessable secret, allowing tokens to be forged for any identity the claims carry."
+references = ["https://portswigger.net/web-security/jwt/algorithm-confusion"]

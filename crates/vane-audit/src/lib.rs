@@ -78,7 +78,7 @@ pub async fn run_passive_scan(
         })
         .collect();
 
-    // Run passive checks over every crawled exchange.
+    // Passive checks over every crawled exchange.
     let mut findings: Vec<Finding> = Vec::new();
     let mut per_phase: HashMap<Phase, (usize, usize)> = HashMap::new();
     for page in &result.sitemap.pages {
@@ -99,6 +99,90 @@ pub async fn run_passive_scan(
             entry.0 += 1;
             entry.1 += raised.len();
             findings.extend(raised);
+        }
+    }
+
+    // Active checks: insertion-point fan-out with per-item failure budgets.
+    let active_checks = vane_checks::active_checks::all_active_checks();
+    let active_selected: Vec<&dyn vane_core::active::ActiveCheck> = active_checks
+        .iter()
+        .filter(|c| phases.contains(&c.phase()))
+        .map(|c| c.as_ref())
+        .collect();
+    if !active_selected.is_empty() {
+        on_progress(format!(
+            "active audit: {} checks over insertion points",
+            active_selected.len()
+        ));
+        // Active probes audit the response they get: redirects are observed,
+        // not followed (the crawler already followed them for discovery).
+        let mut probe_policy = policy.clone();
+        probe_policy.redirect = vane_core::RedirectPolicy::AuditOnlyFirst;
+        let audit_http = vane_http::StackAuditHttp::new(&stack, probe_policy);
+        let ip_cfg = config.insertion_points.clone();
+        let fb_cfg = &config.failure_budget;
+        for page in &result.sitemap.pages {
+            if cancel.is_cancelled() {
+                on_progress("cancelled".into());
+                break;
+            }
+            if page.exchange.response.is_none() {
+                continue;
+            }
+            let ips = vane_core::derive_insertion_points(&page.exchange.request, &ip_cfg);
+            let budget = std::cell::RefCell::new(vane_core::task::FailureBudget::new(
+                fb_cfg.skip_insertion_point_after,
+                fb_cfg.fail_item_after,
+            ));
+            for check in &active_selected {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                match check.scope() {
+                    vane_core::task::CheckScope::Request => {
+                        let ctx = vane_core::active::ActiveCheckContext {
+                            exchange: &page.exchange,
+                            insertion_point: None,
+                            catalog: &catalog,
+                            http: &audit_http,
+                        };
+                        let raised = check.run(&ctx).await;
+                        let entry = per_phase.entry(check.phase()).or_insert((0, 0));
+                        entry.0 += 1;
+                        entry.1 += raised.len();
+                        findings.extend(raised);
+                    }
+                    vane_core::task::CheckScope::InsertionPoint => {
+                        for ip in &ips {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            if budget.borrow().item_failed() {
+                                break;
+                            }
+                            if budget.borrow().insertion_point_should_skip() {
+                                budget.borrow_mut().record_insertion_point_abandoned();
+                                continue;
+                            }
+                            let ctx = vane_core::active::ActiveCheckContext {
+                                exchange: &page.exchange,
+                                insertion_point: Some(ip),
+                                catalog: &catalog,
+                                http: &audit_http,
+                            };
+                            let raised = check.run(&ctx).await;
+                            budget.borrow_mut().record_success();
+                            let entry = per_phase.entry(check.phase()).or_insert((0, 0));
+                            entry.0 += 1;
+                            entry.1 += raised.len();
+                            findings.extend(raised);
+                        }
+                    }
+                    vane_core::task::CheckScope::Host => {
+                        // Host-scope active checks arrive with OAST (Phase 3).
+                    }
+                }
+            }
         }
     }
 

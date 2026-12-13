@@ -68,7 +68,7 @@ pub struct ParsedResponse {
 pub struct Request {
     pub url: Url,
     raw: Bytes,
-    parsed: std::cell::OnceCell<ParsedRequest>,
+    parsed: std::sync::OnceLock<ParsedRequest>,
 }
 
 impl PartialEq for Request {
@@ -90,7 +90,7 @@ impl Request {
         Self {
             url,
             raw,
-            parsed: std::cell::OnceCell::new(),
+            parsed: std::sync::OnceLock::new(),
         }
     }
 
@@ -99,7 +99,7 @@ impl Request {
         Self {
             url,
             raw,
-            parsed: std::cell::OnceCell::new(),
+            parsed: std::sync::OnceLock::new(),
         }
     }
 
@@ -151,7 +151,7 @@ impl Request {
 #[derive(Debug, Clone)]
 pub struct Response {
     raw: Bytes,
-    parsed: std::cell::OnceCell<ParsedResponse>,
+    parsed: std::sync::OnceLock<ParsedResponse>,
     pub meta: ResponseMeta,
 }
 
@@ -165,7 +165,7 @@ impl Response {
     pub fn from_raw(raw: Bytes, meta: ResponseMeta) -> Response {
         Self {
             raw,
-            parsed: std::cell::OnceCell::new(),
+            parsed: std::sync::OnceLock::new(),
             meta,
         }
     }

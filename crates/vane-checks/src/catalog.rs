@@ -29,6 +29,10 @@ impl TomlCatalog {
             ),
             ("creds.toml", include_str!("../../../issue-defs/creds.toml")),
             ("cors.toml", include_str!("../../../issue-defs/cors.toml")),
+            (
+                "active.toml",
+                include_str!("../../../issue-defs/active.toml"),
+            ),
         ];
         Self::from_sources(FILES.iter().map(|(n, s)| (*n, *s)))
     }
