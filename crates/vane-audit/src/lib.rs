@@ -32,6 +32,8 @@ pub struct ScanOutput {
     pub findings: Vec<Finding>,
     pub crawl_errors: Vec<(String, String)>,
     pub coverage: Vec<PhaseCoverage>,
+    /// Login outcome when `[session] enabled` (None otherwise).
+    pub session: Option<vane_http::SessionInfo>,
 }
 
 /// Run a scan, starting a self-hosted OAST listener when the config asks for
@@ -55,10 +57,30 @@ pub async fn run_scan_with_oast(
     provided_oast: Option<OastServer>,
 ) -> anyhow::Result<ScanOutput> {
     let catalog = TomlCatalog::embedded();
-    #[allow(clippy::let_and_return)]
     let stack = HttpStack::new(&config);
     let policy = SendPolicy::from_config(&config);
     let limits = CrawlLimits::from_config(&config);
+
+    // Authenticated session: log in once before discovery so the crawler,
+    // passive checks, and active probes all see the authenticated surface.
+    let mut session_info = None;
+    if config.session.enabled {
+        match stack.login().await {
+            Ok(info) => {
+                on_progress(format!("session: {}", info.message));
+                if !info.authenticated {
+                    on_progress(
+                        "session: continuing unauthenticated; protected areas will be missed"
+                            .to_string(),
+                    );
+                }
+                session_info = Some(info);
+            }
+            Err(e) => {
+                on_progress(format!("session: login failed: {e}"));
+            }
+        }
+    }
 
     on_progress(format!("crawling {}", target));
     let result = crawl(target.clone(), &stack, &policy, &limits, |page| {
@@ -276,6 +298,7 @@ pub async fn run_scan_with_oast(
         crawl_errors: result.errors,
         findings,
         coverage,
+        session: session_info,
     })
 }
 

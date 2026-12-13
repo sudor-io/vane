@@ -171,6 +171,10 @@ async fn main() -> Result<()> {
                 "oast: enabled={} zone={} advertised={:?}",
                 cfg.oast.enabled, cfg.oast.zone, cfg.oast.advertised_host
             );
+            println!(
+                "session: enabled={} login={:?}",
+                cfg.session.enabled, cfg.session.login_url
+            );
             println!("active phases:");
             for phase in Phase::enabled_phases(&cfg) {
                 println!(
@@ -221,6 +225,9 @@ async fn main() -> Result<()> {
                 output.sitemap.pages.len(),
                 output.findings.len()
             );
+            if let Some(session) = &output.session {
+                println!("session: {}", session.message);
+            }
             for (sev, n) in vane_report::severity_counts(&output.findings) {
                 println!("  {sev}: {n}");
             }

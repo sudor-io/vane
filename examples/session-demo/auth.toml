@@ -1,0 +1,16 @@
+# Scan with an authenticated session: log in before crawling so the
+# protected /account page enters the site map and gets audited.
+[selection]
+passive = true
+light_active = true
+medium_active = true
+
+[execution]
+max_requests_per_second = 200
+
+[session]
+enabled = true
+login_url = "http://127.0.0.1:18082/login"
+username = "ada"
+password = "selene"
+success_indicator = "Welcome, ada"

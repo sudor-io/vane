@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,12 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
+use vane_core::SessionConfig;
 use vane_core::{RedirectPolicy, ScanConfig};
+
+pub mod cookie;
+
+use cookie::CookieJar;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
@@ -64,6 +70,20 @@ struct TrafficLog {
     entries: Vec<LoggedExchange>,
 }
 
+/// Outcome of the pre-scan login (also exposed for CLI progress).
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub authenticated: bool,
+    pub login_status: Option<u16>,
+    pub cookie_count: usize,
+    pub message: String,
+}
+
+struct SessionRuntime {
+    cfg: SessionConfig,
+    login_url: url::Url,
+}
+
 /// The scoped HTTP stack.
 pub struct HttpStack {
     client: Client<HttpConnector, Full<Bytes>>,
@@ -75,14 +95,45 @@ pub struct HttpStack {
     host_permits: Mutex<HashMap<String, usize>>,
     per_host_concurrency: usize,
     log: Arc<Mutex<TrafficLog>>,
+    /// Session cookies, applied to every send (crawl, passive, active, login).
+    cookies: Mutex<CookieJar>,
+    /// Login configuration when a session is enabled.
+    session: Option<SessionRuntime>,
+    session_info: Mutex<Option<SessionInfo>>,
+    /// Serialises concurrent re-authentication attempts.
+    login_lock: tokio::sync::Mutex<()>,
+    /// Incremented after every completed login; lets concurrent callers detect
+    /// that someone else already re-authenticated since their request failed.
+    login_epoch: AtomicU64,
 }
 
 impl HttpStack {
     pub fn new(cfg: &ScanConfig) -> Self {
-        Self::from_limits(
+        let mut stack = Self::from_limits(
             cfg.execution.max_requests_per_second,
             cfg.execution.per_host_concurrency,
-        )
+        );
+        if !cfg.session.cookies.is_empty() {
+            stack
+                .cookies
+                .lock()
+                .unwrap()
+                .set_globals(&cfg.session.cookies);
+        }
+        if cfg.session.enabled {
+            if let Some(login) = cfg
+                .session
+                .login_url
+                .as_ref()
+                .and_then(|u| url::Url::parse(u).ok())
+            {
+                stack.session = Some(SessionRuntime {
+                    cfg: cfg.session.clone(),
+                    login_url: login,
+                });
+            }
+        }
+        stack
     }
 
     pub fn from_limits(max_rps: Option<f64>, per_host_concurrency: usize) -> Self {
@@ -100,6 +151,11 @@ impl HttpStack {
             host_permits: Mutex::new(HashMap::new()),
             per_host_concurrency: per_host_concurrency.max(1),
             log: Arc::new(Mutex::new(TrafficLog::default())),
+            cookies: Mutex::new(CookieJar::default()),
+            session: None,
+            session_info: Mutex::new(None),
+            login_lock: tokio::sync::Mutex::new(()),
+            login_epoch: AtomicU64::new(0),
         }
     }
 
@@ -133,11 +189,36 @@ impl HttpStack {
         self.log.lock().unwrap().entries.push(entry);
     }
 
-    /// Send `request` under `policy`. Redirect handling and traffic logging
-    /// are the stack's responsibility, never the caller's.
+    /// Send `request` under `policy`. Redirect handling, session cookies,
+    /// re-authentication, and traffic logging are the stack's responsibility,
+    /// never the caller's.
     pub async fn send(&self, request: Request, policy: &SendPolicy) -> Result<Response, SendError> {
-        // Iterative redirect walk: depth is bounded by policy.max_redirects.
+        let mut reauthed = false;
+        loop {
+            let epoch = self.login_epoch.load(Ordering::Relaxed);
+            let (response, redirected_to_login) = self.walk(request.clone(), policy).await?;
+            let unauthenticated = matches!(response.status(), 401 | 403) || redirected_to_login;
+            if !reauthed
+                && unauthenticated
+                && self.session.is_some()
+                && self.try_reauth(epoch).await
+            {
+                reauthed = true;
+                continue;
+            }
+            return Ok(response);
+        }
+    }
+
+    /// Follow redirects for one request. Returns the final response and whether
+    /// any hop redirected to the login URL (a session-expiry signal).
+    async fn walk(
+        &self,
+        request: Request,
+        policy: &SendPolicy,
+    ) -> Result<(Response, bool), SendError> {
         let mut current = request;
+        let mut login_redirect = false;
         for depth in 0..=policy.max_redirects {
             if depth == policy.max_redirects {
                 return Err(SendError::TooManyRedirects(policy.max_redirects));
@@ -149,11 +230,106 @@ impl HttpStack {
                 RedirectPolicy::Follow => redirect_location(&response, &current.url),
             };
             match redirect_target {
-                Some(next_url) => current = Request::get(next_url),
-                None => return Ok(response),
+                Some(next_url) => {
+                    if self.is_login_url(&next_url) {
+                        login_redirect = true;
+                    }
+                    current = Request::get(next_url);
+                }
+                None => return Ok((response, login_redirect)),
             }
         }
         unreachable!("loop returns via depth check")
+    }
+
+    /// True when the stack was configured with a login.
+    pub fn session_enabled(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn session_info(&self) -> Option<SessionInfo> {
+        self.session_info.lock().unwrap().clone()
+    }
+
+    /// Cookie names currently held (never values).
+    pub fn cookie_names(&self) -> Vec<String> {
+        self.cookies.lock().unwrap().names()
+    }
+
+    /// Perform the configured login and store the resulting cookies.
+    pub async fn login(&self) -> Result<SessionInfo, SendError> {
+        let Some(runtime) = &self.session else {
+            return Ok(SessionInfo {
+                authenticated: false,
+                login_status: None,
+                cookie_count: self.cookies.lock().unwrap().len(),
+                message: "no login configured".into(),
+            });
+        };
+        let request = build_login_request(&runtime.cfg, &runtime.login_url)?;
+        let policy = SendPolicy {
+            redirect: RedirectPolicy::Follow,
+            timeout: Duration::from_secs(20),
+            max_redirects: 8,
+            label: "session-login".into(),
+        };
+        let (response, _) = self.walk(request, &policy).await?;
+        let status = response.status();
+
+        let status_ok = runtime
+            .cfg
+            .success_status
+            .map(|expected| expected == status)
+            .unwrap_or(status < 400);
+        let indicator_ok = runtime
+            .cfg
+            .success_indicator
+            .as_ref()
+            .map(|needle| response.body_contains(needle.as_bytes()))
+            .unwrap_or(true);
+        let authenticated = status_ok && indicator_ok;
+
+        let cookie_count = self.cookies.lock().unwrap().len();
+        let message = if authenticated {
+            format!("login succeeded (status {status}, {cookie_count} cookie(s))")
+        } else {
+            format!("login did not authenticate (status {status})")
+        };
+        let info = SessionInfo {
+            authenticated,
+            login_status: Some(status),
+            cookie_count,
+            message,
+        };
+        *self.session_info.lock().unwrap() = Some(info.clone());
+        if authenticated {
+            self.login_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(info)
+    }
+
+    /// Re-login after an unauthenticated response. Concurrent callers share a
+    /// single login: if the epoch moved since `epoch_before`, another task has
+    /// already re-authenticated and this caller can simply retry.
+    async fn try_reauth(&self, epoch_before: u64) -> bool {
+        let Some(runtime) = &self.session else {
+            return false;
+        };
+        if !runtime.cfg.reauth {
+            return false;
+        }
+        let _guard = self.login_lock.lock().await;
+        if self.login_epoch.load(Ordering::Relaxed) != epoch_before {
+            return true;
+        }
+        matches!(self.login().await, Ok(info) if info.authenticated)
+    }
+
+    fn is_login_url(&self, candidate: &url::Url) -> bool {
+        self.session.as_ref().is_some_and(|runtime| {
+            runtime.login_url.host_str() == candidate.host_str()
+                && runtime.login_url.path() == candidate.path()
+        })
     }
 
     async fn send_once(
@@ -181,17 +357,25 @@ impl HttpStack {
             // URI are percent-encoded (servers decode; existing % left alone).
             let target = request.parsed().target.clone();
             let absolute_uri = absolute_uri_from_target(&request.url, &target)?;
+            let cookie_header = self
+                .cookies
+                .lock()
+                .unwrap()
+                .apply(&request.url, request.header("cookie"));
             let mut parts = hyper::http::Request::builder()
                 .method(request.parsed().method.as_str())
                 .uri(absolute_uri);
             for h in &request.parsed().headers {
                 if matches!(
                     h.name.as_str(),
-                    "host" | "content-length" | "connection" | "transfer-encoding"
+                    "host" | "content-length" | "connection" | "transfer-encoding" | "cookie"
                 ) {
-                    continue; // hyper owns these
+                    continue; // hyper owns framing; the jar owns cookies
                 }
                 parts = parts.header(&h.name, &h.value);
+            }
+            if let Some(cookie) = &cookie_header {
+                parts = parts.header("cookie", cookie);
             }
             let body_bytes = raw.slice(request.parsed().body.start.min(raw.len())..);
             let req = parts
@@ -240,6 +424,14 @@ impl HttpStack {
             }
         };
         self.release_host(&host);
+        // Store session cookies before logging: every hop (including login and
+        // redirect legs) contributes its Set-Cookie to the jar.
+        {
+            let mut jar = self.cookies.lock().unwrap();
+            for set_cookie in response.headers_all("set-cookie") {
+                jar.store_set_cookie(&request.url, set_cookie);
+            }
+        }
         self.log_exchange(request, Some(response.clone()), &policy.label);
         Ok(response)
     }
@@ -296,6 +488,75 @@ fn redirect_location(response: &Response, base: &url::Url) -> Option<url::Url> {
     }
     let loc = response.header("location")?;
     base.join(loc).ok()
+}
+
+/// Build the configured login request. Credentials are form-encoded and sent
+/// exactly once per login; they never enter the traffic log as a finding.
+fn build_login_request(cfg: &SessionConfig, login_url: &url::Url) -> Result<Request, SendError> {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if let Some(user) = &cfg.username {
+        fields.push((cfg.username_field.clone(), user.clone()));
+    }
+    if let Some(pass) = &cfg.password {
+        fields.push((cfg.password_field.clone(), pass.clone()));
+    }
+    for (k, v) in &cfg.extra_fields {
+        fields.push((k.clone(), v.clone()));
+    }
+    let encoded = {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &fields {
+            serializer.append_pair(k, v);
+        }
+        serializer.finish()
+    };
+
+    let method = cfg.login_method.trim().to_ascii_uppercase();
+    let raw = if method == "GET" {
+        let mut url = login_url.clone();
+        if !encoded.is_empty() {
+            let query = match url.query() {
+                Some(existing) => format!("{existing}&{encoded}"),
+                None => encoded,
+            };
+            url.set_query(Some(&query));
+        }
+        let head = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            origin_form(&url),
+            host_header(&url)
+        );
+        Request::from_raw(url, Bytes::from(head.into_bytes()))
+    } else {
+        let head = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            origin_form(login_url),
+            host_header(login_url),
+            encoded.len(),
+            encoded
+        );
+        Request::from_raw(login_url.clone(), Bytes::from(head.into_bytes()))
+    };
+    Ok(raw)
+}
+
+fn origin_form(url: &url::Url) -> String {
+    let path = if url.path().is_empty() {
+        "/"
+    } else {
+        url.path()
+    };
+    match url.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    }
+}
+
+fn host_header(url: &url::Url) -> String {
+    match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str().unwrap_or("")),
+        None => url.host_str().unwrap_or("").to_string(),
+    }
 }
 
 /// Build the absolute URI hyper routes on: scheme://authority + target line,
@@ -473,5 +734,216 @@ mod tests {
             .unwrap();
         redirect_server.await.unwrap();
         assert_eq!(resp.status(), 302);
+    }
+
+    // ------------------------------------------------------ session fixtures
+
+    #[derive(Default)]
+    struct AuthState {
+        generation: std::sync::atomic::AtomicU64,
+        logins: std::sync::atomic::AtomicU64,
+    }
+
+    impl AuthState {
+        fn expire(&self) {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn logins(&self) -> u64 {
+            self.logins.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    async fn read_http(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        while let Ok(n) = stream.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head_end = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+            .unwrap_or(buf.len());
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (n, v) = line.split_once(':')?;
+                n.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        let mut body = buf[head_end..].to_vec();
+        while body.len() < content_length {
+            let Ok(n) = stream.read(&mut chunk).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_length);
+        (head, String::from_utf8_lossy(&body).to_string())
+    }
+
+    fn header_value(head: &str, name: &str) -> Option<String> {
+        head.lines().find_map(|line| {
+            let (n, v) = line.split_once(':')?;
+            n.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+    }
+
+    /// Login fixture: `POST /login` sets `sid=s<generation>`; `/protected`
+    /// only answers 200 while the presented cookie matches the generation.
+    async fn auth_server() -> (String, Arc<AuthState>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(AuthState::default());
+        let shared = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let state = shared.clone();
+                tokio::spawn(async move {
+                    let (head, body) = read_http(&mut stream).await;
+                    let target = head.split_whitespace().nth(1).unwrap_or("/");
+                    let path = target.split('?').next().unwrap_or("/");
+                    let current = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+
+                    let response = match path {
+                        "/login" => {
+                            let valid = body.contains("username=ada")
+                                && body.contains("password=selene");
+                            if valid {
+                                let next = state
+                                    .generation
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                    + 1;
+                                state
+                                    .logins
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                format!(
+                                    "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: sid=s{next}; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                )
+                            } else {
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                        }
+                        "/" => {
+                            let welcome = if header_value(&head, "cookie")
+                                .is_some_and(|c| c.contains(&format!("sid=s{current}")))
+                            {
+                                "Welcome home"
+                            } else {
+                                "login form"
+                            };
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{welcome}",
+                                welcome.len()
+                            )
+                        }
+                        "/protected" => {
+                            let authed = header_value(&head, "cookie")
+                                .is_some_and(|c| c.contains(&format!("sid=s{current}")));
+                            if authed {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nsecret area".to_string()
+                            } else {
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{}:{}", addr.ip(), addr.port()), state)
+    }
+
+    fn session_cfg(base: &str) -> ScanConfig {
+        let mut cfg = cfg_no_throttle();
+        cfg.session.enabled = true;
+        cfg.session.login_url = Some(format!("{base}/login"));
+        cfg.session.username = Some("ada".into());
+        cfg.session.password = Some("selene".into());
+        cfg.session.success_indicator = Some("Welcome".into());
+        cfg
+    }
+
+    #[tokio::test]
+    async fn login_stores_cookies_and_unlocks_protected_route() {
+        let (base, state) = auth_server().await;
+        let cfg = session_cfg(&base);
+        let stack = HttpStack::new(&cfg);
+        let info = stack.login().await.unwrap();
+        assert!(info.authenticated, "{info:?}");
+        assert_eq!(info.login_status, Some(200));
+        assert!(stack.cookie_names().contains(&"sid".to_string()));
+        assert_eq!(state.logins(), 1);
+
+        let policy = SendPolicy::from_config(&cfg);
+        let response = stack
+            .send(
+                Request::get(format!("{base}/protected").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.body(), b"secret area");
+    }
+
+    #[tokio::test]
+    async fn expired_session_reauthenticates_and_retries_once() {
+        let (base, state) = auth_server().await;
+        let cfg = session_cfg(&base);
+        let stack = HttpStack::new(&cfg);
+        assert!(stack.login().await.unwrap().authenticated);
+
+        let policy = SendPolicy::from_config(&cfg);
+        let protected: url::Url = format!("{base}/protected").parse().unwrap();
+        assert_eq!(
+            stack
+                .send(Request::get(protected.clone()), &policy)
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // Server-side session expiry: the next protected request is 401.
+        state.expire();
+        let response = stack.send(Request::get(protected), &policy).await.unwrap();
+        assert_eq!(response.status(), 200, "retry after re-login must succeed");
+        assert_eq!(state.logins(), 2, "exactly one re-login");
+        assert!(stack.session_info().is_some_and(|info| info.authenticated));
+    }
+
+    #[tokio::test]
+    async fn wrong_credentials_are_reported_not_hidden() {
+        let (base, _state) = auth_server().await;
+        let mut cfg = session_cfg(&base);
+        cfg.session.password = Some("wrong".into());
+        let stack = HttpStack::new(&cfg);
+        let info = stack.login().await.unwrap();
+        assert!(!info.authenticated);
+        assert_eq!(info.login_status, Some(401));
+        assert!(!stack.cookie_names().contains(&"sid".to_string()));
     }
 }

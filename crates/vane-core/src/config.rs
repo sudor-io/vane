@@ -9,6 +9,7 @@
 //! `#[serde(default)]`, so presets are thin diffs.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -20,6 +21,59 @@ pub struct ScanConfig {
     pub insertion_points: InsertionPointConfig,
     pub failure_budget: FailureBudgetConfig,
     pub oast: OastConfig,
+    pub session: SessionConfig,
+}
+
+/// Authenticated-session settings.
+///
+/// A scan logs in once before crawling, keeps the resulting cookies in a jar
+/// owned by the HTTP stack (so crawler, passive, and active traffic all carry
+/// them), and can re-authenticate once when a response looks unauthenticated.
+/// Checks cannot read the password or send without the session: the stack is
+/// still the only I/O gate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SessionConfig {
+    /// Perform the login before the scan.
+    pub enabled: bool,
+    /// Login endpoint. Required when `enabled`.
+    pub login_url: Option<String>,
+    /// `POST` (form body) or `GET` (query string).
+    pub login_method: String,
+    pub username_field: String,
+    pub password_field: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// Additional form fields sent with the credentials (CSRF tokens, tenant).
+    pub extra_fields: BTreeMap<String, String>,
+    /// Cookies to set before the first request (name → value).
+    pub cookies: BTreeMap<String, String>,
+    /// Expected status for a successful login (default: any < 400).
+    pub success_status: Option<u16>,
+    /// Body substring that proves login succeeded (checked when set).
+    pub success_indicator: Option<String>,
+    /// Re-login and retry once when a response is 401/403 or redirects to the
+    /// login URL.
+    pub reauth: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            login_url: None,
+            login_method: "POST".into(),
+            username_field: "username".into(),
+            password_field: "password".into(),
+            username: None,
+            password: None,
+            extra_fields: BTreeMap::new(),
+            cookies: BTreeMap::new(),
+            success_status: None,
+            success_indicator: None,
+            reauth: true,
+        }
+    }
 }
 
 /// Out-of-band listener settings.
@@ -326,6 +380,41 @@ impl ScanConfig {
         if o.http_bind != od_oast.http_bind {
             out.oast.http_bind = o.http_bind.clone();
         }
+
+        let sess = &overlay.session;
+        let sd_sess = &od.session;
+        pick!(out.session.enabled, sess.enabled, sd_sess.enabled);
+        if sess.login_url != sd_sess.login_url {
+            out.session.login_url = sess.login_url.clone();
+        }
+        if sess.login_method != sd_sess.login_method {
+            out.session.login_method = sess.login_method.clone();
+        }
+        if sess.username_field != sd_sess.username_field {
+            out.session.username_field = sess.username_field.clone();
+        }
+        if sess.password_field != sd_sess.password_field {
+            out.session.password_field = sess.password_field.clone();
+        }
+        if sess.username != sd_sess.username {
+            out.session.username = sess.username.clone();
+        }
+        if sess.password != sd_sess.password {
+            out.session.password = sess.password.clone();
+        }
+        if !sess.extra_fields.is_empty() {
+            out.session.extra_fields = sess.extra_fields.clone();
+        }
+        if !sess.cookies.is_empty() {
+            out.session.cookies = sess.cookies.clone();
+        }
+        if sess.success_status != sd_sess.success_status {
+            out.session.success_status = sess.success_status;
+        }
+        if sess.success_indicator != sd_sess.success_indicator {
+            out.session.success_indicator = sess.success_indicator.clone();
+        }
+        pick!(out.session.reauth, sess.reauth, sd_sess.reauth);
         out
     }
 
@@ -397,6 +486,38 @@ wait_ms = 500
         assert_eq!(merged.oast.zone, "callbacks.example.test");
         assert_eq!(merged.oast.wait_ms, 500);
         assert_eq!(merged.oast.dns_bind, "127.0.0.1:0");
+    }
+
+    #[test]
+    fn session_preset_overlays() {
+        let preset = ScanConfig::from_toml_str(
+            r#"
+[session]
+enabled = true
+login_url = "http://app.test/login"
+username = "ada"
+password = "selene"
+success_indicator = "Welcome"
+reauth = false
+
+[session.extra_fields]
+csrf = "tok"
+"#,
+        )
+        .unwrap();
+        let merged = ScanConfig::default().overlay(&preset);
+        assert!(merged.session.enabled);
+        assert_eq!(
+            merged.session.login_url.as_deref(),
+            Some("http://app.test/login")
+        );
+        assert_eq!(merged.session.username.as_deref(), Some("ada"));
+        assert_eq!(
+            merged.session.extra_fields.get("csrf").map(String::as_str),
+            Some("tok")
+        );
+        assert_eq!(merged.session.username_field, "username");
+        assert!(!merged.session.reauth);
     }
 
     #[test]
