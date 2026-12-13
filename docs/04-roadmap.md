@@ -90,11 +90,31 @@ e2e, config, parser), fmt+clippy clean, release build ok. Reproduce with
 
 ## Phase 4 — Depth & breadth (toward v0.9)
 
+### Phase 4a — Authenticated sessions — ✅ DONE
+
+- [x] Cookie jar in the HTTP stack: host-only/`Domain`, `Path`, `Secure`,
+      `Max-Age=0` deletion, config-seeded globals, merge with caller headers
+- [x] Login macro: POST form (default) or GET, custom field names, extra
+      fields (CSRF/tenant), expected status / body indicator
+- [x] Re-authentication: 401/403 or redirect-to-login triggers one shared
+      re-login and a retry (epoch-guarded across concurrent senders)
+- [x] Session truth surfaces in progress, `ScanOutput.session`, and the CLI;
+      failed logins warn instead of silently scanning anonymously
+- [x] `[session]` config in `ScanConfig` with overlay; `examples/session-demo/`
+
+**Exit demo (verified):** fixture target whose homepage links `/account`
+only when authenticated. The session-enabled scan logs in once, crawls
+`/account?q=hello`, and reports reflected XSS (`2097920`) there; the same scan
+without a session never discovers the page. Tests also expire the session
+server-side and prove one re-login + retry. 90 tests green, fmt+clippy clean,
+release build ok.
+
+### Remaining
+
 - [ ] Stored XSS/second-order registry (revisit mechanism)
 - [ ] Template/code-injection breadth (SSTI engines, EL, language RCEs)
 - [ ] HTTP smuggling/desync probes (A5)
 - [ ] Nested insertion points + location swapping
-- [ ] Session profiles (login macro, re-auth), cookie jar per task
 - [ ] `va-store`: SQLite persistence, task checkpoints, resume
 - [ ] Fuzzer subcommand (`va fuzz`, positions from insertion points, Nuclei-style matchers)
 - [ ] Consolidation/dedup + finding fingerprints + delta scans

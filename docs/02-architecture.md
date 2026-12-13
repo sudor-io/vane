@@ -159,7 +159,10 @@ pub enum ConsolidationAction { KeepBoth, KeepNew, KeepExisting, MergeDetails(Str
 > fan-out, RefCell failure budgets). The streaming / `for_each_concurrent` /
 > cancellation-token shape below is the Phase 4+ target. Host-scope active
 > checks remain roadmap; OAST is per-request and its callbacks are flushed
-> after the active stage (see `crates/vane-audit/src/lib.rs`).
+> after the active stage (see `crates/vane-audit/src/lib.rs`). **Phase 4a:**
+> when `[session] enabled`, the runner logs in through the stack before
+> crawling; the stack owns the cookie jar and a one-shot re-auth on
+> 401/403/redirect-to-login ([`07-sessions.md`](07-sessions.md)).
 
 ```rust
 pub async fn run_audit(task: AuditTask, deps: Deps) -> ScanReport {

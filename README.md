@@ -4,11 +4,13 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 3 complete — passive engine, active audit MVP, and
-out-of-band (OAST) blind detection work end-to-end (77 tests green, clippy
-clean, release build ok). See [docs/04-roadmap.md](docs/04-roadmap.md) for the
-phase history, [docs/05-active-audit.md](docs/05-active-audit.md) for the
-as-built active engine, and [docs/06-oast.md](docs/06-oast.md) for OAST.
+**Status:** Phase 4a complete — passive engine, active audit MVP, out-of-band
+(OAST) blind detection, and authenticated sessions work end-to-end (90 tests
+green, clippy clean, release build ok). See
+[docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
+[docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
+engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
+[docs/07-sessions.md](docs/07-sessions.md) for authenticated scanning.
 
 ## What it does today
 
@@ -25,6 +27,10 @@ as-built active engine, and [docs/06-oast.md](docs/06-oast.md) for OAST.
   command injection, and Log4Shell-style JNDI lookups. A callback is Certain
   proof; callbacks that arrive after a check's wait window are correlated at
   end of scan.
+- **Scans authenticated areas**: a login macro (form POST/GET, extra fields,
+  success indicator) runs before discovery; cookies live in the HTTP stack so
+  crawler and every probe carry the session, and a 401 or redirect-to-login
+  triggers one shared re-login and retry.
 - **Tier presets** gate everything: `passive` sends no probes at all,
   `light` runs A1, `medium` adds A2 and OAST, `intrusive` enables the full
   ladder. The activation matrix is proven by test, not promise.
@@ -46,6 +52,11 @@ cargo test
 python3 examples/oast-demo/target.py 18081 &
 ./target/release/vane scan http://127.0.0.1:18081/ \
   --preset examples/oast-demo/preset.toml --out /tmp/oast-report
+
+# session demo: authenticated crawl reaches a protected page
+python3 examples/session-demo/target.py 18082 &
+./target/release/vane scan http://127.0.0.1:18082/ \
+  --preset examples/session-demo/auth.toml --out /tmp/auth-report
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -60,7 +71,7 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | Crate | Role |
 |---|---|
 | `vane-core` | Domain model: Request/Response byte algebra, insertion points, `Phase` gating, findings, failure budgets, active-check contracts |
-| `vane-http` | Throttled hyper stack: per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line |
+| `vane-http` | Throttled hyper stack: per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth |
 | `vane-crawl` | Frontier + link extraction |
 | `vane-oast` | Self-hosted DNS/HTTP catch-alls, payload minting, poller, correlator |
 | `vane-checks` | Passive + active + blind check corpus, reflection engine, issue catalog |
@@ -83,6 +94,7 @@ medium/intrusive).
 | [docs/04-roadmap.md](docs/04-roadmap.md) | Phased build plan with exit demos and risk register |
 | [docs/05-active-audit.md](docs/05-active-audit.md) | **As-built** active-audit engine (Phase 2): insertion-point algebra, contracts, reflection, checks, probe routing, extension guide |
 | [docs/06-oast.md](docs/06-oast.md) | **As-built** OAST & blind detection (Phase 3): listener, payload algebra, blind checks, late correlation, config, extension guide |
+| [docs/07-sessions.md](docs/07-sessions.md) | **As-built** authenticated sessions (Phase 4a): config, cookie jar, login/re-auth, runner integration, limitations |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:
