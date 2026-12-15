@@ -9,15 +9,16 @@ mappings: `../../burp-va-research/resources/knowledge-base/Issues/`.
 **This catalog is factual reference data** (issue names, severity conventions are
 not copyrightable expression; remediation TEXT must be rewritten in our own words).
 
-> **As-built (Phase 4b):** shipped checks so far — passive: 18 (Group D core),
-> active: `xss.reflected`, `sqli.error`, `traversal.file`, `redirect.open`,
-> `jwt.none`, `ssti.expression`, `el.expression` (see
-> [`05-active-audit.md`](05-active-audit.md) §4); blind/OAST:
-> `ssrf.oast`, `xxe.oast`, `cmdi.oast`, `log4shell.jndi`, plus five
-> `codeinjection.*` runtime probes (see [`06-oast.md`](06-oast.md) §3). The
-> `check id` column below is the *target corpus*; unfilled ids are roadmap,
-> marked per group. 55 issue definitions shipped in `issue-defs/*.toml`; the
-> full 190 remain the coverage target.
+> **As-built (Phase 4g):** shipped checks so far — passive: 18 (Group D core);
+> active: `xss.reflected`, `xss.stored` (S2), `sqli.error`, `traversal.file`,
+> `redirect.open`, `jwt.none`, `ssti.expression`, `el.expression` (see
+> [`05-active-audit.md`](05-active-audit.md)); blind/OAST: `ssrf.oast`,
+> `xxe.oast`, `cmdi.oast`, `log4shell.jndi`, plus five `codeinjection.*`
+> runtime probes (see [`06-oast.md`](06-oast.md) §3). The `check id` column
+> below is the *target corpus*; unfilled ids are roadmap, marked per group.
+> 38 issue definitions ship in `issue-defs/*.toml` (35 used by shipped
+> checks; 3 are catalog-only placeholders); the full 190 remain the coverage
+> target.
 
 ## Group A — Injection family (reflection/context analysis + error signatures)
 
@@ -132,14 +133,14 @@ Detection machinery: payload canaries → context-aware reflection → sink clas
 
 ## Catalog data format (`issue-defs/*.toml`)
 
-> **As-built (Phase 4d):** the shipped catalog is TOML — `issue-defs/
-> {headers,cookies,creds,cors,active,oast}.toml`, 56 definitions embedded into
+> **As-built (Phase 4g):** the shipped catalog is TOML — `issue-defs/
+> {headers,cookies,creds,cors,active,oast}.toml`, 38 definitions embedded into
 > the binary via `include_str!` and loaded by `vane-checks`' `TomlCatalog`
-> (`crates/vane-checks/src/catalog.rs`). The 13 active defs use real Burp
+> (`crates/vane-checks/src/catalog.rs`). The 14 active defs use real Burp
 > typeIndexes (`2097920` XSS reflected, `2097936` XSS stored, `1049088` SQLi,
 > `1049344` traversal, `5243136` redirect, `2099457` JWT-none, `1052800` SSTI,
-> `1052448` EL injection, and the five A3 code-injection ids in `06-oast.md`);
-> the 9 blind defs use
+> `1052448` EL injection, and the five A3 code-injection ids in `06-oast.md`;
+> `2099459` JWT-weak-HMAC is a catalog-only placeholder). The 4 blind defs use
 > `3146256` (external HTTP interaction), `1049600` (XXE), `1048832`
 > (OS command injection), `3146240` (external DNS interaction / JNDI).
 > All prose is our own — clean-room. The `detection:` field below remains a
