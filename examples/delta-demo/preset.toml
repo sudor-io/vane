@@ -1,0 +1,8 @@
+# Delta-scan demo: light active tier, polite rate so two scans finish quickly.
+[selection]
+passive = true
+light_active = true
+medium_active = false
+
+[execution]
+max_requests_per_second = 200

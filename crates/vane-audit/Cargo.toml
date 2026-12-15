@@ -21,3 +21,4 @@ tracing = { workspace = true }
 [dev-dependencies]
 bytes = { workspace = true }
 base64 = "0.22"
+vane-store = { path = "../vane-store" }

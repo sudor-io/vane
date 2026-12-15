@@ -53,6 +53,10 @@ enum Commands {
         /// Report output base path (writes <base>.html and <base>.json).
         #[arg(long, default_value = "vane-report")]
         out: String,
+        /// SQLite store path: persist this run and report the delta against
+        /// the target's previous run.
+        #[arg(long)]
+        store: Option<String>,
     },
 }
 
@@ -190,7 +194,12 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Scan { url, preset, out } => {
+        Commands::Scan {
+            url,
+            preset,
+            out,
+            store,
+        } => {
             let target: url::Url = url.parse().context("parsing start URL")?;
             let cfg = match preset {
                 Some(p) => {
@@ -205,6 +214,18 @@ async fn main() -> Result<()> {
                 eprintln!("· {msg}");
             })
             .await?;
+
+            let recorded = match &store {
+                Some(path) => {
+                    let db = vane_store::Store::open(path)?;
+                    Some(db.record_scan(
+                        &output.target,
+                        output.sitemap.pages.len(),
+                        &output.findings,
+                    )?)
+                }
+                None => None,
+            };
 
             let html_path = format!("{out}.html");
             let json_path = format!("{out}.json");
@@ -251,6 +272,34 @@ async fn main() -> Result<()> {
             }
             for f in output.findings.iter().filter(|f| f.oast.is_empty()) {
                 println!("  [{}] {} — {}", f.severity.as_str(), f.name, f.url);
+            }
+            if let (Some(rec), Some(db_path)) = (&recorded, &store) {
+                println!(
+                    "store: run #{} in {db_path} ({} findings)",
+                    rec.run.id, rec.run.findings_count
+                );
+                match rec.delta.previous_run {
+                    Some(prev) => {
+                        println!(
+                            "delta vs run #{prev}: {} new, {} persisting, {} resolved",
+                            rec.delta.new.len(),
+                            rec.delta.persisting.len(),
+                            rec.delta.resolved.len()
+                        );
+                        for f in &rec.delta.new {
+                            println!("  [new] [{}] {} — {}", f.severity.as_str(), f.name, f.url);
+                        }
+                        for f in &rec.delta.resolved {
+                            println!(
+                                "  [resolved] [{}] {} — {}",
+                                f.severity.as_str(),
+                                f.name,
+                                f.url
+                            );
+                        }
+                    }
+                    None => println!("delta: first recorded run for this target"),
+                }
             }
             println!("reports: {html_path}, {json_path}");
             Ok(())

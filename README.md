@@ -4,11 +4,11 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 4e complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 4f complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
-per-language code injection, stored/second-order XSS, and nested insertion
-points with location swapping work end-to-end (113 tests green, clippy clean,
-release build ok). See
+per-language code injection, stored/second-order XSS, nested insertion points
+with location swapping, and SQLite persistence with delta scans work
+end-to-end (121 tests green, clippy clean, release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
@@ -36,6 +36,10 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
   are decoded and their children audited as `outer.inner`, and each parameter
   is also tried in the other request locations (`name@param_cookie` etc.),
   synthesising a form body or `Cookie` header when the request has none.
+- **Persists runs and reports deltas**: `vane scan --store <db>` records each
+  run in embedded SQLite (fingerprint-keyed findings, evidence exchanges in a
+  SHA-256 content-addressed blob store, per-run checkpoints) and prints the
+  delta against the target's previous run — new, persisting, and resolved.
 - **Proves blind bugs out-of-band**: a self-hosted OAST listener (UDP DNS +
   TCP HTTP catch-alls) plus nine blind probes — SSRF, blind XXE, blind OS
   command injection, Log4Shell-style JNDI lookups, and code-execution sinks
@@ -92,6 +96,12 @@ python3 examples/stored-xss-demo/target.py 18086 &
 python3 examples/insertion-depth-demo/target.py 18087 &
 ./target/release/vane scan http://127.0.0.1:18087/ \
   --preset examples/insertion-depth-demo/preset.toml --out /tmp/insertion-depth-report
+
+# delta demo: scan vulnerable then fixed into the same --store database
+python3 examples/delta-demo/target.py 18088 vulnerable &
+./target/release/vane scan http://127.0.0.1:18088/ \
+  --preset examples/delta-demo/preset.toml --store /tmp/vane-delta.db \
+  --out /tmp/delta-run1
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -112,7 +122,8 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | `vane-checks` | Passive + active + blind check corpus, reflection engine, issue catalog |
 | `vane-audit` | The runner: crawl → passive → active fan-out → late OAST correlation → consolidation |
 | `vane-report` | HTML/JSON renderers |
-| `vane-cli` | `vane send`, `vane phases` |
+| `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, checkpoints, delta computation |
+| `vane-cli` | `vane send`, `vane phases`, `vane scan [--store]` |
 
 Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
 numeric ids, our own text) and `presets/tiers/*.toml` (passive/light/
@@ -130,6 +141,7 @@ medium/intrusive).
 | [docs/05-active-audit.md](docs/05-active-audit.md) | **As-built** active-audit engine (Phase 2): insertion-point algebra, contracts, reflection, checks, probe routing, extension guide |
 | [docs/06-oast.md](docs/06-oast.md) | **As-built** OAST & blind detection (Phase 3): listener, payload algebra, blind checks, late correlation, config, extension guide |
 | [docs/07-sessions.md](docs/07-sessions.md) | **As-built** authenticated sessions (Phase 4a): config, cookie jar, login/re-auth, runner integration, limitations |
+| [docs/08-store.md](docs/08-store.md) | **As-built** persistence & delta scans (Phase 4f): schema, blob store, checkpoints, delta semantics, CLI |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

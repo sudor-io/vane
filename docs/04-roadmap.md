@@ -201,13 +201,37 @@ the scan reports two **Cross-site scripting (reflected)** (`2097920`) findings �
 `next.q` on `/proxy` and `tenant@param_cookie` on `/profile`; a default light
 scan reports neither. 113 tests green, fmt+clippy clean, release build ok.
 
+### Phase 4f — Persistence & delta scans (`vane-store`) — ✅ DONE
+
+- [x] New `vane-store` crate: embedded SQLite (`rusqlite`, bundled), schema for
+      `runs`, `findings` (fingerprint-keyed), `finding_evidence`, `blobs`, and
+      per-run `checkpoints`; `Store::open` / `open_in_memory`
+- [x] `record_scan(target, pages, findings)` inserts the run, persists
+      consolidated findings and evidence exchanges (request/response raw bytes
+      in a SHA-256 content-addressed blob store), finishes the run, and returns
+      a delta against the target's previous finished run
+- [x] Delta classification: `new`, `persisting`, `resolved` by finding
+      fingerprint; per-target isolation; unfinished runs ignored
+- [x] Checkpoint primitives (`set_checkpoint`, `checkpoint`, `checkpoints`)
+      that survive reopen; runner-side resume wiring remains on the list below
+- [x] CLI `vane scan --store <db>` records the run and prints the delta
+      summary with new/resolved findings; reports remain unchanged without it
+- [x] Unit tests in `vane-store`, `e2e_store.rs` (two scans with one sink
+      fixed and one introduced), and `examples/delta-demo/`
+
+**Exit demo (verified):** `examples/delta-demo/` starts `vulnerable` then
+`fixed`; into the same `--store` database, run 1 records `/stable` and
+`/flaky` as new, run 2 prints `delta vs run #1: 1 new, 6 persisting, 1
+resolved` — XSS new on `/fresh`, persisting on `/stable`, resolved on
+`/flaky`. 121 tests green, fmt+clippy clean, release build ok.
+
 ### Remaining
 
 - [ ] JNDI/OGNL/SpEL gadget chains beyond evaluation proof
 - [ ] HTTP smuggling/desync probes (A5)
-- [ ] `va-store`: SQLite persistence, task checkpoints, resume
+- [ ] Scan resume from stored checkpoints (rehydrate crawled pages, skip
+      completed phases)
 - [ ] Fuzzer subcommand (`va fuzz`, positions from insertion points, Nuclei-style matchers)
-- [ ] Consolidation/dedup + finding fingerprints + delta scans
 
 ## Phase 5 — v1.0 (product surface)
 

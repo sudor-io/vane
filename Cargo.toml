@@ -7,6 +7,7 @@ members = [
     "crates/vane-crawl",
     "crates/vane-oast",
     "crates/vane-report",
+    "crates/vane-store",
     "crates/vane-audit",
     "crates/vane-cli",
 ]
