@@ -173,11 +173,38 @@ parameter `comment`, with two evidence exchanges; `/safe` and `/echo` yield no
 stored finding, and the default light preset disables S2. 103 tests green,
 fmt+clippy clean, release build ok.
 
+### Phase 4e — Nested insertion points + location swapping — ✅ DONE
+
+- [x] `InsertionPoint` gains `prefix` and `create_form_body` (constructors
+      `splice()` / `appended()`); `build_request` emits `prefix + payload` and
+      can introduce a form body or a `Cookie` header when the request lacks one
+- [x] **Nested derivation** (`use_nested`, `nested_depth`, default 2): decode
+      each derived value with an offset map, recurse into JSON objects
+      (`blob.user`), forwarded URLs/queries (`next.q`), and form-encoded
+      strings (`data.role`); mapped ranges keep the splice/round-trip invariant
+- [x] **Location swapping** (`use_location_swapping`): offer each
+      query/body/cookie parameter at the other two locations as
+      `<name>@<kind>`; an existing `Cookie` line is appended to, otherwise a
+      `Cookie` header is synthesised at the end of the head
+- [x] Config overlay carries `nested_depth`; `presets/tiers/medium.toml` and
+      `intrusive.toml` enable both transforms (light default stays flat);
+      `skip_parameters` matches nested suffixes (`outer.skip`) and swap names
+      (`name@kind`)
+- [x] Unit tests for each shape and both swap targets; `e2e_insertion_depth.rs`
+      and `examples/insertion-depth-demo/` prove a nested query and a
+      cookie-only sink are found with the transforms on and invisible without
+
+**Exit demo (verified):** `examples/insertion-depth-demo/` serves
+`/proxy?next=%2Fsearch%3Fq%3Dhello` (renders the forwarded `q`) and
+`/profile?tenant=guest` (reads only the `tenant` cookie). With the demo preset
+the scan reports two **Cross-site scripting (reflected)** (`2097920`) findings —
+`next.q` on `/proxy` and `tenant@param_cookie` on `/profile`; a default light
+scan reports neither. 113 tests green, fmt+clippy clean, release build ok.
+
 ### Remaining
 
 - [ ] JNDI/OGNL/SpEL gadget chains beyond evaluation proof
 - [ ] HTTP smuggling/desync probes (A5)
-- [ ] Nested insertion points + location swapping
 - [ ] `va-store`: SQLite persistence, task checkpoints, resume
 - [ ] Fuzzer subcommand (`va fuzz`, positions from insertion points, Nuclei-style matchers)
 - [ ] Consolidation/dedup + finding fingerprints + delta scans

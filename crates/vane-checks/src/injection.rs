@@ -208,12 +208,12 @@ mod tests {
     use vane_core::InsertionKind;
 
     fn ip(name: &str, start: usize) -> InsertionPoint {
-        InsertionPoint {
-            kind: InsertionKind::ParamUrl,
-            name: name.into(),
-            base_value: b"x".to_vec(),
-            range: start..start + 1,
-        }
+        InsertionPoint::splice(
+            InsertionKind::ParamUrl,
+            name,
+            b"x".to_vec(),
+            start..start + 1,
+        )
     }
 
     #[test]

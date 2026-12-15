@@ -4,10 +4,11 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 4d complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 4e complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
-per-language code injection, and stored/second-order XSS work end-to-end (103
-tests green, clippy clean, release build ok). See
+per-language code injection, stored/second-order XSS, and nested insertion
+points with location swapping work end-to-end (113 tests green, clippy clean,
+release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
@@ -30,6 +31,11 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
   that renders in an executable position. Findings anchor at the injection
   URL with both the injection and detonation exchanges; escaped storage and
   same-page reflection are not reported. (S2 phase: medium tier and up.)
+- **Reaches hidden insertion points**: at the medium tier and up, values that
+  contain structure (a forwarded URL, a form-encoded string, a JSON object)
+  are decoded and their children audited as `outer.inner`, and each parameter
+  is also tried in the other request locations (`name@param_cookie` etc.),
+  synthesising a form body or `Cookie` header when the request has none.
 - **Proves blind bugs out-of-band**: a self-hosted OAST listener (UDP DNS +
   TCP HTTP catch-alls) plus nine blind probes — SSRF, blind XXE, blind OS
   command injection, Log4Shell-style JNDI lookups, and code-execution sinks
@@ -81,6 +87,11 @@ python3 examples/code-injection-demo/target.py 18085 &
 python3 examples/stored-xss-demo/target.py 18086 &
 ./target/release/vane scan http://127.0.0.1:18086/ \
   --preset examples/stored-xss-demo/preset.toml --out /tmp/stored-xss-report
+
+# insertion-depth demo: a nested query and a cookie-only sink
+python3 examples/insertion-depth-demo/target.py 18087 &
+./target/release/vane scan http://127.0.0.1:18087/ \
+  --preset examples/insertion-depth-demo/preset.toml --out /tmp/insertion-depth-report
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked

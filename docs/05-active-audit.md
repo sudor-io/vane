@@ -16,14 +16,16 @@ crawl → pages → derive_insertion_points(req) → for each check×IP:
 
 ## 1. Insertion-point algebra (`vane-core/src/insertion.rs`, `derive.rs`)
 
-An insertion point is exactly four things:
+An insertion point is four fields plus two swap aids:
 
 ```rust
 pub struct InsertionPoint {
     pub kind: InsertionKind,       // param_url, param_body, param_cookie, …
-    pub name: String,              // "q", "session", "Authorization", …
+    pub name: String,              // "q", "session", "Authorization", "next.q", "tenant@param_cookie"
     pub base_value: Vec<u8>,       // original bytes (evidence + restore)
     pub range: Range<usize>,       // byte offsets into the RAW base request
+    pub prefix: Vec<u8>,           // swap-only: `<sep><name>=` emitted before the payload
+    pub create_form_body: bool,    // swap-only: introduce a form body + Content-Type
 }
 ```
 
@@ -31,9 +33,9 @@ Everything a check does to mutate a request reduces to one primitive:
 
 ```rust
 impl InsertionPoint {
-    pub fn build_request(&self, base: &Request, payload: &[u8]) -> Request {
-        base.splice(self.range.clone(), payload)   // byte-surgery, not re-serialization
-    }
+    pub fn build_request(&self, base: &Request, payload: &[u8]) -> Request
+    // splice replaces exactly `range`; appended points insert `prefix + payload`
+    // at an empty range (and may add a form body / Cookie header first)
 }
 ```
 
@@ -67,6 +69,22 @@ yet auto-derived (XML, multipart, GraphQL → roadmap):
 is a **pure function** of (request, config): no I/O, no clock, no randomness —
 proptestable and deterministic. Caps (`max_insertion_points_per_request`,
 kind allowlist) come from the same config the presets set.
+
+Two opt-in transform stages run before the cap and skip-list (off in the light
+default; enabled by `presets/tiers/medium.toml` and `intrusive.toml`):
+
+- **Nested derivation** (`use_nested`, `nested_depth`, default 2): a derived
+  value that itself holds structure is decoded and its children become points.
+  Supported shapes are JSON objects (`blob.user`), forwarded URLs / query
+  strings (`next.q`), and form-encoded values (`data.role`). Decoded offsets
+  are mapped back to raw bytes through `decode_with_map`, so the splice still
+  lands inside the original encoding and the round-trip property holds.
+- **Location swapping** (`use_location_swapping`): every query/body/cookie
+  parameter is offered at the other two locations as `<name>@<kind>`
+  (e.g. `tenant@param_cookie`). Appended points insert `<sep><name>=<payload>`
+  at the end of the target location; when the request has no body or no
+  `Cookie` line, the point introduces a form body (`Content-Type` added) or a
+  `Cookie` header so the server actually parses the swapped value.
 
 ## 2. Contracts (`vane-core/src/active.rs`)
 
@@ -245,7 +263,6 @@ automatic via `phase()`). That is the whole point of the contract design.
 ## 9. Deliberately not yet built (roadmap pointers)
 
 - Boolean/time-based SQLi, baseline sampling → Phase 4 depth.
-- Nested insertion points, location swapping → Phase 4.
 - Stored/second-order XSS → shipped in Phase 4d (`xss.stored`, S2; a
   registry plus a runner revisit pass, see [`04-roadmap.md`](04-roadmap.md)).
 - Broader code-injection corpus (OGNL/SpEL object graphs, PHP/Perl/Ruby/

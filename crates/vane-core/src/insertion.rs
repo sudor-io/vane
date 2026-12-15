@@ -83,14 +83,81 @@ pub struct InsertionPoint {
     pub base_value: Vec<u8>,
     /// Byte offsets into the base request's raw bytes.
     pub range: Range<usize>,
+    /// Bytes emitted immediately before the payload. Ordinary splice points
+    /// leave this empty; location-swapping points append `<sep><name>=` to a
+    /// location that did not already carry the parameter.
+    pub prefix: Vec<u8>,
+    /// When set, `build_request` introduces a form body (adding a form
+    /// `Content-Type` header) so a parameter can be swapped into a request
+    /// that had no body to begin with.
+    pub create_form_body: bool,
 }
 
 impl InsertionPoint {
-    /// Build the payload-bearing request for `base` by splicing `payload`
-    /// into this point's range.
-    pub fn build_request(&self, base: &Request, payload: &[u8]) -> Request {
-        base.splice(self.range.clone(), payload)
+    /// An ordinary point: the payload replaces `range`.
+    pub fn splice(
+        kind: InsertionKind,
+        name: impl Into<String>,
+        base_value: Vec<u8>,
+        range: Range<usize>,
+    ) -> Self {
+        Self {
+            kind,
+            name: name.into(),
+            base_value,
+            range,
+            prefix: Vec::new(),
+            create_form_body: false,
+        }
     }
+
+    /// A location-swapping point: `<prefix><payload>` is inserted at `position`
+    /// (an empty range), optionally creating a form body first.
+    pub fn appended(
+        kind: InsertionKind,
+        name: impl Into<String>,
+        position: usize,
+        prefix: Vec<u8>,
+        create_form_body: bool,
+    ) -> Self {
+        Self {
+            kind,
+            name: name.into(),
+            base_value: Vec::new(),
+            range: position..position,
+            prefix,
+            create_form_body,
+        }
+    }
+
+    /// Build the payload-bearing request for `base` by splicing `payload`
+    /// (with this point's prefix) into its range.
+    pub fn build_request(&self, base: &Request, payload: &[u8]) -> Request {
+        let mut injected = Vec::with_capacity(self.prefix.len() + payload.len());
+        injected.extend_from_slice(&self.prefix);
+        injected.extend_from_slice(payload);
+        if self.create_form_body {
+            return build_with_form_body(base, &injected);
+        }
+        base.splice(self.range.clone(), &injected)
+    }
+}
+
+/// Introduce a form body carrying `body` into a request that had none, adding
+/// the `Content-Type` header so the server parses it. Used by location
+/// swapping on requests without an existing body.
+fn build_with_form_body(base: &Request, body: &[u8]) -> Request {
+    let raw = base.raw();
+    let head = base.parsed().head.clone();
+    // `head.end` is just past the terminating CRLFCRLF; insert the header
+    // between the two CRLFs and append the body after the head.
+    let insert_at = head.end.saturating_sub(2).min(raw.len());
+    let mut out = Vec::with_capacity(raw.len() + 60 + body.len());
+    out.extend_from_slice(&raw[..insert_at]);
+    out.extend_from_slice(b"Content-Type: application/x-www-form-urlencoded\r\n");
+    out.extend_from_slice(&raw[insert_at..]);
+    out.extend_from_slice(body);
+    Request::from_raw(base.url.clone(), bytes::Bytes::from(out))
 }
 
 #[cfg(test)]
@@ -104,12 +171,12 @@ mod tests {
         let raw = b"GET /search?q=original HTTP/1.1\r\nHost: x.test\r\n\r\n";
         let base = Request::from_raw(url, Bytes::from_static(raw));
         let start = raw.windows(6).position(|w| w == b"origin").unwrap();
-        let ip = InsertionPoint {
-            kind: InsertionKind::ParamUrl,
-            name: "q".into(),
-            base_value: b"original".to_vec(),
-            range: start..start + 8,
-        };
+        let ip = InsertionPoint::splice(
+            InsertionKind::ParamUrl,
+            "q",
+            b"original".to_vec(),
+            start..start + 8,
+        );
         let built = ip.build_request(&base, b"<script>");
         let text = String::from_utf8_lossy(built.raw());
         assert!(text.contains("/search?q=<script>"));

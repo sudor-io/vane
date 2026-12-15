@@ -1,0 +1,12 @@
+# Insertion-depth demo: nested derivation + location swapping (medium tier).
+[selection]
+passive = true
+light_active = true
+medium_active = true
+
+[insertion_points]
+use_nested = true
+use_location_swapping = true
+
+[execution]
+max_requests_per_second = 200

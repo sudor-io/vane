@@ -604,12 +604,12 @@ mod tests {
     use bytes::Bytes;
 
     fn ip(name: &str, value: &str) -> InsertionPoint {
-        InsertionPoint {
-            kind: InsertionKind::ParamUrl,
-            name: name.into(),
-            base_value: value.as_bytes().to_vec(),
-            range: 0..0,
-        }
+        InsertionPoint::splice(
+            InsertionKind::ParamUrl,
+            name,
+            value.as_bytes().to_vec(),
+            0..0,
+        )
     }
 
     #[test]
@@ -622,12 +622,8 @@ mod tests {
 
     #[test]
     fn json_payloads_are_quoted() {
-        let json_ip = InsertionPoint {
-            kind: InsertionKind::ParamJson,
-            name: "url".into(),
-            base_value: b"\"x\"".to_vec(),
-            range: 0..0,
-        };
+        let json_ip =
+            InsertionPoint::splice(InsertionKind::ParamJson, "url", b"\"x\"".to_vec(), 0..0);
         assert_eq!(
             crate::helpers::encode_splice(&json_ip, "a\"b"),
             b"\"a\\\"b\"".to_vec()

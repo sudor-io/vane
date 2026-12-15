@@ -214,6 +214,8 @@ pub struct InsertionPointConfig {
     pub quick_kinds: Vec<String>,
     pub use_nested: bool,
     pub use_location_swapping: bool,
+    /// How many levels of nested derivation to attempt (1 = direct children).
+    pub nested_depth: usize,
     /// Parameter names to skip entirely.
     pub skip_parameters: Vec<String>,
 }
@@ -237,6 +239,7 @@ impl Default for InsertionPointConfig {
             quick_kinds: vec!["param_url".into(), "param_body".into()],
             use_nested: false,
             use_location_swapping: false,
+            nested_depth: 2,
             skip_parameters: Vec::new(),
         }
     }
@@ -349,6 +352,9 @@ impl ScanConfig {
             ip.use_location_swapping,
             ipd.use_location_swapping
         );
+        if ip.nested_depth != ipd.nested_depth {
+            out.insertion_points.nested_depth = ip.nested_depth;
+        }
         if !ip.skip_parameters.is_empty() {
             out.insertion_points.skip_parameters = ip.skip_parameters.clone();
         }
@@ -452,6 +458,28 @@ mod tests {
             "untouched fields survive"
         );
         assert_eq!(merged.execution.parallelism, base.execution.parallelism);
+    }
+
+    #[test]
+    fn medium_tier_enables_deeper_insertion_points() {
+        let merged = ScanConfig::default().overlay(
+            &ScanConfig::from_toml_str(include_str!("../../../presets/tiers/medium.toml")).unwrap(),
+        );
+        assert!(merged.selection.medium_active);
+        assert!(
+            merged.insertion_points.use_nested,
+            "medium must derive nested points"
+        );
+        assert!(
+            merged.insertion_points.use_location_swapping,
+            "medium must swap parameter locations"
+        );
+        assert_eq!(merged.insertion_points.nested_depth, 2);
+
+        // The light default stays flat so everyday scans do not multiply work.
+        let light = ScanConfig::default();
+        assert!(!light.insertion_points.use_nested);
+        assert!(!light.insertion_points.use_location_swapping);
     }
 
     #[test]

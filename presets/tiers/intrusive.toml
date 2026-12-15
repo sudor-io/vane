@@ -5,6 +5,10 @@ light_active = true
 medium_active = true
 intrusive_active = true
 
+[insertion_points]
+use_nested = true
+use_location_swapping = true
+
 [execution]
 speed = "thorough"
 accuracy = "minimise_false_negatives"

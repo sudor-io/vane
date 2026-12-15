@@ -1,9 +1,13 @@
-# Tier preset: adds medium active phases (A3/A4).
+# Tier preset: adds medium active phases (A3/A4) and deeper insertion points.
 [selection]
 passive = true
 light_active = true
 medium_active = true
 intrusive_active = false
+
+[insertion_points]
+use_nested = true
+use_location_swapping = true
 
 [oast]
 enabled = true
