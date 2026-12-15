@@ -1,0 +1,16 @@
+# Code-injection demo: A3 probes plus OAST, on fixed loopback ports.
+[selection]
+passive = true
+light_active = true
+medium_active = true
+intrusive_active = true
+
+[oast]
+enabled = true
+zone = "oast.vane.test"
+wait_ms = 1200
+dns_bind = "127.0.0.1:15354"
+http_bind = "127.0.0.1:18084"
+
+[execution]
+max_requests_per_second = 200

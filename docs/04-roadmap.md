@@ -126,11 +126,29 @@ release build ok.
 with probe evidence, and no injection finding on `/reflect`. 95 tests green,
 fmt+clippy clean, release build ok.
 
+### Phase 4c — Language code injection — ✅ DONE
+
+- [x] Five OAST-confirmed runtime checks, table-driven in
+      `vane-checks/src/blind_checks.rs`: PHP (`1051648`), server-side
+      JavaScript (`1051904`), Perl (`1052160`), Ruby (`1052416`), Python
+      (`1052432`) — all A3
+- [x] One minted callback per parameter, sent through every syntax template;
+      any callback proves the request was executed as code
+- [x] Path segments skipped (code fragments cannot be path bytes); JSON/body
+      encodings follow the insertion-point syntax
+- [x] Cross-language precision proven by fixture: each endpoint executes only
+      its own payload shape, so one finding lands per runtime
+
+**Exit demo (verified):** `e2e_code_injection.rs` scans five planted endpoints
+against a real OAST listener and asserts each finding on its own endpoint with
+an HTTP callback; a light-tier scan produces none. Live demo:
+`examples/code-injection-demo/` reports all five with callbacks. 99 tests
+green, fmt+clippy clean, release build ok.
+
 ### Remaining
 
 - [ ] Stored XSS/second-order registry (revisit mechanism)
-- [ ] Broader code-injection corpus (OGNL/SpEL gadget chains, PHP/Perl/Ruby/
-      Python code wrappers)
+- [ ] JNDI/OGNL/SpEL gadget chains beyond evaluation proof
 - [ ] HTTP smuggling/desync probes (A5)
 - [ ] Nested insertion points + location swapping
 - [ ] `va-store`: SQLite persistence, task checkpoints, resume

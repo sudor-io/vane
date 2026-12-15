@@ -79,3 +79,53 @@ cwe = ["CWE-321"]
 phase = "A1"
 summary = "The token's HMAC signature verifies against a trivially guessable secret, allowing tokens to be forged for any identity the claims carry."
 references = ["https://portswigger.net/web-security/jwt/algorithm-confusion"]
+
+[[def]]
+id = 1051648
+slug = "php-code-injection"
+name = "PHP code injection"
+typical_severity = "high"
+cwe = ["CWE-94"]
+phase = "A3"
+summary = "User input is passed to a PHP evaluation sink (eval, include, preg_replace /e, call_user_func) instead of being treated as data, so injected PHP statements run with the application's privileges."
+references = ["https://owasp.org/www-community/attacks/Code_Injection"]
+
+[[def]]
+id = 1051904
+slug = "server-side-js-code-injection"
+name = "Server-side JavaScript code injection"
+typical_severity = "high"
+cwe = ["CWE-94"]
+phase = "A3"
+summary = "User input reaches an eval-like sink in a Node.js or other server-side JavaScript runtime, allowing the request to construct and execute arbitrary script."
+references = ["https://owasp.org/www-community/attacks/Code_Injection"]
+
+[[def]]
+id = 1052160
+slug = "perl-code-injection"
+name = "Perl code injection"
+typical_severity = "high"
+cwe = ["CWE-94"]
+phase = "A3"
+summary = "User input is interpolated into Perl code that is then evaluated, so request data can add statements and run commands under the application account."
+references = ["https://owasp.org/www-community/attacks/Code_Injection"]
+
+[[def]]
+id = 1052416
+slug = "ruby-code-injection"
+name = "Ruby code injection"
+typical_severity = "high"
+cwe = ["CWE-94"]
+phase = "A3"
+summary = "User input is interpolated into Ruby source that is evaluated (eval, instance_eval, send), so request data becomes executable Ruby."
+references = ["https://owasp.org/www-community/attacks/Code_Injection"]
+
+[[def]]
+id = 1052432
+slug = "python-code-injection"
+name = "Python code injection"
+typical_severity = "high"
+cwe = ["CWE-94"]
+phase = "A3"
+summary = "User input is passed to a Python evaluation sink (eval, exec, pickle, template compilation), allowing request data to run as Python code."
+references = ["https://owasp.org/www-community/attacks/Code_Injection"]

@@ -4,9 +4,10 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 4b complete — passive engine, active audit MVP, out-of-band
-(OAST) blind detection, authenticated sessions, and template/expression
-injection work end-to-end (95 tests green, clippy clean, release build ok). See
+**Status:** Phase 4c complete — passive engine, active audit MVP, out-of-band
+(OAST) blind detection, authenticated sessions, template/expression injection,
+and per-language code injection work end-to-end (99 tests green, clippy clean,
+release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
@@ -25,10 +26,11 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
   Template-family findings require the expression's arithmetic product in the
   response, with the literal payload absent: reflection is never reported.
 - **Proves blind bugs out-of-band**: a self-hosted OAST listener (UDP DNS +
-  TCP HTTP catch-alls) plus four blind probes — SSRF, blind XXE, blind OS
-  command injection, and Log4Shell-style JNDI lookups. A callback is Certain
-  proof; callbacks that arrive after a check's wait window are correlated at
-  end of scan.
+  TCP HTTP catch-alls) plus nine blind probes — SSRF, blind XXE, blind OS
+  command injection, Log4Shell-style JNDI lookups, and code-execution sinks
+  for PHP, server-side JavaScript, Perl, Ruby, and Python. A callback is
+  Certain proof; callbacks that arrive after a check's wait window are
+  correlated at end of scan.
 - **Scans authenticated areas**: a login macro (form POST/GET, extra fields,
   success indicator) runs before discovery; cookies live in the HTTP stack so
   crawler and every probe carry the session, and a 401 or redirect-to-login
@@ -64,6 +66,11 @@ python3 examples/session-demo/target.py 18082 &
 python3 examples/injection-demo/target.py 18083 &
 ./target/release/vane scan http://127.0.0.1:18083/ \
   --preset examples/injection-demo/preset.toml --out /tmp/injection-report
+
+# code-injection demo: five runtimes, each proven by an OAST callback
+python3 examples/code-injection-demo/target.py 18085 &
+./target/release/vane scan http://127.0.0.1:18085/ \
+  --preset examples/code-injection-demo/preset.toml --out /tmp/code-injection-report
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
