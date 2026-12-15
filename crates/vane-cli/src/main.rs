@@ -70,6 +70,12 @@ enum Commands {
         #[arg(long = "checks", value_name = "PATH")]
         checks: Vec<String>,
     },
+    /// Run the Model Context Protocol server over stdio (agent control plane).
+    Mcp {
+        /// Default preset TOML used when a tool call does not supply one.
+        #[arg(long)]
+        preset: Option<String>,
+    },
 }
 
 fn parse_raw_request(raw: &str, url_override: Option<&str>) -> Result<Request> {
@@ -130,6 +136,7 @@ fn print_response(resp: &Response) {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
@@ -396,6 +403,12 @@ async fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             }
+            Ok(())
+        }
+        Commands::Mcp { preset } => {
+            let server = vane_mcp::VaneMcp::from_preset_path(preset.as_deref())?;
+            eprintln!("· vane MCP server on stdio");
+            server.serve_stdio().await?;
             Ok(())
         }
     }

@@ -321,9 +321,44 @@ service interaction (HTTP)** (`3146256`) on `/proxy?endpoint=` with a live OAST
 callback (`--fail-on high` exits 2). 142 tests green, fmt+clippy clean, release
 build ok.
 
+### Phase 5c — MCP server adapter (`vane-mcp`) — ✅ DONE
+
+- [x] New `vane-mcp` crate on the official `rmcp` 3.x SDK (stdio transport,
+      tools capability, schemars input/output schemas, `Json<T>` structured
+      results) and CLI `vane mcp [--preset]`; tracing and startup output go to
+      stderr so stdout carries only JSON-RPC
+- [x] Task control plane: `start_scan`, `run_dsl_checks`, `list_tasks`,
+      `get_task`, `stop_task`; in-memory task registry with per-task
+      `CancellationToken`; each scan runs on a dedicated thread with a
+      current-thread runtime (the audit future is `!Send` because of the
+      optional `&Store`); statuses running/cancelling/completed/cancelled/failed
+      plus the last 200 progress lines
+- [x] Finding queries (`query_findings`): explicit task id or most recent
+      completed task; severity/confidence/issue-def/URL-substring/parameter
+      filters; structured rows with detail, remediation, CWE, evidence count,
+      and attached OAST interactions
+- [x] DSL control: `validate_dsl_checks` and `run_dsl_checks` reuse `vane-dsl`
+      loading, duplicate-id rejection, catalog validation, metadata summaries,
+      and `run_scan_with_checks` phase gating; `oast_enabled` per-scan override
+- [x] OAST control plane: `mint_oast_payload` (1..=32 payloads, optional label)
+      lazily starts a session-shared `OastServer` from the default preset's
+      `[oast]` settings; `list_oast_interactions` returns recorded callbacks;
+      per-scan OAST callbacks stay attached to scan findings
+- [x] 3 `vane-mcp` unit tests, `crates/vane-mcp/tests/e2e_mcp.rs` (real rmcp
+      client over duplex: tool discovery/schemas, scan lifecycle + filters,
+      cancellation, DSL+OAST scan, mint/callback round-trip), CLI stdio smoke
+      test `crates/vane-cli/tests/mcp_stdio.rs`, and `examples/mcp-demo/`
+
+**Exit demo (verified):** `examples/mcp-demo/` starts the Python fixture and
+runs the stdlib MCP client, which connects to `vane mcp`, lists the nine tools,
+validates three inline DSL checks, starts a scan task, polls it to completion
+(5 pages, 10 findings), queries the reflected-XSS (`2097920`), SQL-injection (`1049088`),
+declarative marker (`9000001`), and OAST (`3146256`) findings, mints an OAST
+payload, triggers its callback, and reads the interaction back over MCP.
+151 tests green, fmt+clippy clean, release build ok.
+
 ### Phase 5 — remaining
 
-- [ ] MCP server adapter (rmcp): tasks/issues/OAST/tools control plane
 - [ ] Docs site; preset registry; first external users
 
 ## Phase 6+ — differentiation

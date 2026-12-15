@@ -27,6 +27,7 @@ vane-report = { path = "../vane-report" }
 vane-crawl = { path = "../vane-crawl" }
 vane-checks = { path = "../vane-checks" }
 vane-store = { path = "../vane-store" }
+vane-mcp = { path = "../vane-mcp" }
 tokio-util = { version = "0.7", features = ["rt"] }
 serde_json = "1"
 url = { workspace = true }

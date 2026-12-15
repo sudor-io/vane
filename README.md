@@ -4,16 +4,18 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5b complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 5c complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 per-language code injection, stored/second-order XSS, nested insertion points
 with location swapping, SQLite persistence with delta scans, checkpointed
-scan resume, SARIF/CI mode with a Docker image, and the declarative YAML check
-DSL work end-to-end (142 tests green, clippy clean, release build ok). See
+scan resume, SARIF/CI mode with a Docker image, the declarative YAML check
+DSL, and the MCP server control plane work end-to-end (151 tests green,
+clippy clean, release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
-engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
-[docs/07-sessions.md](docs/07-sessions.md) for authenticated scanning.
+engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
+[docs/07-sessions.md](docs/07-sessions.md) for authenticated scanning, and
+[docs/11-mcp.md](docs/11-mcp.md) for the MCP server.
 
 ## What it does today
 
@@ -68,6 +70,12 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
   `{marker}` and `{oast}` callback URLs, response/header/status/regex/marker
   matchers, OAST callback confirmation, inline metadata overrides, and normal
   phase gating.
+- **Exposes an MCP control plane**: `vane mcp [--preset …]` serves the engine
+  over stdio with nine tools — background scan tasks (`start_scan`,
+  `run_dsl_checks`, `list_tasks`, `get_task`, `stop_task`), filtered finding
+  queries (`query_findings`), DSL validation (`validate_dsl_checks`), and a
+  shared OAST listener (`mint_oast_payload`, `list_oast_interactions`).
+  Results are structured JSON; logs stay on stderr so stdout is protocol-clean.
 
 ## Quickstart
 
@@ -136,6 +144,10 @@ python3 examples/dsl-demo/target.py 18091 &
 ./target/release/vane scan http://127.0.0.1:18091/ \
   --preset examples/dsl-demo/preset.toml --checks examples/dsl-demo/checks \
   --out /tmp/dsl-report --fail-on high
+
+# MCP demo: drive `vane mcp` over stdio (tasks, findings, DSL, OAST)
+python3 examples/mcp-demo/target.py 18092 &
+python3 examples/mcp-demo/client.py http://127.0.0.1:18092/
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -158,7 +170,8 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | `vane-report` | HTML/JSON/SARIF 2.1.0 renderers |
 | `vane-dsl` | Declarative YAML check schema + interpreter (response/header/status/regex/marker matchers, `{marker}`/`{oast}` placeholders, phase gating) |
 | `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, crawl-page archive, phase checkpoints, resume primitives, delta computation |
-| `vane-cli` | `vane send`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks]` |
+| `vane-mcp` | MCP stdio server adapter (`rmcp` 3.x): task lifecycle, finding queries, DSL validation/execution, shared OAST payloads/interactions |
+| `vane-cli` | `vane send`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks]`, `vane mcp [--preset]` |
 
 Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
 numeric ids, our own text) and `presets/tiers/*.toml` (passive/light/
@@ -179,6 +192,7 @@ medium/intrusive).
 | [docs/08-store.md](docs/08-store.md) | **As-built** persistence, delta scans & resume (Phases 4f–4g): schema, blob store, checkpoints, delta semantics, resume flow, CLI |
 | [docs/09-ci.md](docs/09-ci.md) | **As-built** CI mode & SARIF (Phase 5a): artifacts, SARIF mapping, `--fail-on` gate, Docker image |
 | [docs/10-dsl.md](docs/10-dsl.md) | **As-built** declarative check DSL (Phase 5b): YAML schema, placeholders, matchers, OAST, CLI `--checks` |
+| [docs/11-mcp.md](docs/11-mcp.md) | **As-built** MCP server adapter (Phase 5c): stdio transport, tool surface, task lifecycle, finding queries, DSL, OAST control plane |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

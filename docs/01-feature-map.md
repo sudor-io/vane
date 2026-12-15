@@ -124,7 +124,7 @@ Legend: [B] = how Burp does it (observed), [W] = what we build.
 
 | Feature | [B] | [W] | Pri |
 |---|---|---|---|
-| Tool control plane | ~60 MCP tools (crawl/audit/fuzz/issues/config CRUD, spawn subtask) | MCP server adapter over the engine library: start/stop/list tasks, query findings, mint OAST payloads, run DSL checks | P2 |
+| Tool control plane | ~60 MCP tools (crawl/audit/fuzz/issues/config CRUD, spawn subtask) | MCP server adapter over the engine library (`vane-mcp`, `vane mcp`): start/stop/list tasks, query findings, mint OAST payloads, run DSL checks | P2 |
 | Dataset search/summarize | SUMMARIZE_DATASET, SEARCH_HTTP_MESSAGES | Traffic/query API with summarization | P3 |
 | Subtask agents | SPAWN_SUBTASK_AGENT | Task spawn API (natural fit for our task model) | P3 |
 

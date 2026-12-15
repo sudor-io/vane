@@ -1,0 +1,25 @@
+[package]
+name = "vane-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Model Context Protocol (MCP) server adapter for the vane VA engine"
+
+[dependencies]
+vane-core = { workspace = true }
+vane-audit = { path = "../vane-audit" }
+vane-checks = { path = "../vane-checks" }
+vane-dsl = { path = "../vane-dsl" }
+vane-oast = { path = "../vane-oast" }
+anyhow = { workspace = true }
+rmcp = { version = "3", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+serde = { workspace = true }
+serde_json = "1"
+schemars = "1"
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = { workspace = true }
+
+[dev-dependencies]
+rmcp = { version = "3", default-features = false, features = ["base64", "client", "macros", "server", "transport-io"] }

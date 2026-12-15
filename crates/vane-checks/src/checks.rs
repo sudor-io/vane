@@ -607,7 +607,7 @@ impl Check for PasswordInUrl {
 
 fn looks_base64(s: &str) -> bool {
     s.len() >= 12
-        && s.len() % 4 == 0
+        && s.len().is_multiple_of(4)
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
         && s.chars().filter(|c| c.is_ascii_uppercase()).count() >= 2

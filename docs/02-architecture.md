@@ -31,7 +31,8 @@ va-engine/
 │   ├── vane-report/        # HTML/JSON/SARIF renderers
 │   ├── vane-dsl/           # declarative check schema + interpreter (P2)
 │   ├── vane-store/         # SQLite persistence, blob store, checkpoints (P1)
-│   └── vane-cli/           # clap CLI: scan/crawl/send/decode/diff/report subcommands
+│   ├── vane-mcp/           # MCP stdio server adapter over the engine (P2)
+│   └── vane-cli/           # clap CLI: scan/mcp/send/phases subcommands
 ├── issue-defs/           # DATA: catalog TOML (55 defs shipped; 190 catalogued)
 ├── presets/              # DATA: tier + coverage presets (TOML)
 ├── docs/                 # this documentation
@@ -44,8 +45,15 @@ Dependency direction (strictly one-way, mirrors Burp's "dependencies flow inward
 vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
    │           │                        ▲
    │           └─► vane-crawl ─► vane-http ─┘
-   └─► vane-report / vane-store / vane-dsl
+   ├─► vane-report / vane-store / vane-dsl
+   └─► vane-mcp ─► vane-audit / vane-dsl / vane-oast
 ```
+
+**As-built status (Phase 5c):** `vane-mcp` is a thin rmcp 3.x server adapter
+over the engine library (stdio only; see [`11-mcp.md`](11-mcp.md)). It owns task
+lifecycle state and a session-shared OAST listener; scans run on dedicated
+current-thread runtimes because the runner future carries an optional
+`&Store` and is not `Send`.
 
 ## 2. Core data model (`vane-core`)
 
@@ -273,7 +281,7 @@ fail_item_after = 2
 | rate limiting | governor | per-host + global |
 | DNS (OAST) | hickory-dns (trust-dns successor) | self-hosted canary |
 | DSL (P2) | serde_yaml + hand-rolled interp over typed AST | BCheck-inspired |
-| MCP surface (P2) | rmcp (official Rust SDK) | agent control plane |
+| MCP surface (P2) | rmcp 3.x (official Rust SDK; as-built in `vane-mcp`) | agent control plane |
 
 ## 8. Testing strategy (critical for a scanner)
 

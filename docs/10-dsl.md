@@ -115,6 +115,9 @@ metadata overrides.
   `issue_def_id` against `TomlCatalog::embedded()`, prints `loaded N
   declarative check(s)`, and passes them to the store/no-store scan paths.
 - `ActiveCheck::id` now returns `&str` (runtime-loaded checks have owned ids).
+- MCP `validate_dsl_checks` / `run_dsl_checks` perform the same load,
+  duplicate-id, and catalog validation, and pass compiled checks to
+  `run_scan_with_checks` (see [`11-mcp.md`](11-mcp.md)).
 
 ## 6. Limits (roadmap)
 
