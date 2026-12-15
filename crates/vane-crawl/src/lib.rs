@@ -28,6 +28,18 @@ pub struct SiteMap {
 }
 
 impl SiteMap {
+    /// Rebuild a site map from archived pages (scan resume). Visited keys are
+    /// restored from each page's URL.
+    pub fn from_pages(pages: Vec<CrawledPage>) -> Self {
+        let mut map = SiteMap::default();
+        for page in pages {
+            let norm = normalize(&page.exchange.request.url);
+            map.seen.insert(norm);
+            map.pages.push(page);
+        }
+        map
+    }
+
     pub fn visited(&self, normalized: &str) -> bool {
         self.seen.contains(normalized)
     }

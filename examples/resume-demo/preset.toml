@@ -1,0 +1,9 @@
+# Resume demo: light active tier at a polite rate so the active stage is long
+# enough to interrupt for a resume demonstration.
+[selection]
+passive = true
+light_active = true
+medium_active = false
+
+[execution]
+max_requests_per_second = 10

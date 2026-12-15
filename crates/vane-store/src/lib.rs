@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use vane_core::issue::{Confidence, Finding, FindingFingerprint, Severity};
+use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
+use vane_core::issue::{Confidence, Finding, FindingFingerprint, OastInteraction, Severity};
 
 /// Persistent storage handle (single SQLite connection).
 pub struct Store {
@@ -47,6 +48,17 @@ pub struct StoredFinding {
     pub detail: String,
     pub remediation: String,
     pub cwe: Vec<String>,
+    #[serde(default)]
+    pub oast: Vec<OastInteraction>,
+}
+
+/// A crawled page archived for resume: raw request/response bytes plus depth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredPage {
+    pub url: String,
+    pub depth: usize,
+    pub request: Vec<u8>,
+    pub response: Option<Vec<u8>>,
 }
 
 /// Resolved bytes of one evidence exchange.
@@ -76,7 +88,7 @@ pub struct RecordedScan {
     pub delta: Delta,
 }
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 
 impl Store {
     /// Open (creating if needed) a SQLite file at `path`.
@@ -123,6 +135,7 @@ impl Store {
                 detail TEXT NOT NULL,
                 remediation TEXT NOT NULL,
                 cwe_json TEXT NOT NULL,
+                oast_json TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY (run_id, fingerprint)
             );
 
@@ -133,6 +146,16 @@ impl Store {
                 request_blob TEXT NOT NULL,
                 response_blob TEXT,
                 PRIMARY KEY (run_id, fingerprint, seq)
+            );
+
+            CREATE TABLE IF NOT EXISTS crawl_pages (
+                run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                depth INTEGER NOT NULL,
+                request_blob TEXT NOT NULL,
+                response_blob TEXT,
+                PRIMARY KEY (run_id, seq)
             );
 
             CREATE TABLE IF NOT EXISTS blobs (
@@ -151,8 +174,21 @@ impl Store {
             "#,
         )
         .context("initialising store schema")?;
+        // Migrate stores created before the oast_json column existed.
+        let has_oast: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('findings') WHERE name = 'oast_json'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_oast == 0 {
+            conn.execute(
+                "ALTER TABLE findings ADD COLUMN oast_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
         conn.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?1)",
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![SCHEMA_VERSION],
         )?;
         Ok(Self { conn })
@@ -193,11 +229,12 @@ impl Store {
             let key = fingerprint_key(f);
             let cwe: Vec<String> = f.cwe.iter().cloned().collect();
             let cwe_json = serde_json::to_string(&cwe)?;
+            let oast_json = serde_json::to_string(&f.oast)?;
             tx.execute(
                 "INSERT INTO findings (
                     run_id, fingerprint, issue_def_id, name, severity, confidence,
-                    url, parameter, detail, remediation, cwe_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    url, parameter, detail, remediation, cwe_json, oast_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(run_id, fingerprint) DO UPDATE SET
                     issue_def_id = excluded.issue_def_id,
                     name = excluded.name,
@@ -207,7 +244,8 @@ impl Store {
                     parameter = excluded.parameter,
                     detail = excluded.detail,
                     remediation = excluded.remediation,
-                    cwe_json = excluded.cwe_json",
+                    cwe_json = excluded.cwe_json,
+                    oast_json = excluded.oast_json",
                 params![
                     run_id,
                     key,
@@ -220,6 +258,7 @@ impl Store {
                     f.detail,
                     f.remediation,
                     cwe_json,
+                    oast_json,
                 ],
             )?;
             tx.execute(
@@ -269,8 +308,23 @@ impl Store {
         pages: usize,
         findings: &[Finding],
     ) -> Result<RecordedScan> {
-        let previous = self.latest_run(target)?;
         let run_id = self.start_run(target)?;
+        self.complete_run(run_id, pages, findings)
+    }
+
+    /// Complete an existing (possibly resumed) run: persist its final
+    /// findings, finish it, and diff against the target's previous finished
+    /// run (the latest finished run with a smaller id).
+    pub fn complete_run(
+        &self,
+        run_id: i64,
+        pages: usize,
+        findings: &[Finding],
+    ) -> Result<RecordedScan> {
+        let meta = self
+            .run(run_id)?
+            .ok_or_else(|| anyhow::anyhow!("run {run_id} does not exist"))?;
+        let previous = self.previous_finished_run(&meta.target, run_id)?;
         self.save_findings(run_id, findings)?;
         self.finish_run(run_id, pages)?;
 
@@ -285,8 +339,39 @@ impl Store {
         );
         let run = self
             .run(run_id)?
-            .ok_or_else(|| anyhow::anyhow!("run {run_id} vanished after insert"))?;
+            .ok_or_else(|| anyhow::anyhow!("run {run_id} vanished after finishing"))?;
         Ok(RecordedScan { run, delta })
+    }
+
+    /// The latest run for `target` if it has not been finished yet (i.e. the
+    /// newest run overall is unfinished). A finished newer run makes older
+    /// interrupted runs stale, so they are not offered for resume.
+    pub fn unfinished_run(&self, target: &str) -> Result<Option<RunMeta>> {
+        let latest = self
+            .conn
+            .query_row(
+                "SELECT id, target, started_at, finished_at, pages, findings_count
+                 FROM runs WHERE target = ?1 ORDER BY id DESC LIMIT 1",
+                params![target],
+                row_to_run,
+            )
+            .optional()
+            .context("reading latest run")?;
+        Ok(latest.filter(|r| r.finished_at.is_none()))
+    }
+
+    fn previous_finished_run(&self, target: &str, before_id: i64) -> Result<Option<RunMeta>> {
+        self.conn
+            .query_row(
+                "SELECT id, target, started_at, finished_at, pages, findings_count
+                 FROM runs
+                 WHERE target = ?1 AND finished_at IS NOT NULL AND id < ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![target, before_id],
+                row_to_run,
+            )
+            .optional()
+            .context("reading previous finished run")
     }
 
     /// Fetch one run by id.
@@ -321,7 +406,7 @@ impl Store {
     pub fn run_findings(&self, run_id: i64) -> Result<Vec<StoredFinding>> {
         let mut stmt = self.conn.prepare(
             "SELECT fingerprint, issue_def_id, name, severity, confidence,
-                    url, parameter, detail, remediation, cwe_json
+                    url, parameter, detail, remediation, cwe_json, oast_json
              FROM findings WHERE run_id = ?1 ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![run_id], |row| {
@@ -336,13 +421,26 @@ impl Store {
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (fp, id, name, severity, confidence, url, parameter, detail, remediation, cwe) =
-                row?;
+            let (
+                fp,
+                id,
+                name,
+                severity,
+                confidence,
+                url,
+                parameter,
+                detail,
+                remediation,
+                cwe,
+                oast,
+            ) = row?;
             let cwe: Vec<String> = serde_json::from_str(&cwe).unwrap_or_default();
+            let oast: Vec<OastInteraction> = serde_json::from_str(&oast).unwrap_or_default();
             out.push(StoredFinding {
                 fingerprint: fp,
                 issue_def_id: u32::try_from(id).unwrap_or(0),
@@ -354,9 +452,132 @@ impl Store {
                 detail,
                 remediation,
                 cwe,
+                oast,
             });
         }
         Ok(out)
+    }
+
+    /// Reconstruct full [`Finding`] values (metadata, evidence exchanges from
+    /// the blob store, OAST interactions) for a run — used when resuming
+    /// after a completed stage.
+    pub fn load_findings(&self, run_id: i64) -> Result<Vec<Finding>> {
+        let stored = self.run_findings(run_id)?;
+        let mut out = Vec::with_capacity(stored.len());
+        for s in stored {
+            let url = url::Url::parse(&s.url)
+                .with_context(|| format!("parsing stored finding URL {}", s.url))?;
+            let mut evidence = Vec::new();
+            for e in self.evidence_blobs(run_id, &s.fingerprint)? {
+                let request = Request::from_raw(url.clone(), bytes::Bytes::from(e.request));
+                let exchange = match e.response {
+                    Some(raw) => HttpExchange::observed(
+                        request,
+                        Response::from_raw(bytes::Bytes::from(raw), ResponseMeta::unmeasured()),
+                    ),
+                    None => HttpExchange::unsent(request),
+                };
+                evidence.push(exchange);
+            }
+            out.push(Finding {
+                issue_def_id: s.issue_def_id,
+                name: s.name,
+                severity: s.severity,
+                confidence: s.confidence,
+                detail: s.detail,
+                remediation: s.remediation,
+                url,
+                parameter: s.parameter,
+                evidence,
+                oast: s.oast,
+                cwe: s.cwe.into_iter().collect(),
+            });
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------- crawl pages
+
+    /// Archive the crawled pages of `run_id` (raw request/response bytes go
+    /// into the blob store). Replaces any pages previously archived for it.
+    pub fn save_crawl_pages(&self, run_id: i64, pages: &[StoredPage]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM crawl_pages WHERE run_id = ?1", params![run_id])?;
+        for (seq, page) in pages.iter().enumerate() {
+            let request_blob = put_blob_tx(&tx, &page.request)?;
+            let response_blob = match &page.response {
+                Some(r) => Some(put_blob_tx(&tx, r)?),
+                None => None,
+            };
+            tx.execute(
+                "INSERT INTO crawl_pages
+                    (run_id, seq, url, depth, request_blob, response_blob)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    run_id,
+                    seq as i64,
+                    page.url,
+                    page.depth as i64,
+                    request_blob,
+                    response_blob
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the archived crawl pages for `run_id` in crawl order.
+    pub fn crawl_pages(&self, run_id: i64) -> Result<Vec<StoredPage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, depth, request_blob, response_blob
+             FROM crawl_pages WHERE run_id = ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (url, depth, req_hash, resp_hash) = row?;
+            let request = self
+                .get_blob(&req_hash)?
+                .ok_or_else(|| anyhow::anyhow!("missing request blob {req_hash}"))?;
+            let response = match resp_hash {
+                Some(h) => Some(
+                    self.get_blob(&h)?
+                        .ok_or_else(|| anyhow::anyhow!("missing response blob {h}"))?,
+                ),
+                None => None,
+            };
+            out.push(StoredPage {
+                url,
+                depth: depth as usize,
+                request,
+                response,
+            });
+        }
+        Ok(out)
+    }
+
+    // --------------------------------------------------------------- phases
+
+    /// Mark a pipeline phase (e.g. `crawl`, `passive`, `active`) complete for
+    /// `run_id`.
+    pub fn mark_phase_done(&self, run_id: i64, phase: &str) -> Result<()> {
+        self.set_checkpoint(run_id, &format!("phase:{phase}"), "done")
+    }
+
+    /// True when `phase` was marked complete for `run_id`.
+    pub fn phase_done(&self, run_id: i64, phase: &str) -> Result<bool> {
+        Ok(self
+            .checkpoint(run_id, &format!("phase:{phase}"))?
+            .as_deref()
+            == Some("done"))
     }
 
     /// Evidence exchanges for a stored finding, resolved from the blob store,
@@ -533,6 +754,7 @@ fn stored_from_finding(f: &Finding, fingerprint: String) -> StoredFinding {
         detail: f.detail.clone(),
         remediation: f.remediation.clone(),
         cwe: f.cwe.iter().cloned().collect(),
+        oast: f.oast.clone(),
     }
 }
 
@@ -633,7 +855,7 @@ mod tests {
     #[test]
     fn schema_version_is_recorded() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(store.schema_version().unwrap(), "1");
+        assert_eq!(store.schema_version().unwrap(), "2");
     }
 
     #[test]
@@ -770,5 +992,96 @@ mod tests {
         let latest = store.latest_run("http://t.test").unwrap().unwrap();
         assert_eq!(latest.id, first);
         assert!(latest.finished_at.is_some());
+    }
+
+    #[test]
+    fn crawl_pages_round_trip_through_blobs() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.start_run("http://t.test").unwrap();
+        let pages = vec![
+            StoredPage {
+                url: "http://t.test/".into(),
+                depth: 0,
+                request: b"GET / HTTP/1.1\r\nHost: t.test\r\n\r\n".to_vec(),
+                response: Some(b"HTTP/1.1 200 OK\r\n\r\n<html></html>".to_vec()),
+            },
+            StoredPage {
+                url: "http://t.test/missing".into(),
+                depth: 1,
+                request: b"GET /missing HTTP/1.1\r\n\r\n".to_vec(),
+                response: None,
+            },
+        ];
+        store.save_crawl_pages(run, &pages).unwrap();
+        assert_eq!(store.crawl_pages(run).unwrap(), pages);
+
+        // Re-archiving replaces the set rather than appending.
+        store.save_crawl_pages(run, &pages[..1]).unwrap();
+        assert_eq!(store.crawl_pages(run).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn load_findings_reconstructs_evidence_and_oast() {
+        let store = Store::open_in_memory().unwrap();
+        let mut f = finding("http://t.test/a?q=1", "q", "probe reflected");
+        f.oast.push(OastInteraction {
+            payload_id: "abc".into(),
+            protocol: "http".into(),
+            remote: "127.0.0.1:5555".into(),
+            detail: "GET /abc".into(),
+            at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(42),
+        });
+        let rec = store
+            .record_scan("http://t.test", 1, std::slice::from_ref(&f))
+            .unwrap();
+
+        let loaded = store.load_findings(rec.run.id).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].issue_def_id, f.issue_def_id);
+        assert_eq!(loaded[0].name, f.name);
+        assert_eq!(loaded[0].severity, f.severity);
+        assert_eq!(loaded[0].confidence, f.confidence);
+        assert_eq!(loaded[0].url, f.url);
+        assert_eq!(loaded[0].parameter, f.parameter);
+        assert_eq!(loaded[0].cwe, f.cwe);
+        assert_eq!(loaded[0].oast, f.oast);
+        assert_eq!(loaded[0].evidence.len(), 1);
+        assert_eq!(
+            loaded[0].evidence[0].request.raw(),
+            f.evidence[0].request.raw()
+        );
+        assert_eq!(
+            loaded[0].evidence[0].response.as_ref().unwrap().raw(),
+            f.evidence[0].response.as_ref().unwrap().raw()
+        );
+    }
+
+    #[test]
+    fn unfinished_run_and_complete_run_support_resume() {
+        let store = Store::open_in_memory().unwrap();
+        let a = finding("http://t.test/a?q=1", "q", "a");
+        let b = finding("http://t.test/b?q=1", "q", "b");
+        let prior = store
+            .record_scan("http://t.test", 1, std::slice::from_ref(&a))
+            .unwrap();
+
+        let run = store.start_run("http://t.test").unwrap();
+        let unfinished = store.unfinished_run("http://t.test").unwrap().unwrap();
+        assert_eq!(unfinished.id, run);
+        assert!(!store.phase_done(run, "crawl").unwrap());
+        store.mark_phase_done(run, "crawl").unwrap();
+        store.mark_phase_done(run, "passive").unwrap();
+        assert!(store.phase_done(run, "crawl").unwrap());
+        assert!(store.phase_done(run, "passive").unwrap());
+        assert!(!store.phase_done(run, "active").unwrap());
+
+        let rec = store.complete_run(run, 2, &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(rec.run.id, run);
+        assert!(rec.run.finished_at.is_some());
+        assert_eq!(rec.delta.previous_run, Some(prior.run.id));
+        assert_eq!(rec.delta.new.len(), 1);
+        assert_eq!(rec.delta.new[0].url, "http://t.test/b?q=1");
+        assert_eq!(rec.delta.persisting.len(), 1);
+        assert!(store.unfinished_run("http://t.test").unwrap().is_none());
     }
 }

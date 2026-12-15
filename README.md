@@ -4,11 +4,12 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 4f complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 4g complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 per-language code injection, stored/second-order XSS, nested insertion points
-with location swapping, and SQLite persistence with delta scans work
-end-to-end (121 tests green, clippy clean, release build ok). See
+with location swapping, SQLite persistence with delta scans, and checkpointed
+scan resume work end-to-end (126 tests green, clippy clean, release build ok).
+See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
@@ -38,8 +39,13 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
   synthesising a form body or `Cookie` header when the request has none.
 - **Persists runs and reports deltas**: `vane scan --store <db>` records each
   run in embedded SQLite (fingerprint-keyed findings, evidence exchanges in a
-  SHA-256 content-addressed blob store, per-run checkpoints) and prints the
-  delta against the target's previous run — new, persisting, and resolved.
+  SHA-256 content-addressed blob store, per-run checkpoints, archived crawl
+  pages) and prints the delta against the target's previous run — new,
+  persisting, and resolved.
+- **Resumes interrupted scans**: `--resume` continues the target's unfinished
+  run, rehydrating archived crawl pages instead of re-crawling and reloading
+  the saved passive findings instead of re-running them, then finishes the
+  active stage and completes the same run.
 - **Proves blind bugs out-of-band**: a self-hosted OAST listener (UDP DNS +
   TCP HTTP catch-alls) plus nine blind probes — SSRF, blind XXE, blind OS
   command injection, Log4Shell-style JNDI lookups, and code-execution sinks
@@ -102,6 +108,15 @@ python3 examples/delta-demo/target.py 18088 vulnerable &
 ./target/release/vane scan http://127.0.0.1:18088/ \
   --preset examples/delta-demo/preset.toml --store /tmp/vane-delta.db \
   --out /tmp/delta-run1
+
+# resume demo: Ctrl-C a store-backed scan, then re-run with --resume
+python3 examples/resume-demo/target.py 18089 &
+./target/release/vane scan http://127.0.0.1:18089/ \
+  --preset examples/resume-demo/preset.toml --store /tmp/vane-resume.db \
+  --out /tmp/resume-run1
+./target/release/vane scan http://127.0.0.1:18089/ \
+  --preset examples/resume-demo/preset.toml --store /tmp/vane-resume.db \
+  --resume --out /tmp/resume-run2
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -122,8 +137,8 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | `vane-checks` | Passive + active + blind check corpus, reflection engine, issue catalog |
 | `vane-audit` | The runner: crawl → passive → active fan-out → late OAST correlation → consolidation |
 | `vane-report` | HTML/JSON renderers |
-| `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, checkpoints, delta computation |
-| `vane-cli` | `vane send`, `vane phases`, `vane scan [--store]` |
+| `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, crawl-page archive, phase checkpoints, resume primitives, delta computation |
+| `vane-cli` | `vane send`, `vane phases`, `vane scan [--store] [--resume]` |
 
 Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
 numeric ids, our own text) and `presets/tiers/*.toml` (passive/light/
@@ -141,7 +156,7 @@ medium/intrusive).
 | [docs/05-active-audit.md](docs/05-active-audit.md) | **As-built** active-audit engine (Phase 2): insertion-point algebra, contracts, reflection, checks, probe routing, extension guide |
 | [docs/06-oast.md](docs/06-oast.md) | **As-built** OAST & blind detection (Phase 3): listener, payload algebra, blind checks, late correlation, config, extension guide |
 | [docs/07-sessions.md](docs/07-sessions.md) | **As-built** authenticated sessions (Phase 4a): config, cookie jar, login/re-auth, runner integration, limitations |
-| [docs/08-store.md](docs/08-store.md) | **As-built** persistence & delta scans (Phase 4f): schema, blob store, checkpoints, delta semantics, CLI |
+| [docs/08-store.md](docs/08-store.md) | **As-built** persistence, delta scans & resume (Phases 4f–4g): schema, blob store, checkpoints, delta semantics, resume flow, CLI |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

@@ -225,12 +225,39 @@ scan reports neither. 113 tests green, fmt+clippy clean, release build ok.
 resolved` — XSS new on `/fresh`, persisting on `/stable`, resolved on
 `/flaky`. 121 tests green, fmt+clippy clean, release build ok.
 
+### Phase 4g — Scan resume from checkpoints — ✅ DONE
+
+- [x] `vane-store` schema v2: `crawl_pages` archive (URL/depth plus raw
+      request/response blobs), `oast_json` on findings, in-place migration of
+      v1 files; `save_crawl_pages` / `crawl_pages`, `load_findings`
+      (reconstructs `Finding`s with evidence + OAST), `complete_run`,
+      `unfinished_run`, and `phase_done` / `mark_phase_done` helpers
+- [x] `SiteMap::from_pages` rebuilds a sitemap from archived pages
+- [x] `vane-audit::run_resumable_scan(target, config, store, resume, …)`:
+      starts or continues the target's newest unfinished run; skips the crawl
+      when `phase:crawl` is set (rehydrated pages), skips passive when
+      `phase:passive` is set (reloads saved findings); active always runs;
+      final findings upsert, the run finishes, and the delta is computed vs
+      the previous finished run
+- [x] Cancellation in store-backed scans leaves the run unfinished and returns
+      an error naming the run id; non-store cancellation keeps partial output
+- [x] CLI `--resume` (with `--store`) plus a Ctrl-C handler that cancels the
+      token; resumed runs print `[resumed]` and progress lines for each skipped
+      phase
+- [x] Unit tests for archive/reconstruction/phase lifecycle,
+      `e2e_resume.rs` (cancel after crawl and after passive), and
+      `examples/resume-demo/`
+
+**Exit demo (verified):** interrupting `examples/resume-demo/` after `active
+audit` leaves run #1 unfinished; rerunning with `--resume` prints `rehydrated 3
+page(s) … crawl skipped` and `loaded 4 finding(s) … passive skipped`, reports
+both reflected-XSS findings, and finishes as `run #1 … [resumed]`, first
+recorded run. 126 tests green, fmt+clippy clean, release build ok.
+
 ### Remaining
 
 - [ ] JNDI/OGNL/SpEL gadget chains beyond evaluation proof
 - [ ] HTTP smuggling/desync probes (A5)
-- [ ] Scan resume from stored checkpoints (rehydrate crawled pages, skip
-      completed phases)
 - [ ] Fuzzer subcommand (`va fuzz`, positions from insertion points, Nuclei-style matchers)
 
 ## Phase 5 — v1.0 (product surface)

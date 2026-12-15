@@ -12,13 +12,13 @@ vane-http = { workspace = true }
 vane-checks = { path = "../vane-checks" }
 vane-crawl = { path = "../vane-crawl" }
 vane-oast = { path = "../vane-oast" }
+vane-store = { path = "../vane-store" }
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 anyhow = { workspace = true }
+bytes = { workspace = true }
 url = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-bytes = { workspace = true }
 base64 = "0.22"
-vane-store = { path = "../vane-store" }

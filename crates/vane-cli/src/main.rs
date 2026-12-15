@@ -57,6 +57,10 @@ enum Commands {
         /// the target's previous run.
         #[arg(long)]
         store: Option<String>,
+        /// Resume the target's unfinished run from stored checkpoints
+        /// (requires --store).
+        #[arg(long)]
+        resume: bool,
     },
 }
 
@@ -199,6 +203,7 @@ async fn main() -> Result<()> {
             preset,
             out,
             store,
+            resume,
         } => {
             let target: url::Url = url.parse().context("parsing start URL")?;
             let cfg = match preset {
@@ -210,21 +215,37 @@ async fn main() -> Result<()> {
                 None => ScanConfig::default(),
             };
             let cancel = tokio_util::sync::CancellationToken::new();
-            let output = vane_audit::run_passive_scan(target, cfg, cancel, |msg| {
-                eprintln!("· {msg}");
-            })
-            .await?;
-
-            let recorded = match &store {
+            let cancel_signal = cancel.clone();
+            let signal_task = tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    eprintln!("· interrupt received; leaving the run unfinished");
+                    cancel_signal.cancel();
+                }
+            });
+            let (output, recorded, resumed) = match &store {
                 Some(path) => {
                     let db = vane_store::Store::open(path)?;
-                    Some(db.record_scan(
-                        &output.target,
-                        output.sitemap.pages.len(),
-                        &output.findings,
-                    )?)
+                    let outcome =
+                        vane_audit::run_resumable_scan(target, cfg, &db, resume, cancel, |msg| {
+                            eprintln!("· {msg}")
+                        })
+                        .await;
+                    signal_task.abort();
+                    let outcome = outcome?;
+                    (outcome.scan, Some(outcome.recorded), outcome.resumed)
                 }
-                None => None,
+                None => {
+                    if resume {
+                        signal_task.abort();
+                        anyhow::bail!("--resume requires --store <path>");
+                    }
+                    let output = vane_audit::run_passive_scan(target, cfg, cancel, |msg| {
+                        eprintln!("· {msg}");
+                    })
+                    .await;
+                    signal_task.abort();
+                    (output?, None, false)
+                }
             };
 
             let html_path = format!("{out}.html");
@@ -275,8 +296,10 @@ async fn main() -> Result<()> {
             }
             if let (Some(rec), Some(db_path)) = (&recorded, &store) {
                 println!(
-                    "store: run #{} in {db_path} ({} findings)",
-                    rec.run.id, rec.run.findings_count
+                    "store: run #{} in {db_path} ({} findings){}",
+                    rec.run.id,
+                    rec.run.findings_count,
+                    if resumed { " [resumed]" } else { "" }
                 );
                 match rec.delta.previous_run {
                     Some(prev) => {

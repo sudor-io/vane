@@ -3,18 +3,22 @@
 //! Phase 1 pipeline: crawl → passive checks per exchange → consolidation →
 //! findings. Phase gating decides which checks run; every skip is recorded
 //! (coverage accounting), and the whole run honors a cancellation token.
+//! With a [`vane_store::Store`], crawl pages, phase checkpoints, and
+//! intermediate findings are persisted so an interrupted run can be resumed.
 
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
 use vane_checks::TomlCatalog;
 use vane_core::check::{Catalog, Check, CheckContext};
+use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
 use vane_core::issue::{ConsolidationAction, Finding, FindingFingerprint, OastInteraction};
 use vane_core::oast::{Oast, OastSpec};
 use vane_core::stored::StoredRegistry;
 use vane_core::{Phase, ScanConfig};
-use vane_crawl::{crawl, CrawlLimits, SiteMap};
+use vane_crawl::{crawl, CrawlLimits, CrawlResult, CrawledPage, SiteMap};
 use vane_http::{HttpStack, SendPolicy};
 use vane_oast::OastServer;
+use vane_store::{RecordedScan, Store, StoredPage};
 
 /// One phase's outcome over the scan (coverage accounting).
 #[derive(Debug, Clone)]
@@ -37,6 +41,14 @@ pub struct ScanOutput {
     pub session: Option<vane_http::SessionInfo>,
 }
 
+/// Result of a store-backed scan: the scan output plus the recorded run,
+/// its delta, and whether an unfinished run was resumed.
+pub struct ResumableScanOutput {
+    pub scan: ScanOutput,
+    pub recorded: RecordedScan,
+    pub resumed: bool,
+}
+
 /// Run a scan, starting a self-hosted OAST listener when the config asks for
 /// one and a selected check needs it.
 pub async fn run_passive_scan(
@@ -57,10 +69,93 @@ pub async fn run_scan_with_oast(
     on_progress: impl Fn(String),
     provided_oast: Option<OastServer>,
 ) -> anyhow::Result<ScanOutput> {
+    let inner = run_scan_inner(target, config, cancel, on_progress, provided_oast, None).await?;
+    Ok(inner.scan)
+}
+
+/// Run a scan with SQLite persistence. When `resume` is true and the target's
+/// newest run is unfinished, the run continues from its phase checkpoints:
+/// completed crawl pages are rehydrated (no re-crawl) and completed passive
+/// findings are reloaded (no re-passive). A cancelled store-backed scan leaves
+/// the run unfinished and returns an error naming the resumable run id.
+pub async fn run_resumable_scan(
+    target: url::Url,
+    config: ScanConfig,
+    store: &Store,
+    resume: bool,
+    cancel: CancellationToken,
+    on_progress: impl Fn(String),
+) -> anyhow::Result<ResumableScanOutput> {
+    let inner = run_scan_inner(
+        target,
+        config,
+        cancel,
+        on_progress,
+        None,
+        Some((store, resume)),
+    )
+    .await?;
+    let recorded = inner
+        .recorded
+        .ok_or_else(|| anyhow::anyhow!("store-backed scan did not record a run"))?;
+    Ok(ResumableScanOutput {
+        scan: inner.scan,
+        recorded,
+        resumed: inner.resumed,
+    })
+}
+
+struct InnerOutput {
+    scan: ScanOutput,
+    recorded: Option<RecordedScan>,
+    resumed: bool,
+}
+
+async fn run_scan_inner(
+    target: url::Url,
+    config: ScanConfig,
+    cancel: CancellationToken,
+    on_progress: impl Fn(String),
+    provided_oast: Option<OastServer>,
+    persistence: Option<(&Store, bool)>,
+) -> anyhow::Result<InnerOutput> {
     let catalog = TomlCatalog::embedded();
     let stack = HttpStack::new(&config);
     let policy = SendPolicy::from_config(&config);
     let limits = CrawlLimits::from_config(&config);
+
+    // Store-backed scans allocate (or resume) a run before any network work.
+    let mut resumed = false;
+    let run_id: Option<i64> = match persistence {
+        Some((store, resume)) => {
+            let existing = if resume {
+                store.unfinished_run(target.as_str())?
+            } else {
+                None
+            };
+            match existing {
+                Some(meta) => {
+                    resumed = true;
+                    on_progress(format!(
+                        "resume: continuing unfinished run #{} for {}",
+                        meta.id, meta.target
+                    ));
+                    Some(meta.id)
+                }
+                None => {
+                    if resume {
+                        on_progress(
+                            "resume: no unfinished run for this target; starting fresh".to_string(),
+                        );
+                    }
+                    let id = store.start_run(target.as_str())?;
+                    on_progress(format!("store: started run #{id}"));
+                    Some(id)
+                }
+            }
+        }
+        None => None,
+    };
 
     // Authenticated session: log in once before discovery so the crawler,
     // passive checks, and active probes all see the authenticated surface.
@@ -83,19 +178,40 @@ pub async fn run_scan_with_oast(
         }
     }
 
-    on_progress(format!("crawling {}", target));
-    let result = crawl(target.clone(), &stack, &policy, &limits, |page| {
-        on_progress(format!(
-            "fetched {} (depth {})",
-            page.exchange.request.url, page.depth
-        ));
-    })
-    .await;
-    on_progress(format!(
-        "crawl complete: {} pages, {} errors",
-        result.sitemap.pages.len(),
-        result.errors.len()
-    ));
+    // Crawl — or rehydrate archived pages when the crawl phase checkpoint is
+    // already present on a resumed run.
+    let result: CrawlResult = match persistence {
+        Some((store, _)) => {
+            let id = run_id.expect("run id in store mode");
+            let stored_pages = if store.phase_done(id, "crawl")? {
+                store.crawl_pages(id)?
+            } else {
+                Vec::new()
+            };
+            if !stored_pages.is_empty() {
+                let pages = stored_pages
+                    .into_iter()
+                    .map(rehydrate_page)
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                on_progress(format!(
+                    "resume: rehydrated {} page(s) from run #{id}; crawl skipped",
+                    pages.len()
+                ));
+                CrawlResult {
+                    sitemap: SiteMap::from_pages(pages),
+                    errors: Vec::new(),
+                }
+            } else {
+                let result = crawl_target(&target, &stack, &policy, &limits, &on_progress).await;
+                let pages: Vec<StoredPage> =
+                    result.sitemap.pages.iter().map(archive_page).collect();
+                store.save_crawl_pages(id, &pages)?;
+                store.mark_phase_done(id, "crawl")?;
+                result
+            }
+        }
+        None => crawl_target(&target, &stack, &policy, &limits, &on_progress).await,
+    };
 
     // Select checks by phase gating.
     let checks = vane_checks::checks::all_checks();
@@ -116,27 +232,49 @@ pub async fn run_scan_with_oast(
         })
         .collect();
 
-    // Passive checks over every crawled exchange.
+    // Passive checks over every crawled exchange — or reload the snapshot when
+    // a resumed run already completed this phase.
+    let passive_already_done = match (persistence, run_id) {
+        (Some((store, _)), Some(id)) => store.phase_done(id, "passive")?,
+        _ => false,
+    };
     let mut findings: Vec<Finding> = Vec::new();
     let mut per_phase: HashMap<Phase, (usize, usize)> = HashMap::new();
-    for page in &result.sitemap.pages {
-        if cancel.is_cancelled() {
-            on_progress("cancelled".into());
-            break;
-        }
-        let ctx = CheckContext {
-            exchange: &page.exchange,
-            catalog: &catalog,
-        };
-        for check in &selected {
+    if passive_already_done {
+        let (store, _) = persistence.expect("persistence present");
+        let id = run_id.expect("run id in store mode");
+        findings = store.load_findings(id)?;
+        on_progress(format!(
+            "resume: loaded {} finding(s) from completed passive stage; passive skipped",
+            findings.len()
+        ));
+    } else {
+        for page in &result.sitemap.pages {
             if cancel.is_cancelled() {
+                on_progress("cancelled".into());
                 break;
             }
-            let raised = check.run(&ctx);
-            let entry = per_phase.entry(check.phase()).or_insert((0, 0));
-            entry.0 += 1;
-            entry.1 += raised.len();
-            findings.extend(raised);
+            let ctx = CheckContext {
+                exchange: &page.exchange,
+                catalog: &catalog,
+            };
+            for check in &selected {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let raised = check.run(&ctx);
+                let entry = per_phase.entry(check.phase()).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += raised.len();
+                findings.extend(raised);
+            }
+        }
+        if let (Some((store, _)), Some(id)) = (persistence, run_id) {
+            if !cancel.is_cancelled() {
+                findings = consolidate(findings);
+                store.save_findings(id, &findings)?;
+                store.mark_phase_done(id, "passive")?;
+            }
         }
     }
 
@@ -310,6 +448,21 @@ pub async fn run_scan_with_oast(
         }
     }
 
+    if cancel.is_cancelled() {
+        if let (Some((store, _)), Some(id)) = (persistence, run_id) {
+            let state = match store.run(id)? {
+                Some(meta) => format!("run #{id} left unfinished for {}", meta.target),
+                None => format!("run #{id} left unfinished"),
+            };
+            return Err(anyhow::anyhow!(
+                "scan cancelled: {state}; re-run with --resume to continue"
+            ));
+        }
+    }
+    if let (Some((store, _)), Some(id)) = (persistence, run_id) {
+        store.mark_phase_done(id, "active")?;
+    }
+
     let coverage: Vec<PhaseCoverage> = phases
         .iter()
         .map(|p| {
@@ -326,13 +479,76 @@ pub async fn run_scan_with_oast(
     let findings = consolidate(findings);
     on_progress(format!("{} findings after consolidation", findings.len()));
 
-    Ok(ScanOutput {
+    let page_count = result.sitemap.pages.len();
+    let recorded = match persistence {
+        Some((store, _)) => {
+            let id = run_id.expect("run id in store mode");
+            Some(store.complete_run(id, page_count, &findings)?)
+        }
+        None => None,
+    };
+
+    let scan = ScanOutput {
         target: target.to_string(),
         sitemap: result.sitemap,
         crawl_errors: result.errors,
         findings,
         coverage,
         session: session_info,
+    };
+    Ok(InnerOutput {
+        scan,
+        recorded,
+        resumed,
+    })
+}
+
+async fn crawl_target(
+    target: &url::Url,
+    stack: &HttpStack,
+    policy: &SendPolicy,
+    limits: &CrawlLimits,
+    on_progress: &impl Fn(String),
+) -> CrawlResult {
+    on_progress(format!("crawling {target}"));
+    let result = crawl(target.clone(), stack, policy, limits, |page| {
+        on_progress(format!(
+            "fetched {} (depth {})",
+            page.exchange.request.url, page.depth
+        ));
+    })
+    .await;
+    on_progress(format!(
+        "crawl complete: {} pages, {} errors",
+        result.sitemap.pages.len(),
+        result.errors.len()
+    ));
+    result
+}
+
+fn archive_page(page: &CrawledPage) -> StoredPage {
+    StoredPage {
+        url: page.exchange.request.url.as_str().to_string(),
+        depth: page.depth,
+        request: page.exchange.request.raw().to_vec(),
+        response: page.exchange.response.as_ref().map(|r| r.raw().to_vec()),
+    }
+}
+
+fn rehydrate_page(page: StoredPage) -> anyhow::Result<CrawledPage> {
+    let url = url::Url::parse(&page.url)
+        .map_err(|e| anyhow::anyhow!("parsing archived page URL {}: {e}", page.url))?;
+    let request = Request::from_raw(url, bytes::Bytes::from(page.request));
+    let exchange = match page.response {
+        Some(raw) => HttpExchange::observed(
+            request,
+            Response::from_raw(bytes::Bytes::from(raw), ResponseMeta::unmeasured()),
+        ),
+        None => HttpExchange::unsent(request),
+    };
+    Ok(CrawledPage {
+        exchange,
+        depth: page.depth,
     })
 }
 

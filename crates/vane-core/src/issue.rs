@@ -38,7 +38,7 @@ pub enum Confidence {
 }
 
 /// An out-of-band callback observed by the OAST listener, attached as proof.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OastInteraction {
     pub payload_id: String,
     /// "dns" | "http" | "smtp" | "tcp"
