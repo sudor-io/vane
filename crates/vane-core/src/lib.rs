@@ -13,6 +13,7 @@ pub mod insertion;
 pub mod issue;
 pub mod oast;
 pub mod phase;
+pub mod stored;
 pub mod task;
 
 pub use active::{ActiveCheck, ActiveCheckContext, AuditHttp};
@@ -31,4 +32,5 @@ pub use issue::{
 };
 pub use oast::{Oast, OastPayload, OastSpec};
 pub use phase::Phase;
+pub use stored::{StoredProbe, StoredRegistry};
 pub use task::{AuditItem, AuditTask, CheckScope, TaskId, WorkUnit};

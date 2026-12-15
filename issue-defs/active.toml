@@ -11,6 +11,16 @@ summary = "Input from a parameter is echoed into the response in an HTML context
 references = ["https://owasp.org/www-community/attacks/xss/"]
 
 [[def]]
+id = 2097936
+slug = "xss-stored"
+name = "Cross-site scripting (stored)"
+typical_severity = "high"
+cwe = ["CWE-79"]
+phase = "S2"
+summary = "Input submitted to the application is persisted and later rendered to other users in an executable HTML position. Unlike reflected XSS, the payload detonates on a page the attacker never has to link to, so a single submission can execute in every visitor's browser session for the affected origin."
+references = ["https://owasp.org/www-community/attacks/xss/"]
+
+[[def]]
 id = 1049088
 slug = "sql-injection"
 name = "SQL injection"

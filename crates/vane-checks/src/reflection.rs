@@ -178,6 +178,61 @@ pub fn executed(body: &[u8], marker: &[u8]) -> bool {
     false
 }
 
+/// Second-order variant: does `marker` appear somewhere the browser would
+/// execute it? Accepts the inside-`<script>` case (via [`executed`]) plus the
+/// common inline event-handler attributes (`onerror`, `onload`, …), because a
+/// stored payload may render as `<img src=x onerror=MARKER()>` rather than a
+/// script element.
+pub fn detonates(body: &[u8], marker: &[u8]) -> bool {
+    if executed(body, marker) {
+        return true;
+    }
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let marker_s = String::from_utf8_lossy(marker).to_ascii_lowercase();
+    if marker_s.is_empty() {
+        return false;
+    }
+    const EVENTS: &[&str] = &[
+        "onerror",
+        "onload",
+        "onfocus",
+        "onclick",
+        "onmouseover",
+        "onmouseenter",
+        "onsubmit",
+        "onanimationstart",
+        "ontoggle",
+    ];
+    for ev in EVENTS {
+        for needle in [
+            format!("{ev}={marker_s}"),
+            format!("{ev}=\"{marker_s}"),
+            format!("{ev}='{marker_s}"),
+        ] {
+            let mut from = 0;
+            while let Some(rel) = lower[from..].find(&needle) {
+                let pos = from + rel;
+                if inside_open_tag(&lower, pos) {
+                    return true;
+                }
+                from = pos + needle.len();
+            }
+        }
+    }
+    false
+}
+
+/// True when `pos` sits between a real `<` and its closing `>` — i.e. inside
+/// an HTML tag. Escaped text like `&lt;img ... onerror=MARKER&gt;` has no
+/// literal `<` before the event name, so its nearest structural character is
+/// the `>` of the preceding tag and this returns false.
+fn inside_open_tag(lower: &str, pos: usize) -> bool {
+    match lower[..pos].rfind(['<', '>']) {
+        Some(i) => lower.as_bytes()[i] == b'<',
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +279,26 @@ mod tests {
     fn multiple_reflections_found() {
         let body = b"<a href=USERNAME>x</a><div>USERNAME</div>";
         assert_eq!(find_reflections(body, b"USERNAME").len(), 2);
+    }
+
+    #[test]
+    fn detonates_accepts_script_and_event_handlers() {
+        assert!(detonates(b"<script>MARK()</script>", b"MARK"));
+        assert!(detonates(b"<img src=x onerror=MARK()>", b"MARK"));
+        assert!(detonates(b"<img src=x onerror=\"MARK()\">", b"MARK"));
+        assert!(detonates(b"<svg onload='MARK()'>", b"MARK"));
+        // A plain-text echo does not execute.
+        assert!(!detonates(b"<p>MARK</p>", b"MARK"));
+        // A marker in a benign attribute value does not execute.
+        assert!(!detonates(b"<a title=\"MARK\">x</a>", b"MARK"));
+        // HTML-escaped markup is text, not a live tag.
+        assert!(!detonates(
+            b"<li>&lt;img src=x onerror=MARK()&gt;</li>",
+            b"MARK"
+        ));
+        assert!(!detonates(
+            b"<li>&lt;script&gt;MARK()&lt;/script&gt;</li>",
+            b"MARK"
+        ));
     }
 }

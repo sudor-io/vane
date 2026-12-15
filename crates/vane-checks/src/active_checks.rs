@@ -5,7 +5,7 @@ use vane_core::active::{ActiveCheck, ActiveCheckContext};
 use vane_core::http::Request;
 use vane_core::issue::{Confidence, Finding, Severity};
 use vane_core::task::CheckScope;
-use vane_core::{InsertionPoint, Phase};
+use vane_core::{InsertionKind, InsertionPoint, Phase};
 
 pub fn all_active_checks() -> Vec<Box<dyn ActiveCheck>> {
     let mut checks: Vec<Box<dyn ActiveCheck>> = vec![
@@ -14,6 +14,7 @@ pub fn all_active_checks() -> Vec<Box<dyn ActiveCheck>> {
         Box::new(FilePathTraversal),
         Box::new(OpenRedirect),
         Box::new(JwtNoneAlg),
+        Box::new(StoredXss),
     ];
     checks.extend(crate::injection::injection_checks());
     checks.extend(crate::blind_checks::all_blind_checks());
@@ -118,6 +119,97 @@ fn context_name(c: ReflectContext) -> &'static str {
         ReflectContext::ScriptString => "script string",
         ReflectContext::ScriptCode => "script code",
         ReflectContext::Style => "style",
+    }
+}
+
+// --------------------------------------------------------------- stored XSS
+// First-order checks can only see their own response. A stored bug persists
+// the payload and renders it later, so this check does not decide anything:
+// it injects marker-bearing payloads and registers them. The runner's revisit
+// pass re-fetches every page and reports a hit in an executable position.
+
+/// Process-wide marker counter: guarantees unique tokens even when different
+/// pages put the same parameter at the same byte offset.
+static STORED_MARKER_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct StoredXss;
+impl ActiveCheck for StoredXss {
+    fn id(&self) -> &'static str {
+        "xss.stored"
+    }
+    fn phase(&self) -> Phase {
+        Phase::S2
+    }
+    fn scope(&self) -> CheckScope {
+        CheckScope::Request
+    }
+    fn issue_def_id(&self) -> u32 {
+        2097936
+    }
+
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ActiveCheckContext<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Finding>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(registry) = ctx.stored else {
+                return vec![];
+            };
+            let base = &ctx.exchange.request;
+
+            for ip in ctx.insertion_points {
+                // Only positions that a server plausibly persists and later
+                // renders. Headers, cookies, and the raw path are not storage.
+                if !matches!(
+                    ip.kind,
+                    InsertionKind::ParamUrl
+                        | InsertionKind::ParamBody
+                        | InsertionKind::ParamJson
+                        | InsertionKind::ParamXml
+                        | InsertionKind::ParamXmlAttribute
+                        | InsertionKind::ParamMultipart
+                ) {
+                    continue;
+                }
+                // Three payload shapes with distinct markers so each hit is
+                // attributable to the syntax that survived storage.
+                let variants: [(&str, &str); 3] = [
+                    ("script", "<script>{m}()</script>"),
+                    ("breakout", "\"><script>{m}()</script>"),
+                    ("img", "<img src=x onerror={m}()>"),
+                ];
+                for (vi, (name, template)) in variants.iter().enumerate() {
+                    // A process-wide counter keeps markers unique even when two
+                    // pages place the parameter at the same byte offset.
+                    let nonce =
+                        STORED_MARKER_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let marker = format!("vaneStored{nonce:x}{vi}");
+                    let payload = template.replace("{m}", &marker);
+                    let request =
+                        ip.build_request(base, &crate::helpers::encode_splice(ip, &payload));
+                    let Ok(resp) = ctx.http.send(request.clone()).await else {
+                        continue;
+                    };
+                    let reflected_at_injection =
+                        String::from_utf8_lossy(resp.body()).contains(marker.as_str());
+                    registry.register(vane_core::stored::StoredProbe {
+                        marker: marker.clone(),
+                        issue_def_id: self.issue_def_id(),
+                        injection_url: base.url.as_str().to_string(),
+                        parameter: ip.name.clone(),
+                        detail: format!(
+                            "The stored payload injected into parameter '{}' (kind {}, variant '{}') appeared on a later page in an executable position.",
+                            ip.name,
+                            ip.kind.as_str(),
+                            name
+                        ),
+                        reflected_at_injection,
+                        injection: vane_core::http::HttpExchange::observed(request, resp),
+                    });
+                }
+            }
+            vec![]
+        })
     }
 }
 

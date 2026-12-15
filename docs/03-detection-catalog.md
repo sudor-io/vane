@@ -132,14 +132,14 @@ Detection machinery: payload canaries → context-aware reflection → sink clas
 
 ## Catalog data format (`issue-defs/*.toml`)
 
-> **As-built (Phase 4c):** the shipped catalog is TOML — `issue-defs/
-> {headers,cookies,creds,cors,active,oast}.toml`, 55 definitions embedded into
+> **As-built (Phase 4d):** the shipped catalog is TOML — `issue-defs/
+> {headers,cookies,creds,cors,active,oast}.toml`, 56 definitions embedded into
 > the binary via `include_str!` and loaded by `vane-checks`' `TomlCatalog`
-> (`crates/vane-checks/src/catalog.rs`). The 12 active defs use real Burp
-> typeIndexes (`2097920` XSS, `1049088` SQLi, `1049344` traversal,
-> `5243136` redirect, `2099457` JWT-none, `1052800` SSTI, `1052448` EL
-> injection, and the five A3 code-injection ids in `06-oast.md`); the 9 blind
-> defs use
+> (`crates/vane-checks/src/catalog.rs`). The 13 active defs use real Burp
+> typeIndexes (`2097920` XSS reflected, `2097936` XSS stored, `1049088` SQLi,
+> `1049344` traversal, `5243136` redirect, `2099457` JWT-none, `1052800` SSTI,
+> `1052448` EL injection, and the five A3 code-injection ids in `06-oast.md`);
+> the 9 blind defs use
 > `3146256` (external HTTP interaction), `1049600` (XXE), `1048832`
 > (OS command injection), `3146240` (external DNS interaction / JNDI).
 > All prose is our own — clean-room. The `detection:` field below remains a

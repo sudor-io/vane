@@ -145,9 +145,36 @@ an HTTP callback; a light-tier scan produces none. Live demo:
 `examples/code-injection-demo/` reports all five with callbacks. 99 tests
 green, fmt+clippy clean, release build ok.
 
+### Phase 4d — Stored XSS / second-order registry — ✅ DONE
+
+- [x] `StoredRegistry` in `vane-core`: a check registers a marker-bearing
+      probe plus its injection exchange; the runner consumes the registry
+      after the active stage
+- [x] `xss.stored` (2097936) on the S2 phase (medium+): injects three payload
+      shapes — `<script>`, quoted breakout, `onerror=` — each with a unique
+      marker, into URL/body/JSON/XML/multipart parameters only; headers,
+      cookies, and paths are not storage
+- [x] Runner **revisit pass**: re-fetch every crawled page once and scan for
+      any registered marker rendered in an executable position; a hit is
+      anchored at the *injection* URL with injection + detonation evidence
+- [x] Reflected-vs-stored discipline: a marker echoed by its own injection
+      response on the same URL is reflective, not stored, and is not reported;
+      HTML-escaped text (`&lt;script&gt;`) and markers in benign attributes do
+      not count as execution (`reflection::detonates` verifies the event
+      handler sits inside a real open tag)
+- [x] `issue-defs` entry; `examples/stored-xss-demo/` and
+      `e2e_stored_xss.rs` (raw store detonates, escaped store and reflect-only
+      endpoint stay clean, light tier runs no S2 check)
+
+**Exit demo (verified):** `examples/stored-xss-demo/` persists a parameter on
+`/save`, escapes it on `/safe`, and only reflects it on `/echo`. The scan
+reports one **Cross-site scripting (stored)** (`2097936`) on `/save`,
+parameter `comment`, with two evidence exchanges; `/safe` and `/echo` yield no
+stored finding, and the default light preset disables S2. 103 tests green,
+fmt+clippy clean, release build ok.
+
 ### Remaining
 
-- [ ] Stored XSS/second-order registry (revisit mechanism)
 - [ ] JNDI/OGNL/SpEL gadget chains beyond evaluation proof
 - [ ] HTTP smuggling/desync probes (A5)
 - [ ] Nested insertion points + location swapping

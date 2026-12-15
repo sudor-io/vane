@@ -324,6 +324,7 @@ async fn blind_xxe_check_proves_entity_resolution() {
         catalog: &catalog,
         http: &audit_http,
         oast: Some(&oast),
+        stored: None,
     };
     let findings = check.run(&ctx).await;
     assert_eq!(findings.len(), 1, "expected one XXE finding");
@@ -358,6 +359,7 @@ async fn blind_checks_do_nothing_without_oast() {
             catalog: &catalog,
             http: &NoHttp,
             oast: None,
+            stored: None,
         };
         assert!(check.run(&ctx).await.is_empty());
     }

@@ -698,6 +698,7 @@ mod tests {
             catalog: &catalog,
             http: &NoHttp,
             oast: None,
+            stored: None,
         };
         assert!(looks_like_xml(&ctx));
     }

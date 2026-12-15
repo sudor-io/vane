@@ -36,6 +36,9 @@ pub struct ActiveCheckContext<'a> {
     pub catalog: &'a dyn crate::check::Catalog,
     pub http: &'a dyn AuditHttp,
     pub oast: Option<&'a dyn Oast>,
+    /// Second-order probes register here; the runner revisits after the
+    /// active stage. `None` when stored detection is not selected.
+    pub stored: Option<&'a crate::stored::StoredRegistry>,
 }
 
 impl<'a> ActiveCheckContext<'a> {

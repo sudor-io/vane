@@ -4,10 +4,10 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 4c complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 4d complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
-and per-language code injection work end-to-end (99 tests green, clippy clean,
-release build ok). See
+per-language code injection, and stored/second-order XSS work end-to-end (103
+tests green, clippy clean, release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
@@ -25,6 +25,11 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
   injection — each finding carries the probe request/response as evidence.
   Template-family findings require the expression's arithmetic product in the
   response, with the literal payload absent: reflection is never reported.
+- **Detects stored XSS second-order**: registers marker-bearing payloads at
+  injection points, then re-fetches every discovered page and reports a marker
+  that renders in an executable position. Findings anchor at the injection
+  URL with both the injection and detonation exchanges; escaped storage and
+  same-page reflection are not reported. (S2 phase: medium tier and up.)
 - **Proves blind bugs out-of-band**: a self-hosted OAST listener (UDP DNS +
   TCP HTTP catch-alls) plus nine blind probes — SSRF, blind XXE, blind OS
   command injection, Log4Shell-style JNDI lookups, and code-execution sinks
@@ -71,6 +76,11 @@ python3 examples/injection-demo/target.py 18083 &
 python3 examples/code-injection-demo/target.py 18085 &
 ./target/release/vane scan http://127.0.0.1:18085/ \
   --preset examples/code-injection-demo/preset.toml --out /tmp/code-injection-report
+
+# stored-XSS demo: a raw store detonates on revisit; an escaped one stays clean
+python3 examples/stored-xss-demo/target.py 18086 &
+./target/release/vane scan http://127.0.0.1:18086/ \
+  --preset examples/stored-xss-demo/preset.toml --out /tmp/stored-xss-report
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked

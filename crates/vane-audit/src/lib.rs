@@ -10,6 +10,7 @@ use vane_checks::TomlCatalog;
 use vane_core::check::{Catalog, Check, CheckContext};
 use vane_core::issue::{ConsolidationAction, Finding, FindingFingerprint, OastInteraction};
 use vane_core::oast::{Oast, OastSpec};
+use vane_core::stored::StoredRegistry;
 use vane_core::{Phase, ScanConfig};
 use vane_crawl::{crawl, CrawlLimits, SiteMap};
 use vane_http::{HttpStack, SendPolicy};
@@ -151,6 +152,14 @@ pub async fn run_scan_with_oast(
             "active audit: {} checks over insertion points",
             active_selected.len()
         ));
+        // Second-order probes register here; the revisit pass below consumes
+        // them. Only populate when the S2 (second-order) phase is selected.
+        let stored = StoredRegistry::new();
+        let stored_ref = if phases.contains(&Phase::S2) {
+            Some(&stored)
+        } else {
+            None
+        };
         // OAST: use the caller's listener, else start our own when config
         // enables it and at least one selected check needs callbacks.
         let oast_server: Option<OastServer> = match provided_oast {
@@ -217,6 +226,7 @@ pub async fn run_scan_with_oast(
                             catalog: &catalog,
                             http: &audit_http,
                             oast: oast_handle,
+                            stored: stored_ref,
                         };
                         let raised = check.run(&ctx).await;
                         let entry = per_phase.entry(check.phase()).or_insert((0, 0));
@@ -243,6 +253,7 @@ pub async fn run_scan_with_oast(
                                 catalog: &catalog,
                                 http: &audit_http,
                                 oast: oast_handle,
+                                stored: stored_ref,
                             };
                             let raised = check.run(&ctx).await;
                             budget.borrow_mut().record_success();
@@ -257,6 +268,29 @@ pub async fn run_scan_with_oast(
                         // OAST is per-request today.
                     }
                 }
+            }
+        }
+
+        // Second-order pass: re-fetch every discovered page and look for any
+        // marker registered during injection, now rendered in an executable
+        // position. This is where stored XSS is actually confirmed.
+        if let Some(reg) = stored_ref {
+            if !reg.is_empty() {
+                let hits = revisit_stored(
+                    reg,
+                    &result.sitemap.pages,
+                    &audit_http,
+                    &catalog,
+                    &cancel,
+                    &on_progress,
+                )
+                .await;
+                if !hits.is_empty() {
+                    on_progress(format!("{} stored-payload finding(s)", hits.len()));
+                }
+                let entry = per_phase.entry(Phase::S2).or_insert((0, 0));
+                entry.1 += hits.len();
+                findings.extend(hits);
             }
         }
 
@@ -341,6 +375,83 @@ fn oast_late_finding(
             .map(|d| d.cwe.iter().cloned().collect())
             .unwrap_or_default(),
     })
+}
+
+/// Second-order pass: re-fetch each discovered page once and look for every
+/// registered stored marker in an executable position. A hit is reported
+/// against the *injection* URL/parameter (where the fix belongs), with the
+/// injection exchange and the detonation exchange as evidence.
+async fn revisit_stored(
+    registry: &StoredRegistry,
+    pages: &[vane_crawl::CrawledPage],
+    http: &dyn vane_core::active::AuditHttp,
+    catalog: &dyn Catalog,
+    cancel: &CancellationToken,
+    on_progress: &impl Fn(String),
+) -> Vec<Finding> {
+    let probes = registry.probes();
+    if probes.is_empty() || pages.is_empty() {
+        return vec![];
+    }
+    on_progress(format!(
+        "stored-payload revisit: {} probe(s) against {} page(s)",
+        probes.len(),
+        pages.len()
+    ));
+
+    let mut findings = Vec::new();
+    for page in pages {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let request = page.exchange.request.clone();
+        let Ok(response) = http.send(request.clone()).await else {
+            continue;
+        };
+        let page_url = request.url.as_str().to_string();
+        for probe in &probes {
+            if !vane_checks::reflection::detonates(response.body(), probe.marker.as_bytes()) {
+                continue;
+            }
+            // Reflected on the same URL it was injected into: that is the
+            // reflected-XSS check's finding, not a stored one.
+            if probe.reflected_at_injection && page_url == probe.injection_url {
+                continue;
+            }
+            let Ok(injection_url) = url::Url::parse(&probe.injection_url) else {
+                continue;
+            };
+            let def = catalog.lookup(probe.issue_def_id);
+            findings.push(Finding {
+                issue_def_id: probe.issue_def_id,
+                name: def
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| format!("unknown #{}", probe.issue_def_id)),
+                severity: def
+                    .as_ref()
+                    .map(|d| d.typical_severity)
+                    .unwrap_or(vane_core::issue::Severity::Info),
+                confidence: vane_core::issue::Confidence::Certain,
+                detail: format!(
+                    "{} Marker '{}' detonated on {}.",
+                    probe.detail, probe.marker, page_url
+                ),
+                remediation: def.as_ref().map(|d| d.summary.clone()).unwrap_or_default(),
+                url: injection_url,
+                parameter: Some(probe.parameter.clone()),
+                evidence: vec![
+                    probe.injection.clone(),
+                    vane_core::http::HttpExchange::observed(request.clone(), response.clone()),
+                ],
+                oast: vec![],
+                cwe: def
+                    .map(|d| d.cwe.iter().cloned().collect())
+                    .unwrap_or_default(),
+            });
+        }
+    }
+    findings
 }
 
 /// Dedup by fingerprint; same-key findings merge into the richest instance.

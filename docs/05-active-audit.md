@@ -246,6 +246,8 @@ automatic via `phase()`). That is the whole point of the contract design.
 
 - Boolean/time-based SQLi, baseline sampling → Phase 4 depth.
 - Nested insertion points, location swapping → Phase 4.
+- Stored/second-order XSS → shipped in Phase 4d (`xss.stored`, S2; a
+  registry plus a runner revisit pass, see [`04-roadmap.md`](04-roadmap.md)).
 - Broader code-injection corpus (OGNL/SpEL object graphs, PHP/Perl/Ruby/
   Python code wrappers) → Phase 4b incremental.
 - Blind/OAST checks (SSRF, XXE, cmdi, JNDI) → shipped in Phase 3, see
