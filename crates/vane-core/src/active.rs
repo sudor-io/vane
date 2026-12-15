@@ -76,7 +76,7 @@ impl<'a> ActiveCheckContext<'a> {
 
 /// The active check contract: per-insertion-point (or per-request) probes.
 pub trait ActiveCheck: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
     fn phase(&self) -> Phase;
     fn scope(&self) -> CheckScope;
     fn issue_def_id(&self) -> u32;

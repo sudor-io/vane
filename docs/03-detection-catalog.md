@@ -16,9 +16,9 @@ not copyrightable expression; remediation TEXT must be rewritten in our own word
 > `xxe.oast`, `cmdi.oast`, `log4shell.jndi`, plus five `codeinjection.*`
 > runtime probes (see [`06-oast.md`](06-oast.md) §3). The `check id` column
 > below is the *target corpus*; unfilled ids are roadmap, marked per group.
-> 38 issue definitions ship in `issue-defs/*.toml` (35 used by shipped
-> checks; 3 are catalog-only placeholders); the full 190 remain the coverage
-> target.
+> 39 issue definitions ship in `issue-defs/*.toml` (35 used by built-in
+> checks, 1 generic `dsl.generated` definition for declarative checks, 3
+> catalog-only placeholders); the full 190 remain the coverage target.
 
 ## Group A — Injection family (reflection/context analysis + error signatures)
 
@@ -133,18 +133,20 @@ Detection machinery: payload canaries → context-aware reflection → sink clas
 
 ## Catalog data format (`issue-defs/*.toml`)
 
-> **As-built (Phase 4g):** the shipped catalog is TOML — `issue-defs/
-> {headers,cookies,creds,cors,active,oast}.toml`, 38 definitions embedded into
+> **As-built (Phase 5b):** the shipped catalog is TOML — `issue-defs/
+> {headers,cookies,creds,cors,active,oast}.toml`, 39 definitions embedded into
 > the binary via `include_str!` and loaded by `vane-checks`' `TomlCatalog`
-> (`crates/vane-checks/src/catalog.rs`). The 14 active defs use real Burp
+> (`crates/vane-checks/src/catalog.rs`). The 15 active defs use real Burp
 > typeIndexes (`2097920` XSS reflected, `2097936` XSS stored, `1049088` SQLi,
 > `1049344` traversal, `5243136` redirect, `2099457` JWT-none, `1052800` SSTI,
 > `1052448` EL injection, and the five A3 code-injection ids in `06-oast.md`;
-> `2099459` JWT-weak-HMAC is a catalog-only placeholder). The 4 blind defs use
-> `3146256` (external HTTP interaction), `1049600` (XXE), `1048832`
-> (OS command injection), `3146240` (external DNS interaction / JNDI).
-> All prose is our own — clean-room. The `detection:` field below remains a
-> plan item (needed once the check DSL lands in Phase 5).
+> `2099459` JWT-weak-HMAC is a catalog-only placeholder; `9000001`
+> `dsl-generated` is the generic definition for declarative YAML checks). The 4
+> blind defs use `3146256` (external HTTP interaction), `1049600` (XXE),
+> `1048832` (OS command injection), `3146240` (external DNS interaction /
+> JNDI). All prose is our own — clean-room. The `detection:` field below
+> remains a plan item (the declarative DSL landed in Phase 5b and uses this
+> catalog via `issue_def_id`).
 
 ```toml
 [[def]]

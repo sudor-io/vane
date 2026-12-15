@@ -285,9 +285,44 @@ writes `.html`, `.json`, and `.sarif` (reflected-XSS result `ruleId 2097920`,
 exits 2; the same scan without `--fail-on` exits 0. 132 tests green, fmt+clippy
 clean, release build ok.
 
+### Phase 5b — Declarative YAML check DSL (`vane-dsl`) — ✅ DONE
+
+- [x] New `vane-dsl` crate: YAML schema (single/multi-document) compiled to
+      `ActiveCheck`; strict validation (`dsl.` id prefix, active phase only,
+      insertion point scope, known insertion kinds, regex compile, matcher
+      presence, OAST placeholder consistency)
+- [x] Probe placeholders: `{marker}` (unique canary), `{original}`,
+      `{oast}`/`{oast_url}`, `{oast_domain}`, `{oast_authority}`; JSON
+      insertion-point encoding matches built-in checks
+- [x] Response matchers (AND across types): `status`, `body_contains`,
+      `body_contains_any`, `body_not_contains`, `body_regex`,
+      `body_contains_marker`, `header_contains`; per-parameter kind/skip
+      filters; detail templates with `{id}/{param}/{payload}/{marker}/{status}`
+- [x] OAST support: `match.oast: true` mints payloads per parameter, waits once
+      with `wait_any`, reports `Certain` findings with interactions attached;
+      `uses_oast` inferred from placeholders
+- [x] Inline metadata overrides (`name`, `severity`, `confidence`,
+      `remediation`, `cwe`) on top of catalog `issue_def_id`; added generic
+      `dsl.generated` issue definition (`9000001`)
+- [x] Runner APIs `run_scan_with_checks` / `run_resumable_scan_with_checks`
+      append extras to the active corpus under normal phase gating;
+      `ActiveCheck::id` returns `&str` to support runtime-loaded checks
+- [x] CLI `--checks <file-or-dir>` (repeatable), catalog validation,
+      `loaded N declarative check(s)` progress line
+- [x] 8 `vane-dsl` unit tests, `e2e_dsl.rs` (response match, marker match with
+      metadata overrides, A3 phase gating, OAST callback), CLI `--checks` test,
+      and `examples/dsl-demo/`
+
+**Exit demo (verified):** `examples/dsl-demo/` loads three YAML checks and
+reports high **SQL injection** (`1049088`) on `/sqli?q=` from a response
+signature, medium **Reflected marker (declarative)** (`9000001`) on
+`/echo?token=` with inline name/CWE/remediation overrides, and high **External
+service interaction (HTTP)** (`3146256`) on `/proxy?endpoint=` with a live OAST
+callback (`--fail-on high` exits 2). 142 tests green, fmt+clippy clean, release
+build ok.
+
 ### Phase 5 — remaining
 
-- [ ] `va-dsl`: YAML check schema + interpreter (BCheck-inspired: given/send/report + oast)
 - [ ] MCP server adapter (rmcp): tasks/issues/OAST/tools control plane
 - [ ] Docs site; preset registry; first external users
 

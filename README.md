@@ -4,12 +4,12 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5a complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 5b complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 per-language code injection, stored/second-order XSS, nested insertion points
 with location swapping, SQLite persistence with delta scans, checkpointed
-scan resume, and SARIF/CI mode with a Docker image work end-to-end (132 tests
-green, clippy clean, release build ok). See
+scan resume, SARIF/CI mode with a Docker image, and the declarative YAML check
+DSL work end-to-end (142 tests green, clippy clean, release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
@@ -63,6 +63,11 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST, and
   and SARIF 2.1.0. `--fail-on <severity>` is a CI gate: reports are written
   first, then the process exits 2 if any finding meets the threshold
   (`FalsePositive` never trips it). `Dockerfile` builds a slim `vane` image.
+- **Extensible checks**: `vane-dsl` compiles YAML checks into active checks
+  (`vane scan --checks checks/`): payload placeholders including unique
+  `{marker}` and `{oast}` callback URLs, response/header/status/regex/marker
+  matchers, OAST callback confirmation, inline metadata overrides, and normal
+  phase gating.
 
 ## Quickstart
 
@@ -125,6 +130,12 @@ python3 examples/resume-demo/target.py 18089 &
 python3 examples/ci-demo/target.py 18090 &
 ./target/release/vane scan http://127.0.0.1:18090/ \
   --preset examples/ci-demo/preset.toml --out /tmp/ci-report --fail-on high
+
+# DSL demo: YAML checks for response, marker, and OAST callback detection
+python3 examples/dsl-demo/target.py 18091 &
+./target/release/vane scan http://127.0.0.1:18091/ \
+  --preset examples/dsl-demo/preset.toml --checks examples/dsl-demo/checks \
+  --out /tmp/dsl-report --fail-on high
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -145,8 +156,9 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | `vane-checks` | Passive + active + blind check corpus, reflection engine, issue catalog |
 | `vane-audit` | The runner: crawl → passive → active fan-out → late OAST correlation → consolidation |
 | `vane-report` | HTML/JSON/SARIF 2.1.0 renderers |
+| `vane-dsl` | Declarative YAML check schema + interpreter (response/header/status/regex/marker matchers, `{marker}`/`{oast}` placeholders, phase gating) |
 | `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, crawl-page archive, phase checkpoints, resume primitives, delta computation |
-| `vane-cli` | `vane send`, `vane phases`, `vane scan [--store] [--resume] [--fail-on]` |
+| `vane-cli` | `vane send`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks]` |
 
 Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
 numeric ids, our own text) and `presets/tiers/*.toml` (passive/light/
@@ -166,6 +178,7 @@ medium/intrusive).
 | [docs/07-sessions.md](docs/07-sessions.md) | **As-built** authenticated sessions (Phase 4a): config, cookie jar, login/re-auth, runner integration, limitations |
 | [docs/08-store.md](docs/08-store.md) | **As-built** persistence, delta scans & resume (Phases 4f–4g): schema, blob store, checkpoints, delta semantics, resume flow, CLI |
 | [docs/09-ci.md](docs/09-ci.md) | **As-built** CI mode & SARIF (Phase 5a): artifacts, SARIF mapping, `--fail-on` gate, Docker image |
+| [docs/10-dsl.md](docs/10-dsl.md) | **As-built** declarative check DSL (Phase 5b): YAML schema, placeholders, matchers, OAST, CLI `--checks` |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

@@ -1,0 +1,41 @@
+# Three declarative checks: response signature, marker reflection, OAST callback.
+
+id: dsl.sqli-signature
+issue_def_id: 1049088
+phase: A2
+confidence: firm
+insertion_kinds: [param_url]
+probes:
+  - payload: "'"
+    detail: "Single quote on '{param}' triggered the synthetic SQL error signature."
+    match:
+      status: [200]
+      body_contains: ["VANE_SQL_SIGNATURE"]
+
+---
+id: dsl.marker-echo
+issue_def_id: 9000001
+phase: A2
+confidence: firm
+name: "Reflected marker (declarative)"
+severity: medium
+cwe: ["CWE-74"]
+remediation: "Escape or reject reflected marker input."
+skip_parameters: [q, endpoint]
+probes:
+  - payload: "{marker}"
+    match:
+      body_contains_marker: true
+
+---
+id: dsl.ssrf-callback
+issue_def_id: 3146256
+phase: A2
+confidence: certain
+insertion_kinds: [param_url]
+skip_parameters: [q, token]
+detail: "Callback received for parameter '{param}' from the injected URL."
+probes:
+  - payload: "{oast}"
+    match:
+      oast: true

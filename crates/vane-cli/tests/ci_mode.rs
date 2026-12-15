@@ -157,6 +157,59 @@ fn fail_on_exits_2_and_writes_sarif() {
 }
 
 #[test]
+fn checks_flag_loads_declarative_yaml() {
+    let base = fixture();
+    let out = temp_out("dsl");
+    let checks_path = out.parent().unwrap().join("checks.yaml");
+    std::fs::write(
+        &checks_path,
+        r#"
+id: dsl.traversal-marker
+issue_def_id: 1049344
+phase: A2
+insertion_kinds: [param_url]
+probes:
+  - payload: "{marker}"
+    match:
+      body_contains_marker: true
+"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vane"))
+        .args([
+            "scan",
+            &base,
+            "--out",
+            out.to_str().unwrap(),
+            "--checks",
+            checks_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "scan failed\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("loaded 1 declarative check"),
+        "missing load message: {stderr}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{}.json", out.display())).unwrap())
+            .unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["id"] == 1049344 && f["parameter"] == "q"),
+        "DSL finding missing from JSON report: {report}"
+    );
+    let _ = std::fs::remove_dir_all(out.parent().unwrap());
+}
+
+#[test]
 fn invalid_fail_on_is_rejected() {
     let output = Command::new(env!("CARGO_BIN_EXE_vane"))
         .args(["scan", "http://127.0.0.1:1/", "--fail-on", "bogus"])

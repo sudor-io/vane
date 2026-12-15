@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
 use vane_checks::TomlCatalog;
+use vane_core::active::ActiveCheck;
 use vane_core::check::{Catalog, Check, CheckContext};
 use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
 use vane_core::issue::{ConsolidationAction, Finding, FindingFingerprint, OastInteraction};
@@ -69,7 +70,40 @@ pub async fn run_scan_with_oast(
     on_progress: impl Fn(String),
     provided_oast: Option<OastServer>,
 ) -> anyhow::Result<ScanOutput> {
-    let inner = run_scan_inner(target, config, cancel, on_progress, provided_oast, None).await?;
+    let inner = run_scan_inner(
+        target,
+        config,
+        cancel,
+        on_progress,
+        provided_oast,
+        None,
+        Vec::new(),
+    )
+    .await?;
+    Ok(inner.scan)
+}
+
+/// Run a scan with additional active checks (for example compiled DSL
+/// checks) appended to the built-in active corpus. Phase gating applies to
+/// extras as well: an extra check only runs when its declared phase is
+/// enabled by the config.
+pub async fn run_scan_with_checks(
+    target: url::Url,
+    config: ScanConfig,
+    cancel: CancellationToken,
+    on_progress: impl Fn(String),
+    extra_active: Vec<Box<dyn ActiveCheck>>,
+) -> anyhow::Result<ScanOutput> {
+    let inner = run_scan_inner(
+        target,
+        config,
+        cancel,
+        on_progress,
+        None,
+        None,
+        extra_active,
+    )
+    .await?;
     Ok(inner.scan)
 }
 
@@ -86,6 +120,29 @@ pub async fn run_resumable_scan(
     cancel: CancellationToken,
     on_progress: impl Fn(String),
 ) -> anyhow::Result<ResumableScanOutput> {
+    run_resumable_scan_with_checks(
+        target,
+        config,
+        store,
+        resume,
+        cancel,
+        on_progress,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Store-backed scan with additional active checks (see
+/// [`run_scan_with_checks`]); combine with `--checks` for DSL checks.
+pub async fn run_resumable_scan_with_checks(
+    target: url::Url,
+    config: ScanConfig,
+    store: &Store,
+    resume: bool,
+    cancel: CancellationToken,
+    on_progress: impl Fn(String),
+    extra_active: Vec<Box<dyn ActiveCheck>>,
+) -> anyhow::Result<ResumableScanOutput> {
     let inner = run_scan_inner(
         target,
         config,
@@ -93,6 +150,7 @@ pub async fn run_resumable_scan(
         on_progress,
         None,
         Some((store, resume)),
+        extra_active,
     )
     .await?;
     let recorded = inner
@@ -118,6 +176,7 @@ async fn run_scan_inner(
     on_progress: impl Fn(String),
     provided_oast: Option<OastServer>,
     persistence: Option<(&Store, bool)>,
+    extra_active: Vec<Box<dyn ActiveCheck>>,
 ) -> anyhow::Result<InnerOutput> {
     let catalog = TomlCatalog::embedded();
     let stack = HttpStack::new(&config);
@@ -279,7 +338,8 @@ async fn run_scan_inner(
     }
 
     // Active checks: insertion-point fan-out with per-item failure budgets.
-    let active_checks = vane_checks::active_checks::all_active_checks();
+    let mut active_checks = vane_checks::active_checks::all_active_checks();
+    active_checks.extend(extra_active);
     let active_selected: Vec<&dyn vane_core::active::ActiveCheck> = active_checks
         .iter()
         .filter(|c| phases.contains(&c.phase()))

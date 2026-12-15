@@ -1,0 +1,12 @@
+# DSL demo: light active tier with OAST enabled for the callback probe.
+[selection]
+passive = true
+light_active = true
+medium_active = false
+
+[oast]
+enabled = true
+wait_ms = 1200
+
+[execution]
+max_requests_per_second = 200

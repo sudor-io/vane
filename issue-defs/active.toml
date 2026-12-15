@@ -139,3 +139,13 @@ cwe = ["CWE-94"]
 phase = "A3"
 summary = "User input is passed to a Python evaluation sink (eval, exec, pickle, template compilation), allowing request data to run as Python code."
 references = ["https://owasp.org/www-community/attacks/Code_Injection"]
+
+[[def]]
+id = 9000001
+slug = "dsl-generated"
+name = "Declarative check finding"
+typical_severity = "info"
+cwe = []
+phase = "A2"
+summary = "A custom declarative check reported this finding. The check definition supplies the specific finding name, severity, and guidance."
+references = []

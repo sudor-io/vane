@@ -1,0 +1,19 @@
+[package]
+name = "vane-dsl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Declarative YAML check schema and interpreter for the vane VA engine"
+
+[dependencies]
+vane-core = { workspace = true }
+anyhow = { workspace = true }
+regex = "1"
+serde = { workspace = true }
+serde_yaml = "0.9"
+
+[dev-dependencies]
+bytes = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }

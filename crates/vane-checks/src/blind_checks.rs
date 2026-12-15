@@ -640,7 +640,11 @@ mod tests {
         assert_eq!(checks.len(), 5);
         let mut ids = std::collections::HashSet::new();
         for check in &checks {
-            assert!(ids.insert(check.id()), "duplicate check id {}", check.id());
+            assert!(
+                ids.insert(check.id().to_string()),
+                "duplicate check id {}",
+                check.id()
+            );
             assert_eq!(check.phase(), Phase::A3);
             assert!(check.uses_oast());
             assert!(!check.issue_def_id().to_string().is_empty());

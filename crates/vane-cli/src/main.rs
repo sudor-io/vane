@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use std::time::Instant;
 use vane_core::config::ScanConfig;
 use vane_core::http::{Request, Response};
-use vane_core::{Phase, RedirectPolicy, Severity};
+use vane_core::{Catalog, Phase, RedirectPolicy, Severity};
 use vane_http::{HttpStack, SendPolicy};
 
 #[derive(Parser)]
@@ -65,6 +65,10 @@ enum Commands {
         /// (high|medium|low|info).
         #[arg(long, value_name = "SEVERITY")]
         fail_on: Option<String>,
+        /// YAML file or directory of declarative checks to add to the
+        /// built-in active corpus (repeatable).
+        #[arg(long = "checks", value_name = "PATH")]
+        checks: Vec<String>,
     },
 }
 
@@ -209,6 +213,7 @@ async fn main() -> Result<()> {
             store,
             resume,
             fail_on,
+            checks,
         } => {
             let fail_threshold = match fail_on.as_deref() {
                 Some(raw) => Some(Severity::parse(raw).ok_or_else(|| {
@@ -217,6 +222,30 @@ async fn main() -> Result<()> {
                     )
                 })?),
                 None => None,
+            };
+            let extra_checks: Vec<Box<dyn vane_core::active::ActiveCheck>> = if checks.is_empty() {
+                Vec::new()
+            } else {
+                let loaded = vane_dsl::load_checks_paths(&checks)?;
+                let catalog = vane_checks::TomlCatalog::embedded();
+                for check in &loaded {
+                    if catalog.lookup(check.definition_id()).is_none() {
+                        anyhow::bail!(
+                            "declarative check '{}' references unknown issue_def_id {}",
+                            check.check_id(),
+                            check.definition_id()
+                        );
+                    }
+                }
+                eprintln!(
+                    "· loaded {} declarative check(s) from {} path(s)",
+                    loaded.len(),
+                    checks.len()
+                );
+                loaded
+                    .into_iter()
+                    .map(|c| Box::new(c) as Box<dyn vane_core::active::ActiveCheck>)
+                    .collect()
             };
             let target: url::Url = url.parse().context("parsing start URL")?;
             let cfg = match preset {
@@ -238,11 +267,16 @@ async fn main() -> Result<()> {
             let (output, recorded, resumed) = match &store {
                 Some(path) => {
                     let db = vane_store::Store::open(path)?;
-                    let outcome =
-                        vane_audit::run_resumable_scan(target, cfg, &db, resume, cancel, |msg| {
-                            eprintln!("· {msg}")
-                        })
-                        .await;
+                    let outcome = vane_audit::run_resumable_scan_with_checks(
+                        target,
+                        cfg,
+                        &db,
+                        resume,
+                        cancel,
+                        |msg| eprintln!("· {msg}"),
+                        extra_checks,
+                    )
+                    .await;
                     signal_task.abort();
                     let outcome = outcome?;
                     (outcome.scan, Some(outcome.recorded), outcome.resumed)
@@ -252,9 +286,13 @@ async fn main() -> Result<()> {
                         signal_task.abort();
                         anyhow::bail!("--resume requires --store <path>");
                     }
-                    let output = vane_audit::run_passive_scan(target, cfg, cancel, |msg| {
-                        eprintln!("· {msg}");
-                    })
+                    let output = vane_audit::run_scan_with_checks(
+                        target,
+                        cfg,
+                        cancel,
+                        |msg| eprintln!("· {msg}"),
+                        extra_checks,
+                    )
                     .await;
                     signal_task.abort();
                     (output?, None, false)
