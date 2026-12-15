@@ -1,0 +1,20 @@
+# End-to-end deep preset: full ladder, thorough execution, larger crawl caps.
+[selection]
+passive = true
+light_active = true
+medium_active = true
+intrusive_active = true
+
+[execution]
+speed = "thorough"
+accuracy = "minimise_false_negatives"
+crawl_max_depth = 10
+crawl_max_pages = 500
+
+[insertion_points]
+use_nested = true
+use_location_swapping = true
+nested_depth = 3
+
+[oast]
+enabled = true

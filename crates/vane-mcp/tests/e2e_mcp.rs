@@ -373,6 +373,7 @@ async fn tools_discovered_and_dsl_validated() {
         vec![
             "get_task",
             "list_oast_interactions",
+            "list_presets",
             "list_tasks",
             "mint_oast_payload",
             "query_findings",
@@ -387,6 +388,37 @@ async fn tools_discovered_and_dsl_validated() {
     let schema = &start.input_schema;
     assert_eq!(schema["required"], json!(["url"]));
     assert!(schema["properties"]["checks"].is_object());
+
+    let presets = h.call_ok("list_presets", json!({})).await;
+    assert_eq!(presets["count"], 6);
+    let preset_list = presets["presets"].as_array().unwrap();
+    let ids: Vec<&str> = preset_list
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["passive", "light", "medium", "intrusive", "ci", "deep"]
+    );
+    let light = preset_list.iter().find(|p| p["id"] == "light").unwrap();
+    assert_eq!(light["default"], true);
+    assert_eq!(light["featured"], true);
+    assert_eq!(light["name"], "Light active");
+    assert!(light["uuid"].as_str().unwrap().len() == 36);
+    assert!(light["phases"].as_array().unwrap().contains(&json!("A2")));
+    let deep = preset_list.iter().find(|p| p["id"] == "deep").unwrap();
+    assert!(deep["phases"].as_array().unwrap().contains(&json!("A5")));
+    let bad_preset = h
+        .call(
+            "start_scan",
+            json!({"url": "http://127.0.0.1:1/", "preset": "nope"}),
+        )
+        .await;
+    assert!(
+        error_text(&bad_preset).contains("unknown preset 'nope'"),
+        "{}",
+        error_text(&bad_preset)
+    );
 
     let validated = h.call_ok("validate_dsl_checks", json!({"yaml": DSL})).await;
     assert_eq!(validated["count"], 3);

@@ -40,14 +40,20 @@ enum Commands {
     },
     /// Show which audit phases a preset activates (tier-ladder introspection).
     Phases {
-        /// Path to a preset TOML (defaults to built-in light profile).
+        /// Built-in preset id or a TOML path (defaults to the registry default).
         preset: Option<String>,
+    },
+    /// List the built-in named presets (metadata, flags, order, tags, phases).
+    Presets {
+        /// Emit machine-readable JSON instead of a table.
+        #[arg(long)]
+        json: bool,
     },
     /// Scan a URL: crawl + passive/active checks → HTML, JSON, and SARIF reports.
     Scan {
         /// Start URL.
         url: String,
-        /// Preset TOML path.
+        /// Built-in preset id or a TOML path.
         #[arg(long)]
         preset: Option<String>,
         /// Report output base path (writes <base>.html and <base>.json).
@@ -72,7 +78,8 @@ enum Commands {
     },
     /// Run the Model Context Protocol server over stdio (agent control plane).
     Mcp {
-        /// Default preset TOML used when a tool call does not supply one.
+        /// Default built-in preset id or TOML path when a tool call does not
+        /// supply one.
         #[arg(long)]
         preset: Option<String>,
     },
@@ -133,6 +140,68 @@ fn print_response(resp: &Response) {
     }
 }
 
+fn print_presets_table(presets: &[vane_core::Preset]) {
+    let header = [
+        "ID",
+        "NAME",
+        "FLAGS",
+        "ORDER",
+        "TAGS",
+        "UUID",
+        "DESCRIPTION",
+    ];
+    let rows: Vec<[String; 7]> = presets
+        .iter()
+        .map(|preset| {
+            let m = preset.metadata();
+            let flags = match (m.default, m.featured) {
+                (true, true) => "default,featured".to_string(),
+                (true, false) => "default".to_string(),
+                (false, true) => "featured".to_string(),
+                (false, false) => "-".to_string(),
+            };
+            let tags = if m.tags.is_empty() {
+                "-".to_string()
+            } else {
+                m.tags.join(",")
+            };
+            [
+                m.id.clone(),
+                m.name.clone(),
+                flags,
+                m.order.to_string(),
+                tags,
+                m.uuid.clone(),
+                m.description.clone(),
+            ]
+        })
+        .collect();
+    let mut widths = [0usize; 7];
+    for (i, cell) in header.iter().enumerate() {
+        widths[i] = cell.len();
+    }
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    let print_row = |cells: &[&str]| {
+        let line: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{:<width$}", c, width = widths[i]))
+            .collect();
+        println!("{}", line.join("  ").trim_end());
+    };
+    print_row(&header);
+    let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    println!("{}", sep.join("  "));
+    for row in &rows {
+        let cells: Vec<&str> = row.iter().map(String::as_str).collect();
+        print_row(&cells);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -173,14 +242,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Phases { preset } => {
-            let cfg = match preset {
-                Some(p) => {
-                    let text =
-                        std::fs::read_to_string(&p).with_context(|| format!("reading {p}"))?;
-                    ScanConfig::from_toml_str(&text)?
-                }
-                None => ScanConfig::default(),
-            };
+            let resolved = vane_core::preset::resolve_preset(preset.as_deref())?;
+            let label = resolved.label();
+            let cfg = resolved.config;
+            println!("preset: {label}");
             println!("selection: {:?}", {
                 let s = &cfg.selection;
                 (
@@ -202,7 +267,7 @@ async fn main() -> Result<()> {
             for phase in Phase::enabled_phases(&cfg) {
                 println!(
                     "  {}  code={}  {}",
-                    phase.code(),
+                    phase.label(),
                     phase.code(),
                     if phase.is_passive() {
                         "passive"
@@ -210,6 +275,39 @@ async fn main() -> Result<()> {
                         "active"
                     }
                 );
+            }
+            Ok(())
+        }
+        Commands::Presets { json } => {
+            let registry = vane_core::preset::PresetRegistry::embedded();
+            if json {
+                let presets: Vec<serde_json::Value> = registry
+                    .list()
+                    .iter()
+                    .map(|preset| {
+                        let m = preset.metadata();
+                        let phases: Vec<&str> =
+                            preset.enabled_phases().iter().map(|p| p.label()).collect();
+                        serde_json::json!({
+                            "id": &m.id,
+                            "name": &m.name,
+                            "uuid": &m.uuid,
+                            "description": &m.description,
+                            "featured": m.featured,
+                            "default": m.default,
+                            "order": m.order,
+                            "tags": &m.tags,
+                            "phases": phases,
+                        })
+                    })
+                    .collect();
+                let output = serde_json::json!({
+                    "count": presets.len(),
+                    "presets": presets,
+                });
+                println!("{}", serde_json::to_string_pretty(&output).unwrap());
+            } else {
+                print_presets_table(registry.list());
             }
             Ok(())
         }
@@ -255,14 +353,7 @@ async fn main() -> Result<()> {
                     .collect()
             };
             let target: url::Url = url.parse().context("parsing start URL")?;
-            let cfg = match preset {
-                Some(p) => {
-                    let text =
-                        std::fs::read_to_string(&p).with_context(|| format!("reading {p}"))?;
-                    ScanConfig::from_toml_str(&text)?
-                }
-                None => ScanConfig::default(),
-            };
+            let cfg = vane_core::preset::resolve_preset(preset.as_deref())?.config;
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_signal = cancel.clone();
             let signal_task = tokio::spawn(async move {
@@ -406,7 +497,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Mcp { preset } => {
-            let server = vane_mcp::VaneMcp::from_preset_path(preset.as_deref())?;
+            let server = vane_mcp::VaneMcp::from_preset(preset.as_deref())?;
             eprintln!("· vane MCP server on stdio");
             server.serve_stdio().await?;
             Ok(())

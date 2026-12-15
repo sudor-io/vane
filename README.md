@@ -4,18 +4,19 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5c complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 5d complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 per-language code injection, stored/second-order XSS, nested insertion points
 with location swapping, SQLite persistence with delta scans, checkpointed
 scan resume, SARIF/CI mode with a Docker image, the declarative YAML check
-DSL, and the MCP server control plane work end-to-end (151 tests green,
-clippy clean, release build ok). See
+DSL, the MCP server control plane, and the named preset registry work
+end-to-end (161 tests green, clippy clean, release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
-[docs/07-sessions.md](docs/07-sessions.md) for authenticated scanning, and
-[docs/11-mcp.md](docs/11-mcp.md) for the MCP server.
+[docs/07-sessions.md](docs/07-sessions.md) for authenticated scanning,
+[docs/11-mcp.md](docs/11-mcp.md) for the MCP server, and
+[docs/12-presets.md](docs/12-presets.md) for named presets.
 
 ## What it does today
 
@@ -71,11 +72,19 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
   matchers, OAST callback confirmation, inline metadata overrides, and normal
   phase gating.
 - **Exposes an MCP control plane**: `vane mcp [--preset …]` serves the engine
-  over stdio with nine tools — background scan tasks (`start_scan`,
-  `run_dsl_checks`, `list_tasks`, `get_task`, `stop_task`), filtered finding
-  queries (`query_findings`), DSL validation (`validate_dsl_checks`), and a
-  shared OAST listener (`mint_oast_payload`, `list_oast_interactions`).
-  Results are structured JSON; logs stay on stderr so stdout is protocol-clean.
+  over stdio with ten tools — input presets (`list_presets`), background scan
+  tasks (`start_scan`, `run_dsl_checks`, `list_tasks`, `get_task`,
+  `stop_task`), filtered finding queries (`query_findings`), DSL validation
+  (`validate_dsl_checks`), and a shared OAST listener (`mint_oast_payload`,
+  `list_oast_interactions`). Results are structured JSON; logs stay on stderr
+  so stdout is protocol-clean.
+- **Names presets as data**: `presets/registry.toml` + `vane-core::preset`
+  embed six built-in presets — `passive`, `light` (default), `medium`,
+  `intrusive`, `ci`, and `deep` — with UUIDs, descriptions, featured/default
+  flags, display order, tags, and enabled phases. `vane presets [--json]`
+  lists them; every `--preset` / `vane phases` / MCP `preset` argument accepts
+  a built-in id or falls back to a custom TOML path, and MCP exposes
+  `list_presets`.
 
 ## Quickstart
 
@@ -86,8 +95,9 @@ cargo test
 # send a raw request file against a URL (Phase 0 plumbing)
 ./target/release/vane send request.txt --url http://127.0.0.1:8000/
 
-# see which phases each preset activates (the tier ladder)
-./target/release/vane phases presets/tiers/*.toml
+# list built-in named presets and inspect one (ids or TOML paths both work)
+./target/release/vane presets
+./target/release/vane phases medium
 
 # OAST demo: a fixture with planted blind bugs, scanned end-to-end
 python3 examples/oast-demo/target.py 18081 &
@@ -148,6 +158,12 @@ python3 examples/dsl-demo/target.py 18091 &
 # MCP demo: drive `vane mcp` over stdio (tasks, findings, DSL, OAST)
 python3 examples/mcp-demo/target.py 18092 &
 python3 examples/mcp-demo/client.py http://127.0.0.1:18092/
+
+# preset demo: registry listing + named passive vs ci presets
+python3 examples/preset-demo/target.py 18093 &
+./target/release/vane presets
+./target/release/vane scan http://127.0.0.1:18093/ \
+  --preset ci --out /tmp/preset-ci-report
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -171,11 +187,12 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | `vane-dsl` | Declarative YAML check schema + interpreter (response/header/status/regex/marker matchers, `{marker}`/`{oast}` placeholders, phase gating) |
 | `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, crawl-page archive, phase checkpoints, resume primitives, delta computation |
 | `vane-mcp` | MCP stdio server adapter (`rmcp` 3.x): task lifecycle, finding queries, DSL validation/execution, shared OAST payloads/interactions |
-| `vane-cli` | `vane send`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks]`, `vane mcp [--preset]` |
+| `vane-cli` | `vane send`, `vane presets`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks]`, `vane mcp [--preset]`; presets accept built-in ids or TOML paths |
 
 Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
-numeric ids, our own text) and `presets/tiers/*.toml` (passive/light/
-medium/intrusive).
+numeric ids, our own text), `presets/registry.toml` (named preset metadata),
+and `presets/tiers/*.toml` + `presets/end-to-end/*.toml` (passive/light/
+medium/intrusive plus `ci`/`deep` config diffs).
 
 ## Documentation
 
@@ -193,6 +210,7 @@ medium/intrusive).
 | [docs/09-ci.md](docs/09-ci.md) | **As-built** CI mode & SARIF (Phase 5a): artifacts, SARIF mapping, `--fail-on` gate, Docker image |
 | [docs/10-dsl.md](docs/10-dsl.md) | **As-built** declarative check DSL (Phase 5b): YAML schema, placeholders, matchers, OAST, CLI `--checks` |
 | [docs/11-mcp.md](docs/11-mcp.md) | **As-built** MCP server adapter (Phase 5c): stdio transport, tool surface, task lifecycle, finding queries, DSL, OAST control plane |
+| [docs/12-presets.md](docs/12-presets.md) | **As-built** named preset registry (Phase 5d): metadata schema, built-ins, resolution, CLI/MCP integration, adding presets |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

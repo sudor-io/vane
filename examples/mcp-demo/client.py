@@ -150,6 +150,9 @@ def main():
         tools = client.rpc("tools/list", {})["tools"]
         print("tools:", ", ".join(sorted(t["name"] for t in tools)))
 
+        presets = client.call("list_presets", {})
+        print("presets:", ", ".join(p["id"] for p in presets["presets"]))
+
         validated = client.call("validate_dsl_checks", {"yaml": CHECKS})
         print(
             f"validated {validated['count']} DSL check(s):",
@@ -158,7 +161,7 @@ def main():
 
         started = client.call(
             "run_dsl_checks",
-            {"url": target, "yaml": CHECKS, "oast_enabled": True},
+            {"url": target, "yaml": CHECKS, "preset": "ci", "oast_enabled": True},
         )
         task_id = started["task_id"]
         print(f"started task #{task_id} ({started['status']})")

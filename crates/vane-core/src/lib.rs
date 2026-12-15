@@ -13,6 +13,7 @@ pub mod insertion;
 pub mod issue;
 pub mod oast;
 pub mod phase;
+pub mod preset;
 pub mod stored;
 pub mod task;
 
@@ -32,5 +33,8 @@ pub use issue::{
 };
 pub use oast::{Oast, OastPayload, OastSpec};
 pub use phase::Phase;
+pub use preset::{
+    resolve_preset, Preset, PresetMetadata, PresetRegistry, PresetSource, ResolvedPreset,
+};
 pub use stored::{StoredProbe, StoredRegistry};
 pub use task::{AuditItem, AuditTask, CheckScope, TaskId, WorkUnit};

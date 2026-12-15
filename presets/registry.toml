@@ -1,0 +1,74 @@
+# Built-in named preset registry.
+#
+# Each entry is metadata plus a thin config diff under presets/. The registry is
+# embedded into vane-core at compile time; `vane presets` lists it and any
+# `--preset <id>` (scan, phases, mcp) resolves an id here before falling back
+# to a TOML path. Exactly one entry must be the default.
+
+version = 1
+
+[[preset]]
+id = "passive"
+name = "Passive only"
+uuid = "ef77f98a-c94c-4d3e-9553-78529cb5b970"
+description = "Passive checks only; no outbound audit probes."
+featured = false
+default = false
+order = 10
+tags = ["tier", "passive"]
+file = "tiers/passive.toml"
+
+[[preset]]
+id = "light"
+name = "Light active"
+uuid = "395c64ee-85da-49da-8df9-6d974bb7cb12"
+description = "Passive plus light active checks (A1/A2). The default profile."
+featured = true
+default = true
+order = 20
+tags = ["tier", "light"]
+file = "tiers/light.toml"
+
+[[preset]]
+id = "medium"
+name = "Medium active"
+uuid = "1553fe6e-3992-4dea-ba46-ae516dd153df"
+description = "Adds medium active phases (A3/A4), nested insertion points, location swapping, and OAST."
+featured = true
+default = false
+order = 30
+tags = ["tier", "medium", "oast"]
+file = "tiers/medium.toml"
+
+[[preset]]
+id = "intrusive"
+name = "Intrusive full audit"
+uuid = "78966ce7-94ff-4842-a9a1-be7652c718b8"
+description = "Full active ladder including A5 intrusive probes; thorough execution with OAST enabled."
+featured = false
+default = false
+order = 40
+tags = ["tier", "intrusive", "thorough", "oast"]
+file = "tiers/intrusive.toml"
+
+[[preset]]
+id = "ci"
+name = "CI optimized"
+uuid = "82e9db72-81da-4ce5-8150-7608594f628a"
+description = "Bounded fast light scan tuned for pipelines: minimise false positives, capped crawl depth/pages, 50 requests/second, no OAST."
+featured = true
+default = false
+order = 50
+tags = ["end-to-end", "ci", "fast"]
+file = "end-to-end/ci.toml"
+
+[[preset]]
+id = "deep"
+name = "Deep crawl and audit"
+uuid = "d891c458-6069-4db9-a6bd-3cd75f70652c"
+description = "Full ladder with thorough/minimise-false-negatives execution, larger crawl caps, nested depth 3, and OAST."
+featured = true
+default = false
+order = 60
+tags = ["end-to-end", "deep", "thorough", "oast"]
+file = "end-to-end/deep.toml"

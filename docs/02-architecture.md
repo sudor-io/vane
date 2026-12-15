@@ -34,7 +34,7 @@ va-engine/
 │   ├── vane-mcp/           # MCP stdio server adapter over the engine (P2)
 │   └── vane-cli/           # clap CLI: scan/mcp/send/phases subcommands
 ├── issue-defs/           # DATA: catalog TOML (55 defs shipped; 190 catalogued)
-├── presets/              # DATA: tier + coverage presets (TOML)
+├── presets/              # DATA: registry.toml named-preset metadata + tier/end-to-end diffs (TOML)
 ├── docs/                 # this documentation
 └── tests/                # integration: mock-target test suite (see §8)
 ```
@@ -240,10 +240,17 @@ Check categories (modules): `injection/` (SQL, LDAP, XPath, command, template),
 
 ```
 presets/
-├── tiers/passive.toml, light.toml, medium.toml, intrusive.toml   # selection axis only
-├── coverage/thorough.toml, maximum.toml                          # execution axis
-└── crawl/fast.toml, deep.toml
+├── registry.toml                        # named metadata: id/name/uuid/description/flags/order/tags/file
+├── tiers/passive.toml, light.toml, medium.toml, intrusive.toml   # selection axis (+ deep insertion knobs)
+└── end-to-end/ci.toml, deep.toml        # product presets (execution + crawl caps + OAST)
 ```
+
+**Phase 5d as-built:** `presets/registry.toml` and the config diffs are
+embedded in `vane-core::preset` behind a validated `PresetRegistry` and shared
+`resolve_preset` (built-in id or TOML path), used by `vane presets`,
+`vane phases`, `vane scan --preset`, and MCP `list_presets` / `preset`
+arguments — see [`12-presets.md`](12-presets.md). Separate coverage/crawl
+overlay files remain roadmap.
 ```toml
 # tiers/light.toml — thin diff, Burp-style
 [selection]

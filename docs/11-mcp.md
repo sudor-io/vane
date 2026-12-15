@@ -1,21 +1,23 @@
 # MCP Server — As-Built (Phase 5c)
 
 `vane-mcp` exposes the engine library to agents as a Model Context Protocol
-server: background scan tasks, finding queries, declarative DSL validation and
-execution, and an OAST payload/interaction control plane. It is a thin adapter
+server: built-in preset discovery, background scan tasks, finding queries,
+declarative DSL validation and execution, and an OAST payload/interaction
+control plane. It is a thin adapter
 built on the official Rust SDK (`rmcp` 3.x) — scanning, phase gating, DSL
 compilation, and callback minting all stay in `vane-audit`, `vane-dsl`, and
 `vane-oast`.
 
 ```sh
-vane mcp [--preset <preset.toml>]
+vane mcp [--preset <preset-id-or-path>]
 ```
 
 The server speaks newline-delimited JSON-RPC over stdio. **stdout carries only
 MCP traffic**; tracing and the startup line go to stderr, so the process can be
 launched as a stdio MCP server by any client. `--preset` sets the default scan
-configuration used when a tool call does not supply one (default: built-in
-light profile) and the `[oast]` settings for the shared OAST listener.
+configuration used when a tool call does not supply one (default: the registry
+default, `light`) and the `[oast]` settings for the shared OAST listener.
+`--preset` accepts a built-in id such as `medium` or `deep`, or a TOML path.
 
 Example client entry:
 
@@ -24,7 +26,7 @@ Example client entry:
   "mcpServers": {
     "vane": {
       "command": "/absolute/path/to/vane",
-      "args": ["mcp", "--preset", "/absolute/path/to/preset.toml"]
+      "args": ["mcp", "--preset", "medium"]
     }
   }
 }
@@ -32,12 +34,13 @@ Example client entry:
 
 ## 1. Tool surface
 
-Nine tools are advertised (`tools/list`); all return structured JSON content
+Ten tools are advertised (`tools/list`); all return structured JSON content
 (`structuredContent`) with a text copy, and validation failures come back as a
 tool result with `isError: true` and a readable message.
 
 | Tool | Arguments | Result |
 |---|---|---|
+| `list_presets` | — | `{ count, presets: PresetView[] }`; built-in named presets with metadata and enabled phases |
 | `start_scan` | `url` (required), `preset?`, `checks?` (array of YAML file/dir paths), `oast_enabled?` | `TaskView`; starts a background scan task |
 | `list_tasks` | `status?` (`running\|cancelling\|completed\|cancelled\|failed`) | `{ count, tasks: TaskView[] }` |
 | `get_task` | `task_id` | `{ task: TaskView, progress: string[] }` |
@@ -47,6 +50,11 @@ tool result with `isError: true` and a readable message.
 | `run_dsl_checks` | `url`, `yaml?`, `paths?`, `preset?`, `oast_enabled?` | `TaskView`; validates checks and starts a task with them |
 | `mint_oast_payload` | `count?` (1..=32, default 1), `label?` (default `mcp`) | `MintOastOutput` |
 | `list_oast_interactions` | — | `ListOastInteractionsOutput` |
+
+`preset` arguments accept a built-in preset id from `list_presets` (for
+example `ci` or `deep`) or a TOML path; omission uses the server's
+`vane mcp --preset` default. Built-in preset metadata and resolution come from
+the shared registry in [`12-presets.md`](12-presets.md).
 
 ### Task lifecycle
 
@@ -115,8 +123,9 @@ resulting findings (`FindingRow.oast`) rather than the shared minting listener.
 
 - `crates/vane-mcp/src/lib.rs` defines `VaneMcp` with rmcp's `#[tool_router]` /
   `#[tool_handler]` macros, schemars-generated input/output schemas, and
-  `Json<T>` structured results. `VaneMcp::new()`, `with_config(config, label)`,
-  `from_preset_path(path)`, and `serve_stdio()` are the library entry points.
+  `Json<T>` structured results. `VaneMcp::new()` (registry default),
+  `with_config(config, label)`, `from_preset(spec)` (built-in id, TOML path, or
+  `None`), and `serve_stdio()` are the library entry points.
 - Scan tasks run on a dedicated OS thread with a current-thread Tokio runtime.
   The audit runner future is intentionally `!Send` (the resumable path carries
   an optional `&Store` backed by `rusqlite`), so isolating each scan on its own
@@ -137,17 +146,19 @@ resulting findings (`FindingRow.oast`) rather than the shared minting listener.
 - `vane-mcp` unit tests: task-status parsing, inline DSL loading/catalog
   validation, duplicate-id and empty-input rejection.
 - `crates/vane-mcp/tests/e2e_mcp.rs`: a real rmcp client over a duplex
-  transport lists the nine tools and checks schemas; validates good/bad DSL;
+  transport lists the ten tools and checks schemas; checks `list_presets`
+  metadata/phases plus the unknown-preset error; validates good/bad DSL;
   starts a scan against a live fixture, polls it to completion, and exercises
   finding queries and all filters; cancels a slow scan and observes the
   `cancelling → cancelled` transition; runs inline DSL checks with a live OAST
   callback finding and metadata overrides; mints payloads, triggers a real HTTP
   callback, and reads it back through `list_oast_interactions`.
 - `crates/vane-cli/tests/mcp_stdio.rs`: spawns the built `vane mcp` binary,
-  performs the JSON-RPC initialize handshake, lists tools, calls `list_tasks`,
-  verifies stdout stays pure JSON-RPC, and confirms the startup line is on
-  stderr.
-- Live demo: `examples/mcp-demo/`.
+  performs the JSON-RPC initialize handshake, lists tools, calls `list_tasks`
+  and `list_presets`, verifies stdout stays pure JSON-RPC, and confirms the
+  startup line is on stderr.
+- Live demo: `examples/mcp-demo/` (prints the built-in presets and scans with
+  the `ci` preset).
 
 ## 4. Limits (roadmap)
 

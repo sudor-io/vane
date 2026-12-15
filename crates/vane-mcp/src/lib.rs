@@ -26,7 +26,8 @@ use vane_checks::TomlCatalog;
 use vane_core::active::ActiveCheck;
 use vane_core::check::Catalog;
 use vane_core::oast::{Oast, OastSpec};
-use vane_core::{Phase, ScanConfig, Severity};
+use vane_core::preset::{resolve_preset, PresetRegistry};
+use vane_core::{ScanConfig, Severity};
 use vane_oast::OastServer;
 
 // ------------------------------------------------------------------ outputs
@@ -191,14 +192,34 @@ pub struct ListOastInteractionsOutput {
     pub interactions: Vec<OastInteractionRow>,
 }
 
+/// One built-in named preset advertised to agents.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PresetView {
+    pub id: String,
+    pub name: String,
+    pub uuid: String,
+    pub description: String,
+    pub featured: bool,
+    pub default: bool,
+    pub order: i32,
+    pub tags: Vec<String>,
+    pub phases: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ListPresetsOutput {
+    pub count: usize,
+    pub presets: Vec<PresetView>,
+}
+
 // ------------------------------------------------------------------ inputs
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StartScanArgs {
     /// Target start URL (http/https).
     pub url: String,
-    /// Optional preset TOML path. Defaults to the server's `--preset` or the
-    /// built-in light profile.
+    /// Optional built-in preset id (see `list_presets`) or a TOML path.
+    /// Defaults to the server's `--preset` or the registry default.
     pub preset: Option<String>,
     /// Optional YAML check files/directories added to the active corpus.
     #[serde(default)]
@@ -216,7 +237,7 @@ pub struct RunDslChecksArgs {
     /// YAML check files/directories (optional when `yaml` is supplied).
     #[serde(default)]
     pub paths: Vec<String>,
-    /// Optional preset TOML path.
+    /// Optional built-in preset id (see `list_presets`) or a TOML path.
     pub preset: Option<String>,
     /// Override OAST listener enablement for this scan.
     pub oast_enabled: Option<bool>,
@@ -331,21 +352,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn phase_label(phase: Phase) -> &'static str {
-    match phase {
-        Phase::P1 => "P1",
-        Phase::P2 => "P2",
-        Phase::S1 => "S1",
-        Phase::A1 => "A1",
-        Phase::A2 => "A2",
-        Phase::A3 => "A3",
-        Phase::A4 => "A4",
-        Phase::A5 => "A5",
-        Phase::S2 => "S2",
-        Phase::S3 => "S3",
-    }
-}
-
 fn check_summary(check: &vane_dsl::DslCheck, catalog: &TomlCatalog) -> CheckSummary {
     let def = catalog.lookup(check.definition_id());
     CheckSummary {
@@ -354,7 +360,7 @@ fn check_summary(check: &vane_dsl::DslCheck, catalog: &TomlCatalog) -> CheckSumm
         issue_name: def
             .map(|d| d.name)
             .unwrap_or_else(|| format!("unknown #{}", check.definition_id())),
-        phase: phase_label(check.phase()).to_string(),
+        phase: check.phase().label().to_string(),
         uses_oast: check.uses_oast(),
     }
 }
@@ -415,9 +421,11 @@ impl Default for VaneMcp {
 }
 
 impl VaneMcp {
-    /// Build a server using the built-in default light scan config.
+    /// Build a server using the registry default preset (light).
     pub fn new() -> Self {
-        Self::with_config(ScanConfig::default(), None)
+        let resolved = resolve_preset(None).expect("built-in default preset is valid");
+        let label = resolved.label();
+        Self::with_config(resolved.config, Some(label))
     }
 
     /// Build a server with an explicit default scan config and preset label.
@@ -434,17 +442,13 @@ impl VaneMcp {
         }
     }
 
-    /// Build a server whose default scan config is loaded from `path` (if
-    /// supplied). An unreadable/invalid preset fails at startup.
-    pub fn from_preset_path(path: Option<&str>) -> anyhow::Result<Self> {
-        match path {
-            Some(p) => {
-                let text = std::fs::read_to_string(p)?;
-                let cfg = ScanConfig::from_toml_str(&text)?;
-                Ok(Self::with_config(cfg, Some(p.to_string())))
-            }
-            None => Ok(Self::new()),
-        }
+    /// Build a server whose default scan config comes from a preset spec:
+    /// built-in id, TOML path, or `None` for the registry default. Invalid or
+    /// unreadable presets fail at startup.
+    pub fn from_preset(spec: Option<&str>) -> anyhow::Result<Self> {
+        let resolved = resolve_preset(spec)?;
+        let label = resolved.label();
+        Ok(Self::with_config(resolved.config, Some(label)))
     }
 
     /// Serve MCP over stdio until the client disconnects or the transport
@@ -458,12 +462,10 @@ impl VaneMcp {
 
     fn resolve_config(&self, preset: Option<&str>) -> Result<(ScanConfig, Option<String>), String> {
         match preset {
-            Some(path) => {
-                let text = std::fs::read_to_string(path)
-                    .map_err(|e| format!("reading preset '{path}': {e}"))?;
-                let cfg = ScanConfig::from_toml_str(&text)
-                    .map_err(|e| format!("parsing preset '{path}': {e}"))?;
-                Ok((cfg, Some(path.to_string())))
+            Some(spec) => {
+                let resolved = resolve_preset(Some(spec)).map_err(|e| format!("{e:#}"))?;
+                let label = resolved.label();
+                Ok((resolved.config, Some(label)))
             }
             None => Ok((
                 self.state.default_config.clone(),
@@ -604,10 +606,45 @@ impl VaneMcp {
 
 #[tool_router]
 impl VaneMcp {
+    /// List built-in named presets with metadata and enabled phases.
+    #[tool(
+        name = "list_presets",
+        description = "List the built-in named scan presets with id, name, UUID, description, display order, tags, featured/default flags, and enabled phases. Pass a preset id (or a TOML path) as `preset` to start_scan or run_dsl_checks."
+    )]
+    async fn list_presets(&self) -> Result<Json<ListPresetsOutput>, String> {
+        let registry = PresetRegistry::embedded();
+        let presets: Vec<PresetView> = registry
+            .list()
+            .iter()
+            .map(|preset| {
+                let m = preset.metadata();
+                PresetView {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    uuid: m.uuid.clone(),
+                    description: m.description.clone(),
+                    featured: m.featured,
+                    default: m.default,
+                    order: m.order,
+                    tags: m.tags.clone(),
+                    phases: preset
+                        .enabled_phases()
+                        .iter()
+                        .map(|p| p.label().to_string())
+                        .collect(),
+                }
+            })
+            .collect();
+        Ok(Json(ListPresetsOutput {
+            count: presets.len(),
+            presets,
+        }))
+    }
+
     /// Start an asynchronous scan task and return immediately with its task id.
     #[tool(
         name = "start_scan",
-        description = "Start a background scan task (crawl + passive/active audit) against a URL. Optionally load a preset TOML, extra YAML checks, and override OAST enablement. Returns the task id; poll get_task for status and findings."
+        description = "Start a background scan task (crawl + passive/active audit) against a URL. Optionally select a built-in preset id or TOML path, extra YAML checks, and override OAST enablement. Returns the task id; poll get_task for status and findings."
     )]
     async fn start_scan(
         &self,
@@ -627,7 +664,7 @@ impl VaneMcp {
     /// Validate and run inline/path DSL checks against a target as a task.
     #[tool(
         name = "run_dsl_checks",
-        description = "Compile inline YAML checks and/or YAML paths, validate their catalog references, and start a background scan task with those checks appended to the active corpus. Returns the task id."
+        description = "Compile inline YAML checks and/or YAML paths, validate their catalog references, and start a background scan task with those checks appended to the active corpus. Optionally select a built-in preset id or TOML path. Returns the task id."
     )]
     async fn run_dsl_checks(
         &self,
@@ -896,7 +933,7 @@ impl ServerHandler for VaneMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("vane", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "vane vulnerability-assessment engine control plane. Start async scan tasks with start_scan or run_dsl_checks, poll get_task/list_tasks, stop with stop_task, and query findings with query_findings. Validate declarative checks with validate_dsl_checks and mint/observe OAST callbacks with mint_oast_payload/list_oast_interactions.",
+                "vane vulnerability-assessment engine control plane. Discover presets with list_presets, start async scan tasks with start_scan or run_dsl_checks, poll get_task/list_tasks, stop with stop_task, and query findings with query_findings. Validate declarative checks with validate_dsl_checks and mint/observe OAST callbacks with mint_oast_payload/list_oast_interactions.",
             )
     }
 }

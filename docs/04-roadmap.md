@@ -350,16 +350,52 @@ build ok.
       test `crates/vane-cli/tests/mcp_stdio.rs`, and `examples/mcp-demo/`
 
 **Exit demo (verified):** `examples/mcp-demo/` starts the Python fixture and
-runs the stdlib MCP client, which connects to `vane mcp`, lists the nine tools,
+runs the stdlib MCP client, which connects to `vane mcp`, lists the tools,
 validates three inline DSL checks, starts a scan task, polls it to completion
 (5 pages, 10 findings), queries the reflected-XSS (`2097920`), SQL-injection (`1049088`),
 declarative marker (`9000001`), and OAST (`3146256`) findings, mints an OAST
 payload, triggers its callback, and reads the interaction back over MCP.
 151 tests green, fmt+clippy clean, release build ok.
 
+### Phase 5d — Named preset registry — ✅ DONE
+
+- [x] Data registry `presets/registry.toml` with metadata per preset (id,
+      name, UUID, description, featured/default flags, display order, tags,
+      config `file`) plus compile-time embedding of the registry and config
+      diffs in `vane-core::preset`; validation rejects duplicate ids/UUIDs,
+      malformed metadata, missing files, invalid TOML, and zero/multiple
+      defaults
+- [x] Six built-in presets: existing `passive`, `light` (default), `medium`,
+      `intrusive` tiers plus end-to-end `ci` (bounded fast light scan for
+      pipelines) and `deep` (full ladder, thorough execution, larger crawl
+      caps, nested depth 3, OAST)
+- [x] Shared resolver `resolve_preset` (`None` → registry default, case-
+      insensitive built-in id, or custom TOML path fallback) used by
+      `vane scan --preset`, `vane phases`, `vane mcp --preset`, and MCP tool
+      arguments; `ResolvedPreset` records source/label; `Preset::overlay_on`
+      for library layering; `Phase::label()` shared by CLI/MCP/registry
+- [x] CLI `vane presets [--json]` (table: id, name, flags, order, tags, UUID,
+      description; JSON adds phases) and `vane phases <id|path>` printing the
+      resolved preset label and phase labels
+- [x] MCP `list_presets` tool (metadata + enabled phases) and named preset
+      resolution in `start_scan` / `run_dsl_checks`; `VaneMcp::new()` uses the
+      registry default and `from_preset(spec)` replaces `from_preset_path`
+- [x] 6 `vane-core` preset unit tests, `crates/vane-cli/tests/presets_cli.rs`
+      (table/JSON, named phases/custom path/errors, `passive` vs `ci` scan
+      behavior, fail-fast invalid presets for `scan`/`mcp`), MCP e2e/stdio
+      assertions for `list_presets` + unknown preset, and `examples/preset-demo/`
+
+**Exit demo (verified):** `examples/preset-demo/` lists the six built-in
+presets with metadata and phases, shows `vane phases ci` (A1/A2, OAST off)
+and `deep` (through A5), and scans the reflected-XSS fixture: `--preset
+passive` reports no active XSS while `--preset ci` reports high **Cross-site
+scripting (reflected)** (`2097920`) on `/vuln?q=hello` parameter `q`, and a
+custom TOML path resolves the same way. 161 tests green, fmt+clippy clean,
+release build ok.
+
 ### Phase 5 — remaining
 
-- [ ] Docs site; preset registry; first external users
+- [ ] Docs site; first external users
 
 ## Phase 6+ — differentiation
 

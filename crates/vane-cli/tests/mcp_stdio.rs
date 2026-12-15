@@ -131,6 +131,7 @@ fn mcp_stdio_handshake_lists_tools_and_calls_one() {
         "start_scan",
         "stop_task",
         "list_tasks",
+        "list_presets",
         "get_task",
         "query_findings",
         "validate_dsl_checks",
@@ -159,6 +160,23 @@ fn mcp_stdio_handshake_lists_tools_and_calls_one() {
         called["result"]["structuredContent"]["count"], 0,
         "{called}"
     );
+
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "list_presets", "arguments": {}}
+        }),
+    );
+    let presets = reader.reply(4);
+    assert_ne!(presets["result"]["isError"], true, "{presets}");
+    let content = &presets["result"]["structuredContent"];
+    assert_eq!(content["count"], 6, "{presets}");
+    assert_eq!(content["presets"][0]["id"], "passive", "{presets}");
+    assert_eq!(content["presets"][1]["id"], "light", "{presets}");
+    assert_eq!(content["presets"][1]["default"], true, "{presets}");
 
     drop(stdin);
     let status = wait_with_timeout(&mut child);

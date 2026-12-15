@@ -1,0 +1,9 @@
+# Custom preset supplied by path: light active without nested derivation.
+[selection]
+passive = true
+light_active = true
+medium_active = false
+intrusive_active = false
+
+[execution]
+max_requests_per_second = 100.0

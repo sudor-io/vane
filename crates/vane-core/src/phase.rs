@@ -41,6 +41,22 @@ impl Phase {
         matches!(self, Phase::P1 | Phase::P2 | Phase::S1)
     }
 
+    /// Human/wire label (`P1`, `A2`, `S2`, ...).
+    pub fn label(&self) -> &'static str {
+        match self {
+            Phase::P1 => "P1",
+            Phase::P2 => "P2",
+            Phase::S1 => "S1",
+            Phase::A1 => "A1",
+            Phase::A2 => "A2",
+            Phase::A3 => "A3",
+            Phase::A4 => "A4",
+            Phase::A5 => "A5",
+            Phase::S2 => "S2",
+            Phase::S3 => "S3",
+        }
+    }
+
     /// Wire id (stable for persistence/serialization).
     pub fn code(&self) -> u8 {
         match self {

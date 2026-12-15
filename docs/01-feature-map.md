@@ -107,7 +107,7 @@ Legend: [B] = how Burp does it (observed), [W] = what we build.
 | Execution axis | speed/accuracy, skip-ineffective, follow-redirects, maintain-session | `execution.toml` | P0 |
 | IP config | 8 type toggles, quick-scan subset, ignore lists, swap toggles, caps | Same groups | P0 |
 | Error thresholds | skip-IP-at-N, fail-item-at-M, pause-task counts | FailureBudget config | P1 |
-| Named presets | featured/default flags, display order, icons | Preset registry (name, uuid, description) | P1 |
+| Named presets | featured/default flags, display order, icons | Preset registry (name, uuid, description, featured/default flags, display order, tags; icons deferred) — `presets/registry.toml`, `vane-core::preset`, `vane presets` | P1 |
 | Config validation | schema-validated on load | `figment`/serde validation with helpful errors | P0 |
 
 ## 8. Extension & check-authoring surface
