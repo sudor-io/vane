@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use std::time::Instant;
 use vane_core::config::ScanConfig;
 use vane_core::http::{Request, Response};
-use vane_core::{Phase, RedirectPolicy};
+use vane_core::{Phase, RedirectPolicy, Severity};
 use vane_http::{HttpStack, SendPolicy};
 
 #[derive(Parser)]
@@ -43,7 +43,7 @@ enum Commands {
         /// Path to a preset TOML (defaults to built-in light profile).
         preset: Option<String>,
     },
-    /// Scan a URL: crawl + passive checks → HTML/JSON report.
+    /// Scan a URL: crawl + passive/active checks → HTML, JSON, and SARIF reports.
     Scan {
         /// Start URL.
         url: String,
@@ -61,6 +61,10 @@ enum Commands {
         /// (requires --store).
         #[arg(long)]
         resume: bool,
+        /// Exit with code 2 if any finding is at or above this severity
+        /// (high|medium|low|info).
+        #[arg(long, value_name = "SEVERITY")]
+        fail_on: Option<String>,
     },
 }
 
@@ -204,7 +208,16 @@ async fn main() -> Result<()> {
             out,
             store,
             resume,
+            fail_on,
         } => {
+            let fail_threshold = match fail_on.as_deref() {
+                Some(raw) => Some(Severity::parse(raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid severity for --fail-on: '{raw}' (expected high|medium|low|info)"
+                    )
+                })?),
+                None => None,
+            };
             let target: url::Url = url.parse().context("parsing start URL")?;
             let cfg = match preset {
                 Some(p) => {
@@ -250,6 +263,7 @@ async fn main() -> Result<()> {
 
             let html_path = format!("{out}.html");
             let json_path = format!("{out}.json");
+            let sarif_path = format!("{out}.sarif");
             std::fs::write(
                 &html_path,
                 vane_report::html(&output.target, &output.findings),
@@ -261,6 +275,11 @@ async fn main() -> Result<()> {
                     .unwrap(),
             )
             .with_context(|| format!("writing {json_path}"))?;
+            std::fs::write(
+                &sarif_path,
+                serde_json::to_string_pretty(&vane_report::sarif(&output.findings)).unwrap(),
+            )
+            .with_context(|| format!("writing {sarif_path}"))?;
 
             println!(
                 "vane scan: {} pages, {} findings",
@@ -324,7 +343,21 @@ async fn main() -> Result<()> {
                     None => println!("delta: first recorded run for this target"),
                 }
             }
-            println!("reports: {html_path}, {json_path}");
+            println!("reports: {html_path}, {json_path}, {sarif_path}");
+            if let Some(threshold) = fail_threshold {
+                let tripped = output
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity.at_or_above(threshold))
+                    .count();
+                if tripped > 0 {
+                    eprintln!(
+                        "policy: failing — {tripped} finding(s) at or above '{}'",
+                        threshold.as_str()
+                    );
+                    std::process::exit(2);
+                }
+            }
             Ok(())
         }
     }

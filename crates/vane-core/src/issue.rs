@@ -25,6 +25,39 @@ impl Severity {
             Severity::FalsePositive => "false_positive",
         }
     }
+
+    /// Parse the CLI/TOML names (`high`, `medium`, `low`, `info`,
+    /// `false_positive`).
+    pub fn parse(s: &str) -> Option<Severity> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "high" => Some(Severity::High),
+            "medium" => Some(Severity::Medium),
+            "low" => Some(Severity::Low),
+            "info" => Some(Severity::Info),
+            "false_positive" => Some(Severity::FalsePositive),
+            _ => None,
+        }
+    }
+
+    /// Numeric rank, high → info. `FalsePositive` ranks 0 and never trips a
+    /// policy threshold.
+    fn rank(self) -> u8 {
+        match self {
+            Severity::High => 4,
+            Severity::Medium => 3,
+            Severity::Low => 2,
+            Severity::Info => 1,
+            Severity::FalsePositive => 0,
+        }
+    }
+
+    /// True when this severity is at or above `threshold` for a CI gate.
+    /// False-positive reclassifications never fail a build.
+    pub fn at_or_above(self, threshold: Severity) -> bool {
+        self != Severity::FalsePositive
+            && threshold != Severity::FalsePositive
+            && self.rank() >= threshold.rank()
+    }
 }
 
 /// Confidence ordering: derived Ord means Tentative < Firm < Certain
@@ -150,5 +183,22 @@ mod tests {
             default_consolidation(&weak, &strong),
             ConsolidationAction::KeepExisting
         );
+    }
+
+    #[test]
+    fn severity_parse_and_threshold_gate() {
+        assert_eq!(Severity::parse("HIGH"), Some(Severity::High));
+        assert_eq!(Severity::parse("medium"), Some(Severity::Medium));
+        assert_eq!(Severity::parse("bogus"), None);
+
+        assert!(Severity::High.at_or_above(Severity::High));
+        assert!(Severity::High.at_or_above(Severity::Low));
+        assert!(Severity::Medium.at_or_above(Severity::Medium));
+        assert!(!Severity::Medium.at_or_above(Severity::High));
+        assert!(!Severity::Low.at_or_above(Severity::Medium));
+        assert!(Severity::Info.at_or_above(Severity::Info));
+        assert!(!Severity::Info.at_or_above(Severity::Low));
+        assert!(!Severity::FalsePositive.at_or_above(Severity::Info));
+        assert!(!Severity::High.at_or_above(Severity::FalsePositive));
     }
 }

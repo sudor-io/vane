@@ -262,8 +262,32 @@ recorded run. 126 tests green, fmt+clippy clean, release build ok.
 
 ## Phase 5 — v1.0 (product surface)
 
+### Phase 5a — SARIF, CI mode, Docker — ✅ DONE
+
+- [x] SARIF 2.1.0 renderer (`vane_report::sarif`): rules per issue-definition
+      id (tags/CWE, help text, default level), results with levels
+      `error/warning/note/none`, URL location, parameter/severity/confidence
+      properties, and `vaneFinding/v1` partial fingerprints
+- [x] `vane scan --out <base>` writes `<base>.sarif` alongside HTML and JSON
+- [x] `--fail-on <severity>` CI gate (`high|medium|low|info`, rank-based in
+      `Severity::at_or_above`): reports are written first, then exit code 2
+      with a policy message; FalsePositive never trips; invalid values exit 1
+      before scanning
+- [x] `Dockerfile` (two-stage `rust:bookworm` → `debian:bookworm-slim`,
+      bundled SQLite, `ENTRYPOINT ["vane"]`) and `.dockerignore`
+- [x] Unit tests for SARIF + severity gate, CLI integration test
+      `crates/vane-cli/tests/ci_mode.rs` (spawns the binary, checks exit 2/0,
+      artifacts, SARIF result, invalid severity), and `examples/ci-demo/`
+
+**Exit demo (verified):** `examples/ci-demo/` scanned with `--fail-on high`
+writes `.html`, `.json`, and `.sarif` (reflected-XSS result `ruleId 2097920`,
+`level error`), prints `policy: failing — 1 finding(s) at or above 'high'`, and
+exits 2; the same scan without `--fail-on` exits 0. 132 tests green, fmt+clippy
+clean, release build ok.
+
+### Phase 5 — remaining
+
 - [ ] `va-dsl`: YAML check schema + interpreter (BCheck-inspired: given/send/report + oast)
-- [ ] SARIF output; `--fail-on severity` CI mode; Docker image
 - [ ] MCP server adapter (rmcp): tasks/issues/OAST/tools control plane
 - [ ] Docs site; preset registry; first external users
 

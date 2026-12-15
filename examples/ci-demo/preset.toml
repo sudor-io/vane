@@ -1,0 +1,8 @@
+# CI demo: light active tier catches the planted reflected XSS for --fail-on.
+[selection]
+passive = true
+light_active = true
+medium_active = false
+
+[execution]
+max_requests_per_second = 200

@@ -1,8 +1,12 @@
-//! vane-report — HTML and JSON renderers for scan results.
+//! vane-report — HTML, JSON, and SARIF renderers for scan results.
+
+pub mod sarif;
 
 use std::collections::BTreeMap;
 use vane_core::issue::Severity;
 use vane_core::Finding;
+
+pub use sarif::{sarif, SarifLog};
 
 /// Count of findings per severity, ordered high → info.
 pub fn severity_counts(findings: &[Finding]) -> BTreeMap<String, usize> {
