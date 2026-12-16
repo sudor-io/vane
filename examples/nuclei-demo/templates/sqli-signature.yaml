@@ -1,0 +1,26 @@
+id: demo-sqli-signature
+info:
+  name: SQL error signature (Nuclei demo)
+  severity: high
+  description: A single quote triggers the demo target's synthetic SQL error marker.
+  remediation: Use parameterized queries and suppress database error detail.
+  classification:
+    cwe-id: CWE-89
+variables:
+  marker: VANE_NUCLEI_SQLI
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/sqli?q={{q}}"
+    payloads:
+      q:
+        - hello
+        - "'"
+    attack: batteringram
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        words: ["{{marker}}"]
+        part: body

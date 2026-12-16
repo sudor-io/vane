@@ -549,6 +549,62 @@ backup disclosure (`9000308`), source disclosure (`9000309`), GraphQL
 introspection/suggestions (`9000310`/`9000311`), and HTTP PUT enabled
 (`9000307`). 207 tests green, fmt+clippy clean, release build ok.
 
+### Phase 5f — Nuclei HTTP template compatibility — ✅ DONE
+
+- [x] Additive `vane-dsl::nuclei` module next to the native YAML DSL (native
+      `--checks` schema, loaders, and behavior unchanged); `NucleiCheck`
+      compiles HTTP templates into Host-scope `ActiveCheck`s running through
+      the scoped `AuditHttp`/OAST paths with normal phase gating
+- [x] Supported template subset: `id`, `info` (`name`, `severity`,
+      `description`, `remediation`, `classification.cwe-id`), top-level
+      `variables` + `{{...}}` interpolation/helpers, `http`/`requests` blocks
+      with `method`/`path`/`raw`/`headers`/`body`, `payloads` + `attack`
+      (`batteringram`/`pitchfork`/`clusterbomb`, 10k combination cap), regex
+      `extractors` feeding sequential multi-block requests, and `matchers`
+      (`status`, `size`, `word`, `regex`, `dsl`, `binary`) with
+      `condition`, `part`, `negative`, `case-insensitive`, and
+      `matchers-condition`
+- [x] Safe matcher DSL subset (`&&`/`||`/`!`, comparisons, helpers such as
+      `contains`/`icontains`/`regex`/`len`/`to_lower`) over response fields
+      (`status_code`, `content_length`, `duration`, `body`, `header`,
+      `all_headers`, `raw`, `all`) and OAST interaction fields
+- [x] `{{interactsh-url}}` OAST integration: mint per probe in OAST blocks,
+      wait once for callbacks, evaluate `interactsh_protocol`/`_request`/
+      `_response` matcher parts and DSL fields, attach interactions to findings;
+      CLI auto-enables `[oast]` when a loaded template needs it; `interactsh`
+      callbacks inside the wait window carry full template metadata
+- [x] Deterministic synthetic issue ids in reserved namespace
+      `0x4E000000 | (fnv1a32(template_id) & 0x00FFFFFF)` so templates keep
+      distinct identities in JSON/SARIF/fingerprints without catalog schema
+      changes; duplicate ids/hash collisions rejected; `info` supplies name,
+      severity (Critical → High), description, remediation, CWE; findings are
+      `Firm` with probe exchange evidence
+- [x] Strict YAML/file/path loaders (`load_nuclei_templates*`) and lenient
+      directory loader with skip reasons; unsupported protocols/features
+      (`dns`, `network`, `ssl`, `code`, `flow`, ...), matcher types, and
+      extractor types fail clearly
+- [x] CLI `vane scan --nuclei-templates <file-or-dir>` (repeatable) and
+      `--nuclei-phase <A1..S3>` override; logs loaded count and per-file skips;
+      coexists with `--checks`
+- [x] Tests: `vane-dsl` unit tests (parsing/validation/attacks/loaders/
+      matchers/request building, expression interpolation/helpers/DSL),
+      `crates/vane-audit/tests/e2e_nuclei.rs` (4 live-fixture tests: payloads +
+      matchers, raw/helpers/extractor chain, interactsh OAST + phase gating,
+      native DSL + Nuclei coexistence), `crates/vane-cli/tests/nuclei_cli.rs`
+      (3 CLI tests: skip reporting + phase override + JSON/SARIF synthetic ids,
+      native/Nuclei coexistence, strict invalid-template/phase errors), and
+      `examples/nuclei-demo/`
+- [x] Docs: [`17-nuclei.md`](17-nuclei.md) as-built guide/cross-link from
+      [`10-dsl.md`](10-dsl.md)
+
+**Exit demo (verified):** `examples/nuclei-demo/` loads three Nuclei HTTP
+templates and scans the fixture: high **SQL error signature (Nuclei demo)**
+(`CWE-89`, variables + `batteringram` payloads + AND matchers), medium
+**Extracted CSRF token accepted (Nuclei demo)** (multi-block regex extractor
+chain), and high **Proxy fetched interactsh URL (Nuclei demo)** (`CWE-918`,
+with the HTTP OAST interaction attached); `--fail-on high` exits 2.
+226 tests green, fmt+clippy clean, release build ok.
+
 ### Phase 5 — remaining
 
 - [ ] Docs site; first external users

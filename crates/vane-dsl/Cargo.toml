@@ -12,6 +12,10 @@ anyhow = { workspace = true }
 regex = "1"
 serde = { workspace = true }
 serde_yaml = "0.9"
+base64 = "0.22"
+bytes = { workspace = true }
+url = { workspace = true }
+sha2 = "0.11"
 
 [dev-dependencies]
 bytes = { workspace = true }

@@ -4,15 +4,16 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5e complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 5f complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 JNDI/OGNL/SpEL gadget-chain confirmation, HTTP smuggling/client-side desync
 A5 checks, per-language code injection, stored/second-order XSS, nested
 insertion points with location swapping, SQLite persistence with delta scans,
 checkpointed scan resume, SARIF/CI mode with a Docker image, the declarative
-YAML check DSL, the MCP server control plane, the named preset registry, the
-fuzzer subcommand, and the 40→60 check corpus expansion work end-to-end
-(207 tests green, 60 built-in checks, 55 issue definitions, clippy clean,
+YAML check DSL, ProjectDiscovery Nuclei HTTP template compatibility, the MCP
+server control plane, the named preset registry, the fuzzer subcommand, and
+the 40→60 check corpus expansion work end-to-end
+(226 tests green, 60 built-in checks, 55 issue definitions, clippy clean,
 release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
@@ -22,8 +23,9 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
 [docs/12-presets.md](docs/12-presets.md) for named presets,
 [docs/13-fuzz.md](docs/13-fuzz.md) for the fuzzer,
 [docs/14-gadgets.md](docs/14-gadgets.md) for JNDI/OGNL/SpEL gadget checks,
-[docs/15-smuggling.md](docs/15-smuggling.md) for HTTP smuggling/desync, and
-[docs/16-check-corpus.md](docs/16-check-corpus.md) for the 60-check corpus.
+[docs/15-smuggling.md](docs/15-smuggling.md) for HTTP smuggling/desync,
+[docs/16-check-corpus.md](docs/16-check-corpus.md) for the 60-check corpus, and
+[docs/17-nuclei.md](docs/17-nuclei.md) for Nuclei template compatibility.
 
 ## What it does today
 
@@ -81,6 +83,16 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
   `{marker}` and `{oast}` callback URLs, response/header/status/regex/marker
   matchers, OAST callback confirmation, inline metadata overrides, and normal
   phase gating.
+- **Runs Nuclei HTTP templates**: `vane scan --nuclei-templates <file-or-dir>`
+  adds ProjectDiscovery Nuclei HTTP templates alongside Vane's native YAML DSL
+  (which is unchanged). Supports `variables`, `payloads` + `attack`
+  (`batteringram`/`pitchfork`/`clusterbomb`), `path`/`raw` requests, helpers
+  and `{{...}}` interpolation, status/size/word/regex/dsl/binary matchers with
+  `condition`/`part`/`negative`/`case-insensitive` and
+  `matchers-condition`, regex extractors feeding sequential multi-block
+  requests, `{{interactsh-url}}` OAST callbacks, `x-vane-phase`/
+  `--nuclei-phase` gating, and `info` metadata mapped to firm findings with
+  deterministic synthetic issue ids in the reserved `0x4E000000` namespace.
 - **Exposes an MCP control plane**: `vane mcp [--preset …]` serves the engine
   over stdio with ten tools — input presets (`list_presets`), background scan
   tasks (`start_scan`, `run_dsl_checks`, `list_tasks`, `get_task`,
@@ -187,6 +199,13 @@ python3 examples/dsl-demo/target.py 18091 &
   --preset examples/dsl-demo/preset.toml --checks examples/dsl-demo/checks \
   --out /tmp/dsl-report --fail-on high
 
+# Nuclei demo: HTTP templates (variables/payloads, extractor chain, OAST)
+python3 examples/nuclei-demo/target.py 18098 &
+./target/release/vane scan http://127.0.0.1:18098/ \
+  --preset examples/nuclei-demo/preset.toml \
+  --nuclei-templates examples/nuclei-demo/templates \
+  --out /tmp/nuclei-report --fail-on high
+
 # MCP demo: drive `vane mcp` over stdio (tasks, findings, DSL, OAST)
 python3 examples/mcp-demo/target.py 18092 &
 python3 examples/mcp-demo/client.py http://127.0.0.1:18092/
@@ -241,10 +260,10 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | `vane-audit` | The runner: crawl → passive → active fan-out → late OAST correlation → consolidation |
 | `vane-report` | HTML/JSON/SARIF 2.1.0 renderers |
 | `vane-fuzz` | Fuzzer engine: positions from insertion points, four attack types, payload sets/processors, Nuclei-inspired matchers, table/JSON results |
-| `vane-dsl` | Declarative YAML check schema + interpreter (response/header/status/regex/marker matchers, `{marker}`/`{oast}` placeholders, phase gating) |
+| `vane-dsl` | Declarative YAML check schema + interpreter (response/header/status/regex/marker matchers, `{marker}`/`{oast}` placeholders, phase gating) and additive Nuclei HTTP template compatibility (`vane-dsl::nuclei`) |
 | `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, crawl-page archive, phase checkpoints, resume primitives, delta computation |
 | `vane-mcp` | MCP stdio server adapter (`rmcp` 3.x): task lifecycle, finding queries, DSL validation/execution, shared OAST payloads/interactions |
-| `vane-cli` | `vane send`, `vane presets`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks]`, `vane fuzz`, `vane mcp [--preset]`; presets accept built-in ids or TOML paths |
+| `vane-cli` | `vane send`, `vane presets`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks] [--nuclei-templates] [--nuclei-phase]`, `vane fuzz`, `vane mcp [--preset]`; presets accept built-in ids or TOML paths |
 
 Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
 numeric ids, our own text), `presets/registry.toml` (named preset metadata),
@@ -272,6 +291,7 @@ medium/intrusive plus `ci`/`deep` config diffs).
 | [docs/14-gadgets.md](docs/14-gadgets.md) | **As-built** JNDI/OGNL/SpEL gadget-chain checks (Phase 4i): expanded Log4Shell/JNDI expressions, OGNL and SpEL OAST templates, evidence, gating, demo |
 | [docs/15-smuggling.md](docs/15-smuggling.md) | **As-built** HTTP smuggling & client-side desync (Phase 4j): raw probe primitive, Host-scope runner support, CL.TE/TE.CL timing + control, desync two-response detection, gating, demo |
 | [docs/16-check-corpus.md](docs/16-check-corpus.md) | **As-built** 40→60 check corpus expansion (Phase 5e): 20 new passive/active/OAST checks, 55 issue definitions, `#` URI encoding fix, verification, demo |
+| [docs/17-nuclei.md](docs/17-nuclei.md) | **As-built** Nuclei HTTP template compatibility (Phase 5f): supported subset, matchers/extractors/variables/OAST, synthetic issue ids, loaders/CLI, limits, verification, demo |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

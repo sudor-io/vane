@@ -30,7 +30,7 @@ va-engine/
 │   ├── vane-oast/          # payload minting, DNS/HTTP catch-alls, poller, correlator
 │   ├── vane-report/        # HTML/JSON/SARIF renderers
 │   ├── vane-fuzz/          # fuzzer engine: positions, attacks, processors, matchers
-│   ├── vane-dsl/           # declarative check schema + interpreter (P2)
+│   ├── vane-dsl/           # declarative YAML check DSL + Nuclei HTTP template compatibility (P2)
 │   ├── vane-store/         # SQLite persistence, blob store, checkpoints (P1)
 │   ├── vane-mcp/           # MCP stdio server adapter over the engine (P2)
 │   └── vane-cli/           # clap CLI: scan/mcp/send/phases subcommands
@@ -50,6 +50,11 @@ vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
    ├─► vane-mcp ─► vane-audit / vane-dsl / vane-oast
    └─► vane-fuzz ─► vane-core / vane-http
 ```
+
+**As-built status (Phase 5f):** `vane-dsl::nuclei` adds a ProjectDiscovery
+Nuclei HTTP template compatibility layer beside the native YAML DSL; templates
+compile to Host-scope `ActiveCheck`s with deterministic synthetic issue ids —
+see [`17-nuclei.md`](17-nuclei.md).
 
 **As-built status (Phase 5c):** `vane-mcp` is a thin rmcp 3.x server adapter
 over the engine library (stdio only; see [`11-mcp.md`](11-mcp.md)). It owns task

@@ -7,6 +7,11 @@ so the active corpus can be extended without recompiling. CLI:
 vane scan $TARGET --checks ./checks/ --checks extra.yaml
 ```
 
+This native Vane YAML format is unchanged. For ProjectDiscovery Nuclei HTTP
+templates, see the additive compatibility layer in
+[`17-nuclei.md`](17-nuclei.md) and `vane scan --nuclei-templates <path>`; both
+can be used in the same scan.
+
 `--checks` is repeatable and accepts a YAML file or a directory (all
 `*.yaml` / `*.yml` files, sorted). Every loaded check is validated, its
 `issue_def_id` is checked against the embedded catalog by the CLI, and it is
@@ -122,7 +127,8 @@ metadata overrides.
 ## 6. Limits (roadmap)
 
 - Only `CheckScope::InsertionPoint`; request-scope (headers/JWT) DSL checks are
-  future work.
+  future work. Host-scope and multi-request templates are available through the
+  separate Nuclei compatibility layer ([`17-nuclei.md`](17-nuclei.md)).
 - No request/response variable extraction, conditional chains (`if`/`else`),
   or loops; keep definitions small.
 - No YAML-defined passive checks yet.

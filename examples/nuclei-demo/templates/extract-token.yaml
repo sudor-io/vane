@@ -1,0 +1,29 @@
+id: demo-extract-chain
+info:
+  name: Extracted CSRF token accepted (Nuclei demo)
+  severity: medium
+  description: The first block extracts a regex token and the second block replays it.
+  remediation: Bind issued tokens to the session and validate them server-side.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/token?user=hello"
+    extractors:
+      - type: regex
+        name: csrf
+        part: body
+        group: 1
+        regex:
+          - "csrf=([a-z0-9]+)"
+  - method: GET
+    path:
+      - "{{BaseURL}}/verify?token={{csrf}}"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        words: ["verified"]
+        part: body

@@ -1,0 +1,16 @@
+id: demo-oast-proxy
+info:
+  name: Proxy fetched interactsh URL (Nuclei demo)
+  severity: high
+  description: The target fetched a minted OAST URL supplied through the endpoint parameter.
+  remediation: Restrict outbound requests to an allowlist and block loopback/metadata ranges.
+  classification:
+    cwe-id: CWE-918
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/proxy?endpoint={{interactsh-url}}"
+    matchers:
+      - type: dsl
+        dsl:
+          - "contains(interactsh_protocol, 'http')"

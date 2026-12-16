@@ -39,6 +39,8 @@ use vane_core::oast::{OastPayload, OastSpec};
 use vane_core::task::CheckScope;
 use vane_core::{InsertionKind, InsertionPoint, Phase};
 
+pub mod nuclei;
+
 static MARKER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_marker() -> String {

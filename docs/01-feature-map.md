@@ -115,7 +115,7 @@ Legend: [B] = how Burp does it (observed), [W] = what we build.
 | Feature | [B] | [W] | Pri |
 |---|---|---|---|
 | Native checks | Java in-process (Montoya `ScanCheck`) | Rust `Check` trait implementations | P0 |
-| Declarative DSL | BCheck (v2-beta): given/send/conditions/report + collaborator + IP addressing | YAML check schema + interpreter (design mirrors BCheck: `given insertion point then …`) | P2 |
+| Declarative DSL | BCheck (v2-beta): given/send/conditions/report + collaborator + IP addressing | YAML check schema + interpreter (design mirrors BCheck: `given insertion point then …`); plus additive ProjectDiscovery Nuclei HTTP template compatibility (`vane-dsl::nuclei`, `vane scan --nuclei-templates`) | P2 |
 | Scripting | Rhino JS bundled | `rhai` or `deno_core` for user scripts (match/replace, custom logic) | P3 |
 | WASM checks | — (none) | WASM check sandbox (differentiator; safe third-party native-speed checks) | P3 |
 | Community sharing | BCheck GitHub ecosystem | Check registry format with versioning | P3 |

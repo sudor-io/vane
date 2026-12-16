@@ -9,6 +9,7 @@ use bytes::Bytes;
 use clap::{Args, Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::time::Instant;
+use vane_core::active::ActiveCheck;
 use vane_core::config::ScanConfig;
 use vane_core::http::{Request, Response};
 use vane_core::{Catalog, InsertionKind, Phase, RedirectPolicy, Severity};
@@ -144,6 +145,14 @@ enum Commands {
         /// built-in active corpus (repeatable).
         #[arg(long = "checks", value_name = "PATH")]
         checks: Vec<String>,
+        /// Nuclei HTTP template file or directory (.yaml/.yml) to run
+        /// (repeatable; native Vane YAML templates remain supported via --checks).
+        #[arg(long = "nuclei-templates", value_name = "PATH")]
+        nuclei_templates: Vec<String>,
+        /// Override the Vane active phase gate for loaded Nuclei templates
+        /// (default: template x-vane-phase or A2).
+        #[arg(long = "nuclei-phase", value_name = "PHASE")]
+        nuclei_phase: Option<String>,
     },
     /// Fuzz decoded insertion points with payload sets, attacks, and matchers.
     Fuzz(Box<FuzzArgs>),
@@ -645,6 +654,8 @@ async fn main() -> Result<()> {
             resume,
             fail_on,
             checks,
+            nuclei_templates,
+            nuclei_phase,
         } => {
             let fail_threshold = match fail_on.as_deref() {
                 Some(raw) => Some(Severity::parse(raw).ok_or_else(|| {
@@ -654,32 +665,63 @@ async fn main() -> Result<()> {
                 })?),
                 None => None,
             };
-            let extra_checks: Vec<Box<dyn vane_core::active::ActiveCheck>> = if checks.is_empty() {
-                Vec::new()
-            } else {
-                let loaded = vane_dsl::load_checks_paths(&checks)?;
-                let catalog = vane_checks::TomlCatalog::embedded();
-                for check in &loaded {
-                    if catalog.lookup(check.definition_id()).is_none() {
-                        anyhow::bail!(
-                            "declarative check '{}' references unknown issue_def_id {}",
-                            check.check_id(),
-                            check.definition_id()
-                        );
+            let mut extra_checks: Vec<Box<dyn vane_core::active::ActiveCheck>> =
+                if checks.is_empty() {
+                    Vec::new()
+                } else {
+                    let loaded = vane_dsl::load_checks_paths(&checks)?;
+                    let catalog = vane_checks::TomlCatalog::embedded();
+                    for check in &loaded {
+                        if catalog.lookup(check.definition_id()).is_none() {
+                            anyhow::bail!(
+                                "declarative check '{}' references unknown issue_def_id {}",
+                                check.check_id(),
+                                check.definition_id()
+                            );
+                        }
                     }
+                    eprintln!(
+                        "· loaded {} declarative check(s) from {} path(s)",
+                        loaded.len(),
+                        checks.len()
+                    );
+                    loaded
+                        .into_iter()
+                        .map(|c| Box::new(c) as Box<dyn vane_core::active::ActiveCheck>)
+                        .collect()
+                };
+            let phase_override = match nuclei_phase.as_deref() {
+                Some(raw) => Some(vane_dsl::nuclei::parse_active_phase(raw)?),
+                None => None,
+            };
+            let mut nuclei_oast = false;
+            if !nuclei_templates.is_empty() {
+                let report = vane_dsl::nuclei::load_nuclei_templates_lenient(&nuclei_templates)?;
+                for (path, reason) in &report.skipped {
+                    eprintln!("· skipped Nuclei template {}: {reason}", path.display());
+                }
+                let loaded = report.checks.len();
+                for check in report.checks {
+                    if check.uses_oast() {
+                        nuclei_oast = true;
+                    }
+                    let check = match phase_override {
+                        Some(phase) => check.with_phase(phase),
+                        None => check,
+                    };
+                    extra_checks.push(Box::new(check));
                 }
                 eprintln!(
-                    "· loaded {} declarative check(s) from {} path(s)",
-                    loaded.len(),
-                    checks.len()
+                    "· loaded {loaded} Nuclei template(s) from {} path(s)",
+                    nuclei_templates.len()
                 );
-                loaded
-                    .into_iter()
-                    .map(|c| Box::new(c) as Box<dyn vane_core::active::ActiveCheck>)
-                    .collect()
-            };
+            }
             let target: url::Url = url.parse().context("parsing start URL")?;
-            let cfg = vane_core::preset::resolve_preset(preset.as_deref())?.config;
+            let mut cfg = vane_core::preset::resolve_preset(preset.as_deref())?.config;
+            if nuclei_oast && !cfg.oast.enabled {
+                cfg.oast.enabled = true;
+                eprintln!("· OAST listener enabled for Nuclei interactsh placeholders");
+            }
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_signal = cancel.clone();
             let signal_task = tokio::spawn(async move {
