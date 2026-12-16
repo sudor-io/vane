@@ -95,6 +95,9 @@ changes.
   matches `api.internal.test`), IP addresses and CIDR networks match by
   address, and `*` matches everything. Matching is host-based; ports are not
   part of the comparison. Non-matching destinations use the direct clients.
+- **Rewrite interaction**: match/replace rewrite rules ([`21-rewrite.md`](21-rewrite.md))
+  run inside `HttpStack::send` before proxy routing, so forwarded and tunneled
+  traffic both carries the rewritten request and yields the rewritten response.
 - **Shared stack behavior**: redirects, per-host concurrency slots, global rate
   limiting, timeouts, cookie jar, login/re-auth, traffic logging, crawler,
   passive/active checks, OAST, and reports stay on the single `HttpStack`.

@@ -4,7 +4,7 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5j complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 5k complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 JNDI/OGNL/SpEL gadget-chain confirmation, HTTP smuggling/client-side desync
 A5 checks, per-language code injection, stored/second-order XSS, nested
@@ -14,10 +14,12 @@ YAML check DSL, ProjectDiscovery Nuclei HTTP template compatibility, HTTPS/TLS
 transport via rustls with Mozilla roots plus configurable CAs, mTLS client
 certs, TLS version bounds, and insecure lab mode, HTTP/2 via ALPN and opt-in
 cleartext h2c, upstream HTTP proxy chaining (forward `http://` + `CONNECT`
-tunnels, Basic auth, `no_proxy`), the MCP server control plane, the named
-preset registry, the fuzzer subcommand, and the 40→60 check corpus expansion
-work end-to-end (259 tests green, 60 built-in checks, 55 issue definitions,
-clippy clean, release build ok). See
+tunnels, Basic auth, `no_proxy`), ordered request/response match-replace
+rewrite rules (`[rewrite]`/`--rewrite`, regex + literal, raw-probe bypass),
+the MCP server control plane, the named preset registry, the fuzzer
+subcommand, and the 40→60 check corpus expansion work end-to-end (272 tests
+green, 60 built-in checks, 55 issue definitions, clippy clean, release build
+ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
@@ -28,10 +30,11 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
 [docs/14-gadgets.md](docs/14-gadgets.md) for JNDI/OGNL/SpEL gadget checks,
 [docs/15-smuggling.md](docs/15-smuggling.md) for HTTP smuggling/desync,
 [docs/16-check-corpus.md](docs/16-check-corpus.md) for the 60-check corpus,
-[docs/17-nuclei.md](docs/17-nuclei.md) for Nuclei template compatibility, and
+[docs/17-nuclei.md](docs/17-nuclei.md) for Nuclei template compatibility,
 [docs/18-https.md](docs/18-https.md) for HTTPS/TLS transport and controls,
-[docs/19-http2.md](docs/19-http2.md) for HTTP/2 transport, and
-[docs/20-proxy.md](docs/20-proxy.md) for HTTP proxy chaining.
+[docs/19-http2.md](docs/19-http2.md) for HTTP/2 transport,
+[docs/20-proxy.md](docs/20-proxy.md) for HTTP proxy chaining, and
+[docs/21-rewrite.md](docs/21-rewrite.md) for match/replace rewrite rules.
 
 ## What it does today
 
@@ -49,6 +52,13 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
   `CONNECT` tunnels with the normal TLS/HTTP stack inside; URL userinfo becomes
   `Proxy-Authorization: Basic ...`; `no_proxy` bypasses matching domains,
   subdomains, IPs, CIDRs, or `*`.
+- **Rewrites traffic with match/replace rules**: `[rewrite]` config or
+  `--rewrite <rules.toml>` on `scan`, `send`, and `fuzz`: ordered
+  request/response rules rewrite the first line/headers, body, or whole raw
+  message with Rust regexes (including `$1` capture expansion) or literal byte
+  replacement. Response rewrites apply before redirects, cookies, checks, and
+  traffic logging; body rewrites get fresh framing/`Content-Length`; raw
+  smuggling/desync probes bypass rules so their bytes stay exact.
 - **Controls TLS**: `[tls]` config or `--insecure`, `--ca-file`,
   `--client-cert`/`--client-key`, and `--tls-min`/`--tls-max` on `scan`,
   `send`, and `fuzz`: custom PEM roots added beside Mozilla roots, mutual-TLS
@@ -264,6 +274,11 @@ python3 examples/smuggling-demo/target.py 18096 &
 python3 examples/corpus-demo/target.py 18097 &
 ./target/release/vane scan http://127.0.0.1:18097/ \
   --preset examples/corpus-demo/preset.toml --out /tmp/corpus-report
+
+# rewrite demo: request header injection + response header/body rewrite
+python3 examples/rewrite-demo/target.py 18300 &
+./target/release/vane scan http://127.0.0.1:18300/ \
+  --rewrite examples/rewrite-demo/rules.toml --out /tmp/rewrite-report --fail-on high
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -278,7 +293,7 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | Crate | Role |
 |---|---|
 | `vane-core` | Domain model: Request/Response byte algebra, insertion points, `Phase` gating, findings, failure budgets, active-check contracts |
-| `vane-http` | Throttled hyper stack over HTTP/HTTPS (rustls + Mozilla roots): per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth, scoped raw HTTP probe primitive for framing checks, upstream HTTP proxy routing (forward + `CONNECT`, Basic auth, `no_proxy`) |
+| `vane-http` | Throttled hyper stack over HTTP/HTTPS (rustls + Mozilla roots): per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth, scoped raw HTTP probe primitive for framing checks, upstream HTTP proxy routing (forward + `CONNECT`, Basic auth, `no_proxy`), request/response match-replace rewrite rules (`[rewrite]`) |
 | `vane-crawl` | Frontier + link extraction |
 | `vane-oast` | Self-hosted DNS/HTTP catch-alls, payload minting, poller, correlator |
 | `vane-checks` | Passive (24) + active/blind/A5 (36) = 60 built-in checks, reflection engine, 55-definition issue catalog |
@@ -288,7 +303,7 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | `vane-dsl` | Declarative YAML check schema + interpreter (response/header/status/regex/marker matchers, `{marker}`/`{oast}` placeholders, phase gating) and additive Nuclei HTTP template compatibility (`vane-dsl::nuclei`) |
 | `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, crawl-page archive, phase checkpoints, resume primitives, delta computation |
 | `vane-mcp` | MCP stdio server adapter (`rmcp` 3.x): task lifecycle, finding queries, DSL validation/execution, shared OAST payloads/interactions |
-| `vane-cli` | `vane send`, `vane presets`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks] [--nuclei-templates] [--nuclei-phase]`, `vane fuzz`, `vane mcp [--preset]`; presets accept built-in ids or TOML paths |
+| `vane-cli` | `vane send`, `vane presets`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks] [--nuclei-templates] [--nuclei-phase] [--rewrite]`, `vane fuzz`, `vane mcp [--preset]`; presets accept built-in ids or TOML paths |
 
 Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
 numeric ids, our own text), `presets/registry.toml` (named preset metadata),
@@ -320,6 +335,7 @@ medium/intrusive plus `ci`/`deep` config diffs).
 | [docs/18-https.md](docs/18-https.md) | **As-built** HTTPS/TLS transport & controls (Phases 5g–5h): rustls/hyper-rustls connector, Mozilla roots, custom CA, mTLS, insecure mode, TLS version bounds, raw HTTPS probes, limits |
 | [docs/19-http2.md](docs/19-http2.md) | **As-built** HTTP/2 transport (Phase 5i): ALPN h2 with HTTP/1.1 fallback, opt-in cleartext h2c prior knowledge, `[http]`/CLI flags, raw-probe boundary, verification, demo, limits |
 | [docs/20-proxy.md](docs/20-proxy.md) | **As-built** HTTP proxy chaining (Phase 5j): forward `http://` + `CONNECT` tunnels for HTTPS/h2c/raw probes, Basic auth, `no_proxy` matching, `[proxy]`/CLI flags, error surfacing, verification, demo, limits |
+| [docs/21-rewrite.md](docs/21-rewrite.md) | **As-built** match/replace rewrite rules (Phase 5k): ordered request/response rules over headers/body/all, regex capture expansion + literal bytes, `[rewrite]`/`--rewrite` TOML files, response `Content-Length` normalization, raw-probe bypass, verification, demo, limits |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

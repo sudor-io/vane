@@ -215,9 +215,10 @@ reports none of these.
   every endpoint or HTTP method; a host with path-specific desync may require
   manual follow-up with `vane send`/`vane fuzz`.
 - The raw primitive is HTTP/1.1 only (the shared hyper stack supports HTTP/2
-  since Phase 5i, but raw framing probes bypass it), does not send session
-  cookies, and is not part of the hyper traffic log. HTTPS probes are supported
-  through a TLS-wrapped raw stream using the stack's TLS configuration.
+  since Phase 5i, but raw framing probes bypass it), bypasses Phase 5k rewrite
+  rules so payload bytes stay exact, does not send session cookies, and is not
+  part of the hyper traffic log. HTTPS probes are supported through a
+  TLS-wrapped raw stream using the stack's TLS configuration.
 - No exploitation mode (no cross-user smuggling confirmation); detection stops
   at observing parser disagreement/desync responses.
 - Docs site and first external users remain the Phase 5 remainder.

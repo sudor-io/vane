@@ -207,7 +207,9 @@ sending network traffic.
 - No OAST callback-aware payload templates yet (payloads are literal values;
   paste a minted callback URL from `vane mcp` if needed).
 - No fuzzer state persistence/resume or content-discovery response-similarity
-  filtering; HTTP/2 comes from the shared HTTP stack (`--http1` / `--h2c`,
-  Phase 5i).
+  filtering; TLS/proxy/HTTP-2/rewrite options come from the shared HTTP stack
+  (`--http1`/`--h2c`, `--proxy`/`--no-proxy`, `--rewrite`, Phases 5g–5k), so
+  `fuzz --rewrite` rules apply to every fuzzed request and response (see
+  [`21-rewrite.md`](21-rewrite.md)).
 - `VaneMcp` does not expose a fuzz tool yet; the library and CLI are the
   supported surface.

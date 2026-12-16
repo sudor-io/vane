@@ -127,6 +127,32 @@ impl ProxyArgs {
     }
 }
 
+#[derive(Args, Clone, Debug, Default)]
+struct RewriteArgs {
+    /// TOML file of match-replace rules ([[rules]] direction/part/pattern/
+    /// replacement entries); repeatable, rules append in order.
+    #[arg(long = "rewrite", value_name = "PATH")]
+    rewrite: Vec<String>,
+}
+
+impl RewriteArgs {
+    fn apply(&self, cfg: &mut ScanConfig) -> Result<()> {
+        for path in &self.rewrite {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading rewrite rules '{path}'"))?;
+            let parsed: vane_core::config::RewriteConfig =
+                toml::from_str(&text).with_context(|| format!("parsing rewrite rules '{path}'"))?;
+            if parsed.rules.is_empty() {
+                anyhow::bail!(
+                    "rewrite rules file '{path}' defines no rules (expected [[rules]] tables)"
+                );
+            }
+            cfg.rewrite.rules.extend(parsed.rules);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Args)]
 struct FuzzArgs {
     /// Path to a raw HTTP request file (Burp Repeater/Intruder-style input).
@@ -201,6 +227,9 @@ struct FuzzArgs {
     /// Upstream HTTP proxy options (captured, fuzzing, crawls, raw probes).
     #[command(flatten)]
     proxy: ProxyArgs,
+    /// Request/response rewrite rule files.
+    #[command(flatten)]
+    rewrite: RewriteArgs,
 }
 
 #[derive(Subcommand)]
@@ -225,6 +254,9 @@ enum Commands {
         /// Upstream HTTP proxy options.
         #[command(flatten)]
         proxy: ProxyArgs,
+        /// Request/response rewrite rule files.
+        #[command(flatten)]
+        rewrite: RewriteArgs,
     },
     /// Show which audit phases a preset activates (tier-ladder introspection).
     Phases {
@@ -280,6 +312,9 @@ enum Commands {
         /// Upstream HTTP proxy options.
         #[command(flatten)]
         proxy: ProxyArgs,
+        /// Request/response rewrite rule files.
+        #[command(flatten)]
+        rewrite: RewriteArgs,
     },
     /// Fuzz decoded insertion points with payload sets, attacks, and matchers.
     Fuzz(Box<FuzzArgs>),
@@ -535,6 +570,7 @@ async fn run_fuzz(args: FuzzArgs) -> Result<()> {
     args.tls.apply(&mut cfg);
     args.http.apply(&mut cfg)?;
     args.proxy.apply(&mut cfg);
+    args.rewrite.apply(&mut cfg)?;
 
     let points = vane_fuzz::discover_positions(&base, &cfg);
     if args.list_positions {
@@ -683,6 +719,7 @@ async fn main() -> Result<()> {
             tls,
             http,
             proxy,
+            rewrite,
         } => {
             let raw = std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?;
             let request = parse_raw_request(&raw, url.as_deref())?;
@@ -695,6 +732,7 @@ async fn main() -> Result<()> {
             tls.apply(&mut cfg);
             http.apply(&mut cfg)?;
             proxy.apply(&mut cfg);
+            rewrite.apply(&mut cfg)?;
             let stack = HttpStack::new(&cfg)?;
             let policy = SendPolicy::from_config(&cfg);
             let started = Instant::now();
@@ -795,6 +833,7 @@ async fn main() -> Result<()> {
             tls,
             http,
             proxy,
+            rewrite,
         } => {
             let fail_threshold = match fail_on.as_deref() {
                 Some(raw) => Some(Severity::parse(raw).ok_or_else(|| {
@@ -864,6 +903,7 @@ async fn main() -> Result<()> {
             tls.apply(&mut cfg);
             http.apply(&mut cfg)?;
             proxy.apply(&mut cfg);
+            rewrite.apply(&mut cfg)?;
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_signal = cancel.clone();
             let signal_task = tokio::spawn(async move {

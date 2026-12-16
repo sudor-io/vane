@@ -763,6 +763,59 @@ https://127.0.0.1:18201/ --ca-file <ca.pem> --proxy http://demo:demo@127.0.0.1:1
 with 0 errors, finds the high reflected-XSS finding on `/vuln?q=hello`, and
 exits 2. 259 tests green, fmt+clippy clean, release build ok.
 
+### Phase 5k — Match/replace rewrite rules — ✅ DONE
+
+- [x] `RewriteConfig`/`RewriteRule` in `ScanConfig` / `[rewrite]` TOML
+      (overlay-aware) with ordered `rules`: `direction` (`request` default or
+      `response`), `part` (`headers`/`body`/`all`), `pattern`, `replacement`,
+      `regex` (default true; literal byte mode when false), `enabled` (default
+      true; disabled rules ignored); defaults leave rewriting off so existing
+      presets need no changes
+- [x] `vane-http` `RewriteRuntime` compiles enabled rules at stack init and
+      rejects empty patterns or invalid regexes before network work via
+      `StackInitError::RewriteConfig` (errors name the 1-based rule number);
+      regexes run on raw bytes (`regex::bytes`) with `$1` capture expansion
+- [x] Request rules run in `HttpStack::send_once` before hyper builds the
+      outbound request: rewritten target/headers/body are sent and recorded in
+      the traffic log, caller requests stay untouched, body rewrites get fresh
+      request framing, and rules apply uniformly to direct/proxy/TLS/HTTP2
+      traffic; cookie/proxy-auth injection still follows the rule pass
+- [x] Response rules run on the normalized response before redirect
+      resolution, cookie-jar storage, traffic logging, checks, evidence, and
+      reports: rewritten `Location` drives redirects, rewritten `Set-Cookie`
+      feeds the session jar, and body-length changes update existing
+      `Content-Length` headers in place
+- [x] CLI `--rewrite <PATH>` (repeatable TOML rule files with top-level
+      `[[rules]]`) flattened onto `scan`, `send`, and `fuzz` (including
+      `fuzz --list-positions`); preset rules run first, then `--rewrite` files
+      in order; missing/unparseable/rule-less files fail before network work;
+      MCP/preset scans inherit `[rewrite]`
+- [x] Raw framing probes (`send_raw`) bypass rewrite rules so smuggling/desync
+      payload bytes stay exact (documented boundary)
+- [x] Tests: `vane-http` rewrite-unit + integration tests (regex/literal bytes,
+      validation, part scoping, `Content-Length` normalization, request
+      header/body/target rewrite + log, response redirect/cookie/header/body
+      rewrite, raw-probe bypass); `vane-core` `rewrite_preset_overlays`; CLI
+      `rewrite_cli.rs` (4 tests) for send/scan/fuzz plumbing and pre-network
+      errors
+- [x] Docs: [`21-rewrite.md`](21-rewrite.md); updated
+      [`20-proxy.md`](20-proxy.md), [`13-fuzz.md`](13-fuzz.md),
+      [`15-smuggling.md`](15-smuggling.md),
+      [`02-architecture.md`](02-architecture.md),
+      [`01-feature-map.md`](01-feature-map.md), and README
+- [x] Demo: `examples/rewrite-demo/` (`target.py` header-gated fixture +
+      `rules.toml` request header injection + response header/body rewrite)
+
+**Exit demo (verified):** `examples/rewrite-demo/` target on port 18300:
+without `--rewrite`, `vane send` shows `x-demo-response: raw`, `gate: closed`,
+and `RAW_BODY_MARKER`; with `--rewrite examples/rewrite-demo/rules.toml` it
+shows `x-demo-response: rewritten`, `gate: open`, `REWRITTEN_BODY_MARKER`, and
+a matching updated `content-length`; `vane scan http://127.0.0.1:18300/
+--rewrite examples/rewrite-demo/rules.toml --out /tmp/rewrite-demo --fail-on
+high` crawls 3 pages with 0 errors, finds the high reflected-XSS finding on
+`/vuln?q=hello`, and exits 2. 272 tests green, fmt+clippy clean, release build
+ok.
+
 ### Phase 5 — remaining
 
 - [ ] Docs site; first external users

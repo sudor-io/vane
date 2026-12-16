@@ -1,0 +1,21 @@
+# Rewrite demo rules: add an access header to every request and rewrite a
+# response header/body marker so both directions are visible.
+
+[[rules]]
+direction = "request"
+part = "headers"
+pattern = '(?m)^Host: ([^\r\n]+)'
+replacement = "Host: $1\r\nX-Rewrite-Demo: enabled"
+
+[[rules]]
+direction = "response"
+part = "headers"
+pattern = '(?mi)^x-demo-response: [^\r\n]*'
+replacement = 'x-demo-response: rewritten'
+
+[[rules]]
+direction = "response"
+part = "body"
+pattern = 'RAW_BODY_MARKER'
+replacement = 'REWRITTEN_BODY_MARKER'
+regex = false

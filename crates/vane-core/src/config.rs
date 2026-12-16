@@ -25,6 +25,80 @@ pub struct ScanConfig {
     pub tls: TlsConfig,
     pub http: HttpConfig,
     pub proxy: ProxyConfig,
+    pub rewrite: RewriteConfig,
+}
+
+/// Ordered request/response match-replace rules applied by the HTTP stack.
+///
+/// An empty `rules` list disables rewriting. Rules run in order; request rules
+/// see the outbound message before hyper builds it, and response rules see the
+/// normalized response before redirects, cookies, checks, and traffic logging.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RewriteConfig {
+    /// Rules applied in order (preset rules first, then CLI `--rewrite` files).
+    pub rules: Vec<RewriteRule>,
+}
+
+/// Which side of an exchange a rewrite rule operates on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteDirection {
+    /// Rewrite the request before it is sent.
+    #[default]
+    Request,
+    /// Rewrite the response before it is returned/logged.
+    Response,
+}
+
+/// Which region of the message a rewrite rule matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RewritePart {
+    /// Request/status line plus headers (everything before the blank line).
+    Headers,
+    /// Body bytes only.
+    Body,
+    /// Entire raw message (head + body).
+    #[default]
+    All,
+}
+
+/// One match-replace rule.
+///
+/// `pattern` is a Rust regex by default and supports capture expansion in
+/// `replacement` (`$1`, `${name}`). Set `regex = false` for literal
+/// byte-substring replacement. Disabled rules are ignored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RewriteRule {
+    /// Request or response direction (default: `request`).
+    pub direction: RewriteDirection,
+    /// Region to rewrite (default: `all`).
+    pub part: RewritePart,
+    /// Pattern to find. Empty patterns are rejected at stack init.
+    #[serde(alias = "match")]
+    pub pattern: String,
+    /// Replacement text (empty deletes the match).
+    #[serde(alias = "replace")]
+    pub replacement: String,
+    /// Treat `pattern` as a regex with `$` capture expansion (default: true).
+    pub regex: bool,
+    /// Set false to keep a rule in the config without running it.
+    pub enabled: bool,
+}
+
+impl Default for RewriteRule {
+    fn default() -> Self {
+        Self {
+            direction: RewriteDirection::Request,
+            part: RewritePart::All,
+            pattern: String::new(),
+            replacement: String::new(),
+            regex: true,
+            enabled: true,
+        }
+    }
 }
 
 /// Upstream HTTP proxy settings.
@@ -523,6 +597,10 @@ impl ScanConfig {
         if !px.no_proxy.is_empty() {
             out.proxy.no_proxy = px.no_proxy.clone();
         }
+
+        if !overlay.rewrite.rules.is_empty() {
+            out.rewrite.rules = overlay.rewrite.rules.clone();
+        }
         out
     }
 
@@ -733,6 +811,62 @@ no_proxy = ["localhost", "127.0.0.1", ".internal.test"]
             merged.proxy.no_proxy,
             vec!["localhost", "127.0.0.1", ".internal.test"]
         );
+    }
+
+    #[test]
+    fn rewrite_preset_overlays() {
+        let defaults = ScanConfig::default();
+        assert!(defaults.rewrite.rules.is_empty());
+
+        let preset = ScanConfig::from_toml_str(
+            r#"
+[[rewrite.rules]]
+direction = "request"
+part = "headers"
+pattern = '(?m)^User-Agent: .*$'
+replacement = "User-Agent: vane"
+
+[[rewrite.rules]]
+direction = "response"
+part = "body"
+pattern = "old"
+replacement = "new"
+regex = false
+enabled = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(preset.rewrite.rules.len(), 2);
+        assert_eq!(preset.rewrite.rules[0].direction, RewriteDirection::Request);
+        assert_eq!(preset.rewrite.rules[0].part, RewritePart::Headers);
+        assert!(preset.rewrite.rules[0].regex && preset.rewrite.rules[0].enabled);
+        assert_eq!(
+            preset.rewrite.rules[1].direction,
+            RewriteDirection::Response
+        );
+        assert_eq!(preset.rewrite.rules[1].part, RewritePart::Body);
+        assert!(!preset.rewrite.rules[1].regex);
+        assert!(!preset.rewrite.rules[1].enabled);
+
+        let merged = defaults.overlay(&preset);
+        assert_eq!(merged.rewrite.rules.len(), 2);
+        // A defaulted rule gets request/all defaults and retains empty pattern
+        // for stack-init validation to reject.
+        let minimal = ScanConfig::from_toml_str(
+            r#"
+[[rewrite.rules]]
+replacement = "x"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            minimal.rewrite.rules[0].direction,
+            RewriteDirection::Request
+        );
+        assert_eq!(minimal.rewrite.rules[0].part, RewritePart::All);
+        assert!(minimal.rewrite.rules[0].regex);
+        assert!(minimal.rewrite.rules[0].enabled);
+        assert!(minimal.rewrite.rules[0].pattern.is_empty());
     }
 
     #[test]

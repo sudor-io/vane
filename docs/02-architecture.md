@@ -23,7 +23,7 @@ va-engine/
 │   │   │   ├── issue/    #   Finding, severity/confidence, consolidation, issue-defs
 │   │   │   └── task/     #   AuditTask, AuditItem, work units, queue types
 │   ├── vane-http/          # async HTTP stack: scoped clients, throttles, redirects,
-│   │   └── src/          #   session profiles, traffic log, proxy chaining
+│   │   └── src/          #   session profiles, traffic log, proxy chaining, rewrite rules
 │   ├── vane-crawl/         # frontier, parsers (HTML/robots/sitemap/JS URLs), site map store
 │   ├── vane-audit/         # the runner: pipeline, failure budgets, progress, cancellation
 │   ├── vane-checks/        # check implementations (per category modules)
@@ -51,7 +51,7 @@ vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
    └─► vane-fuzz ─► vane-core / vane-http
 ```
 
-**As-built status (Phases 5g–5j):** `vane-http` speaks HTTP/1.1 and HTTP/2
+**As-built status (Phases 5g–5k):** `vane-http` speaks HTTP/1.1 and HTTP/2
 over `http://` and `https://` via `hyper-rustls` + rustls (`ring` provider,
 bundled Mozilla `webpki-roots`): HTTPS negotiates `h2`/`http/1.1` via ALPN, and
 cleartext h2c prior knowledge is opt-in via `[http]`/`--h2c` (see
@@ -62,7 +62,12 @@ see [`18-https.md`](18-https.md). `[proxy]` routes destinations through one
 upstream HTTP proxy (absolute-form forward requests for `http://`, `CONNECT`
 tunnels for `https://`/h2c/raw probes, Basic auth from URL userinfo,
 `no_proxy` host matching) while keeping every request on the same scoped
-`HttpStack` — see [`20-proxy.md`](20-proxy.md).
+`HttpStack` — see [`20-proxy.md`](20-proxy.md). `[rewrite]` applies ordered
+request/response match-replace rules inside the shared stack (request rules
+before hyper builds the outbound message, response rules before redirects,
+cookies, checks, and traffic logging; body rewrites keep framing consistent)
+while raw framing probes bypass rewriting — see
+[`21-rewrite.md`](21-rewrite.md).
 
 **As-built status (Phase 5f):** `vane-dsl::nuclei` adds a ProjectDiscovery
 Nuclei HTTP template compatibility layer beside the native YAML DSL; templates

@@ -30,9 +30,11 @@ use vane_core::{RedirectPolicy, ScanConfig};
 
 pub mod cookie;
 mod proxy;
+mod rewrite;
 
 use cookie::CookieJar;
 use proxy::{connect_tunnel_stream, ProxyConnector, ProxyRuntime};
+use rewrite::RewriteRuntime;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StackInitError {
@@ -42,6 +44,8 @@ pub enum StackInitError {
     HttpConfig(String),
     #[error("invalid proxy configuration: {0}")]
     ProxyConfig(String),
+    #[error("invalid rewrite configuration: {0}")]
+    RewriteConfig(String),
     #[error("{role} PEM file '{path}': {detail}")]
     TlsPem {
         role: &'static str,
@@ -125,6 +129,9 @@ pub struct HttpStack {
     client_proxy_h2c: Option<ProxyClient>,
     /// Validated proxy settings, present when `[proxy] url` is configured.
     proxy: Option<ProxyRuntime>,
+    /// Compiled request/response rewrite rules, present when `[rewrite]` has
+    /// at least one enabled rule.
+    rewrite: Option<RewriteRuntime>,
     /// Whether cleartext h2c prior knowledge is enabled.
     http_h2c: bool,
     /// TLS client configuration shared with raw (non-hyper) HTTPS probes.
@@ -157,6 +164,8 @@ impl HttpStack {
             ));
         }
         let proxy = ProxyRuntime::from_config(&cfg.proxy).map_err(StackInitError::ProxyConfig)?;
+        let rewrite =
+            RewriteRuntime::from_config(&cfg.rewrite).map_err(StackInitError::RewriteConfig)?;
         let tls_config = build_tls_config(&cfg.tls)?;
         let mut stack = Self::with_transport_config(
             cfg.execution.max_requests_per_second,
@@ -164,6 +173,7 @@ impl HttpStack {
             tls_config,
             &cfg.http,
             proxy,
+            rewrite,
         );
         if !cfg.session.cookies.is_empty() {
             stack
@@ -195,6 +205,7 @@ impl HttpStack {
             default_tls_config(),
             &HttpConfig::default(),
             None,
+            None,
         )
     }
 
@@ -204,6 +215,7 @@ impl HttpStack {
         tls_config: rustls::ClientConfig,
         http: &HttpConfig,
         proxy: Option<ProxyRuntime>,
+        rewrite: Option<RewriteRuntime>,
     ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
@@ -243,6 +255,7 @@ impl HttpStack {
             client_proxy,
             client_proxy_h2c,
             proxy,
+            rewrite,
             http_h2c,
             tls_config: Arc::new(tls_config),
             min_interval,
@@ -436,6 +449,14 @@ impl HttpStack {
         policy: &SendPolicy,
     ) -> Result<Response, SendError> {
         self.supports(&request.url)?;
+        // Request rewrite rules run before hyper builds the outbound message;
+        // the rewritten request is what goes on the wire and into the traffic
+        // log. `walk` keeps the original URL for redirect/cookie resolution.
+        let rewritten_request = self
+            .rewrite
+            .as_ref()
+            .map(|runtime| runtime.rewrite_request(request));
+        let request = rewritten_request.as_ref().unwrap_or(request);
         let host = request
             .url
             .host_str()
@@ -547,7 +568,7 @@ impl HttpStack {
                         .await
                         .map_err(|e| SendError::Transport(error_chain(&e)))?
                         .to_bytes();
-                    Ok::<Response, SendError>(Response::from_raw(
+                    let response = Response::from_raw(
                         serialize_response(
                             status.as_u16(),
                             status.canonical_reason().unwrap_or(""),
@@ -558,7 +579,13 @@ impl HttpStack {
                             elapsed: Some(started.elapsed()),
                             remote_addr: None,
                         },
-                    ))
+                    );
+                    // Response rewrite rules run before redirect/cookie
+                    // handling, traffic logging, and checks see the response.
+                    Ok::<Response, SendError>(match &self.rewrite {
+                        Some(runtime) => runtime.rewrite_response(&response),
+                        None => response,
+                    })
                 }
                 Err(e) => Err(SendError::Transport(error_chain(&e))),
             }
@@ -3029,5 +3056,327 @@ mod tests {
         assert_eq!(hits[0].proxy_auth.as_deref(), Some(expected_auth));
         drop(hits);
         proxy_handle.abort();
+    }
+
+    // ------------------------------------------------------ rewrite fixtures
+
+    async fn read_full_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let Ok(n) = stream.read(&mut chunk).await else {
+                return buf;
+            };
+            if n == 0 {
+                return buf;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]);
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < head_end + content_length {
+            let Ok(n) = stream.read(&mut chunk).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf
+    }
+
+    async fn serve_capture_request_once(
+        response: &'static [u8],
+    ) -> (String, Arc<Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let shared = captured.clone();
+        let handle = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let raw = read_full_request(&mut stream).await;
+            *shared.lock().unwrap() = raw;
+            let _ = stream.write_all(response).await;
+            let _ = stream.shutdown().await;
+        });
+        (
+            format!("http://{}:{}", addr.ip(), addr.port()),
+            captured,
+            handle,
+        )
+    }
+
+    async fn serve_redirect_rewrite_flow(
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let shared = captured.clone();
+        let handle = tokio::spawn(async move {
+            for index in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let raw = read_full_request(&mut stream).await;
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let target = text
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                shared.lock().unwrap().push(text);
+                let response = if index == 0 {
+                    "HTTP/1.1 302 Found\r\nLocation: /old-target\r\nSet-Cookie: sid=old; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if target.starts_with("/new-target") {
+                    "HTTP/1.1 200 OK\r\nX-Powered-By: old\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (
+            format!("http://{}:{}", addr.ip(), addr.port()),
+            captured,
+            handle,
+        )
+    }
+
+    #[test]
+    fn rewrite_config_validation_surfaces_at_stack_init() {
+        let mut cfg = cfg_no_throttle();
+        cfg.rewrite.rules = vec![vane_core::config::RewriteRule {
+            pattern: "(".into(),
+            replacement: "x".into(),
+            ..Default::default()
+        }];
+        let err = match HttpStack::new(&cfg) {
+            Ok(_) => panic!("invalid rewrite regex must fail stack init"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, StackInitError::RewriteConfig(_)),
+            "expected rewrite config error: {err}"
+        );
+        assert!(
+            err.to_string().contains("rewrite rule #1")
+                && err.to_string().contains("invalid regex"),
+            "error should identify rule and regex failure: {err}"
+        );
+
+        cfg.rewrite.rules = vec![vane_core::config::RewriteRule {
+            pattern: String::new(),
+            replacement: "x".into(),
+            ..Default::default()
+        }];
+        let err = match HttpStack::new(&cfg) {
+            Ok(_) => panic!("empty rewrite pattern must fail stack init"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn request_rewrite_applies_headers_body_and_target() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (origin, captured, handle) = serve_capture_request_once(response).await;
+        let mut cfg = cfg_no_throttle();
+        cfg.rewrite.rules = vec![
+            vane_core::config::RewriteRule {
+                direction: vane_core::RewriteDirection::Request,
+                part: vane_core::RewritePart::Headers,
+                pattern: r"(?m)^POST /old\?x=1 HTTP/1\.1".into(),
+                replacement: "POST /new?x=1 HTTP/1.1".into(),
+                ..Default::default()
+            },
+            vane_core::config::RewriteRule {
+                direction: vane_core::RewriteDirection::Request,
+                part: vane_core::RewritePart::Headers,
+                pattern: r"(?m)^X-Rewrite: [^\r\n]*".into(),
+                replacement: "X-Rewrite: replaced".into(),
+                ..Default::default()
+            },
+            vane_core::config::RewriteRule {
+                direction: vane_core::RewriteDirection::Request,
+                part: vane_core::RewritePart::Body,
+                pattern: "hello".into(),
+                replacement: "a brand new body".into(),
+                regex: false,
+                ..Default::default()
+            },
+        ];
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let raw = b"POST /old?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Rewrite: original\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        let original = Request::from_raw(
+            format!("{origin}/old?x=1").parse().unwrap(),
+            Bytes::from_static(raw),
+        );
+        let resp = stack.send(original.clone(), &policy).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"ok");
+
+        let seen = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
+        assert!(
+            seen.starts_with("POST /new?x=1 HTTP/1.1\r\n"),
+            "rewritten target line must be sent: {seen}"
+        );
+        assert_eq!(
+            header_value(&seen, "x-rewrite").as_deref(),
+            Some("replaced")
+        );
+        assert!(
+            seen.ends_with("a brand new body"),
+            "rewritten request body must be sent: {seen}"
+        );
+        let expected_body_len = "a brand new body".len().to_string();
+        assert_eq!(
+            header_value(&seen, "content-length").as_deref(),
+            Some(expected_body_len.as_str())
+        );
+        assert_eq!(original.raw().as_ref(), raw, "caller request is untouched");
+
+        let log = stack.traffic();
+        assert_eq!(log.len(), 1);
+        let logged = String::from_utf8_lossy(log[0].exchange.request.raw()).to_string();
+        assert!(
+            logged.contains("POST /new?x=1 HTTP/1.1")
+                && logged.contains("X-Rewrite: replaced")
+                && logged.ends_with("a brand new body"),
+            "traffic log must record the effective rewritten request: {logged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn response_rewrite_applies_before_redirects_cookies_and_checks() {
+        let (origin, captured, handle) = serve_redirect_rewrite_flow().await;
+        let mut cfg = cfg_no_throttle();
+        cfg.execution.redirect = RedirectPolicy::Follow;
+        cfg.rewrite.rules = vec![
+            vane_core::config::RewriteRule {
+                direction: vane_core::RewriteDirection::Response,
+                part: vane_core::RewritePart::Headers,
+                pattern: r"(?mi)^location: [^\r\n]*".into(),
+                replacement: "location: /new-target".into(),
+                ..Default::default()
+            },
+            vane_core::config::RewriteRule {
+                direction: vane_core::RewriteDirection::Response,
+                part: vane_core::RewritePart::Headers,
+                pattern: "sid=old".into(),
+                replacement: "sid=new".into(),
+                regex: false,
+                ..Default::default()
+            },
+            vane_core::config::RewriteRule {
+                direction: vane_core::RewriteDirection::Response,
+                part: vane_core::RewritePart::Headers,
+                pattern: r"(?mi)^x-powered-by: old".into(),
+                replacement: "x-powered-by: new".into(),
+                ..Default::default()
+            },
+            vane_core::config::RewriteRule {
+                direction: vane_core::RewriteDirection::Response,
+                part: vane_core::RewritePart::Body,
+                pattern: "hello".into(),
+                replacement: "hello rewritten".into(),
+                regex: false,
+                ..Default::default()
+            },
+        ];
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("{origin}/start").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"hello rewritten");
+        assert_eq!(resp.header("x-powered-by"), Some("new"));
+        let expected_len = "hello rewritten".len().to_string();
+        assert_eq!(
+            resp.header("content-length"),
+            Some(expected_len.as_str()),
+            "rewritten body length must be reflected in Content-Length"
+        );
+
+        let seen = captured.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0].starts_with("GET /start HTTP/1.1\r\n"),
+            "first hop: {}",
+            seen[0]
+        );
+        assert!(
+            seen[1].starts_with("GET /new-target HTTP/1.1\r\n"),
+            "rewritten Location must drive the redirect: {}",
+            seen[1]
+        );
+        assert!(
+            seen[1].to_ascii_lowercase().contains("cookie: sid=new"),
+            "rewritten Set-Cookie must feed the jar: {}",
+            seen[1]
+        );
+        drop(seen);
+
+        let log = stack.traffic();
+        assert_eq!(log.len(), 2);
+        let final_logged = log[1].exchange.response.as_ref().unwrap();
+        assert_eq!(final_logged.body(), b"hello rewritten");
+        assert_eq!(final_logged.header("x-powered-by"), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn raw_probes_bypass_rewrite_rules() {
+        let (port, captured, handle) = serve_raw_http_once();
+        let mut cfg = cfg_no_throttle();
+        cfg.rewrite.rules = vec![vane_core::config::RewriteRule {
+            direction: vane_core::RewriteDirection::Request,
+            part: vane_core::RewritePart::Headers,
+            pattern: "GET /raw".into(),
+            replacement: "POST /rewritten".into(),
+            ..Default::default()
+        }];
+        let stack = HttpStack::new(&cfg).unwrap();
+        let url: url::Url = format!("http://127.0.0.1:{port}/raw?x=1").parse().unwrap();
+        let payload = b"GET /raw?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        let outcome = stack
+            .send_raw(&url, payload, Duration::from_millis(500))
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(outcome.statuses, vec![200]);
+        assert_eq!(
+            captured.lock().unwrap().as_slice(),
+            payload,
+            "raw framing probes must stay byte-exact under rewrite rules"
+        );
     }
 }
