@@ -334,9 +334,46 @@ and External service interaction (DNS) (`3146240`) on `/log` parameter `msg`;
 a light-tier scan sends no A3 gadget probes. 182 tests green, fmt+clippy
 clean, release build ok.
 
-### Remaining
+### Phase 4j — HTTP smuggling / client-side desync (A5) — ✅ DONE
 
-- [ ] HTTP smuggling/desync probes (A5)
+- [x] Scoped raw-probe primitive: `AuditHttp::send_raw(url, payload, timeout)`
+      with default rejection for test doubles, implemented by
+      `HttpStack::send_raw` over a fresh TCP connection with the same global
+      rate limit/per-host slot, connect/write/read timeouts, 64 KiB cap, and
+      incremental HTTP/1.x response parsing (Content-Length, chunked,
+      no-body/1xx, multiple responses, idle grace); returns statuses, raw
+      bytes, first-byte/total elapsed, and timeout flag for evidence
+- [x] Runner Host-scope execution: `CheckScope::Host` checks now run once per
+      scheme/host/port authority on the first observed page (empty
+      insertion-point slice), with coverage accounting; multi-page hosts do not
+      multiply probes
+- [x] Three A5 Host-scope checks: `smuggling.clte` (`9000200`) sends a
+      `Content-Length: 4` + `Transfer-Encoding: chunked` timing probe and
+      reports a stall only when a control POST to the same URL succeeds within
+      the timeout; `smuggling.tecl` (`9000201`) mirrors it with
+      `Content-Length: 6` and early-ending chunked body; `desync.client`
+      (`9000202`) sends one POST whose `Content-Length` body is a complete GET
+      and reports when two final responses arrive on the socket. Timeout is
+      baseline-scaled (`clamp(4x baseline, 1s, 5s)`, 2s fallback); findings are
+      `Firm` with base/probe/control raw evidence
+- [x] New `issue-defs/smuggling.toml` with clean-room definitions
+      `9000200`–`9000202` (HTTP request smuggling CL.TE/TE.CL, Client-side
+      desync; high, CWE-444, A5), added to the embedded `TomlCatalog`; no
+      config or preset schema changes (A5 gates via `intrusive_active`)
+- [x] 2 `vane-http` unit tests (raw status parser framing cases, live
+      multi-response + timeout), 4 `vane-checks` smuggling unit tests
+      (metadata, request builders, timeout scaling, URL helpers),
+      `crates/vane-audit/tests/e2e_smuggling.rs` (vulnerable fixture reports all
+      three once per two-page host; light tier sends no probes; healthy host
+      gets three probes and zero findings), and `examples/smuggling-demo/`
+
+**Exit demo (verified):** `examples/smuggling-demo/` runs a raw TCP target
+that stalls the CL.TE and TE.CL probes and emits two responses for the
+client-side desync probe; an intrusive scan reports three high findings —
+HTTP request smuggling (CL.TE) (`9000200`), HTTP request smuggling (TE.CL)
+(`9000201`), and Client-side desync (`9000202`) — each `Firm` with raw
+evidence and successful timing controls; light/medium scans report none.
+190 tests green, fmt+clippy clean, release build ok.
 
 ## Phase 5 — v1.0 (product surface)
 

@@ -34,7 +34,7 @@ va-engine/
 │   ├── vane-store/         # SQLite persistence, blob store, checkpoints (P1)
 │   ├── vane-mcp/           # MCP stdio server adapter over the engine (P2)
 │   └── vane-cli/           # clap CLI: scan/mcp/send/phases subcommands
-├── issue-defs/           # DATA: catalog TOML (55 defs shipped; 190 catalogued)
+├── issue-defs/           # DATA: catalog TOML (42 defs shipped; 190 catalogued)
 ├── presets/              # DATA: registry.toml named-preset metadata + tier/end-to-end diffs (TOML)
 ├── docs/                 # this documentation
 └── tests/                # integration: mock-target test suite (see §8)
@@ -172,9 +172,12 @@ pub enum ConsolidationAction { KeepBoth, KeepNew, KeepExisting, MergeDetails(Str
 > delegates to it) implements crawl → passive → active fan-out → late OAST
 > correlation → consolidation today (sequential per phase, `CheckScope`-based
 > fan-out, RefCell failure budgets). The streaming / `for_each_concurrent` /
-> cancellation-token shape below is the Phase 4+ target. Host-scope active
-> checks remain roadmap; OAST is per-request and its callbacks are flushed
-> after the active stage (see `crates/vane-audit/src/lib.rs`). **Phase 4a:**
+> cancellation-token shape below is the Phase 4+ target. **Phase 4j:**
+> Host-scope active checks execute once per scheme/host/port authority on the
+> first observed page (A5 smuggling/desync probes use this path and the
+> stack's raw-probe primitive); OAST is per-request and its callbacks are
+> flushed after the active stage (see `crates/vane-audit/src/lib.rs`).
+> **Phase 4a:**
 > when `[session] enabled`, the runner logs in through the stack before
 > crawling; the stack owns the cookie jar and a one-shot re-auth on
 > 401/403/redirect-to-login ([`07-sessions.md`](07-sessions.md)).

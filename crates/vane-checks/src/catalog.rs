@@ -31,6 +31,10 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         include_str!("../../../issue-defs/active.toml"),
     ),
     ("oast.toml", include_str!("../../../issue-defs/oast.toml")),
+    (
+        "smuggling.toml",
+        include_str!("../../../issue-defs/smuggling.toml"),
+    ),
 ];
 
 impl TomlCatalog {

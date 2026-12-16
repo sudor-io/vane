@@ -11,5 +11,6 @@ pub mod checks;
 pub mod helpers;
 pub mod injection;
 pub mod reflection;
+pub mod smuggling;
 
 pub use catalog::TomlCatalog;

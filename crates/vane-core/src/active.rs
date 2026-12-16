@@ -13,6 +13,24 @@ use crate::task::CheckScope;
 use crate::Phase;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
+use url::Url;
+
+/// Outcome of a raw HTTP/1.1 probe sent over a fresh TCP connection.
+///
+/// Smuggling/desync checks need direct control over framing bytes and response
+/// parsing; the scoped stack still owns the socket, politeness slots, and
+/// timeout. `statuses` contains complete responses parsed in arrival order,
+/// `timed_out` is true only when the read deadline expired before any complete
+/// response arrived, and `raw` preserves the exact response bytes for evidence.
+#[derive(Debug, Clone)]
+pub struct RawProbeOutcome {
+    pub statuses: Vec<u16>,
+    pub raw: Vec<u8>,
+    pub first_byte_elapsed: Option<Duration>,
+    pub elapsed: Duration,
+    pub timed_out: bool,
+}
 
 /// Scoped send interface handed to active checks. Implementations enforce
 /// the task's throttle, per-host concurrency, timeout, and traffic logging.
@@ -21,6 +39,20 @@ pub trait AuditHttp: Send + Sync {
         &'a self,
         request: Request,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response>> + Send + 'a>>;
+
+    /// Send raw request bytes over a fresh TCP connection to `url` and read
+    /// HTTP responses until one completes (plus a short idle grace for any
+    /// pipelined/smuggled follow-up response) or `timeout` expires. The
+    /// default rejects raw probing so in-memory doubles need no boilerplate.
+    fn send_raw<'a>(
+        &'a self,
+        url: Url,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<RawProbeOutcome>> + Send + 'a>> {
+        let _ = (url, payload, timeout);
+        Box::pin(async { anyhow::bail!("raw HTTP probes are not supported by this HTTP client") })
+    }
 }
 
 /// What an active check sees: the base exchange, the insertion points, the

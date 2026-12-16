@@ -184,7 +184,8 @@ Notes:
   auth header of the *base* exchange rather than a derived parameter.
   Request-scope checks now also receive `insertion_points` (the full derived
   set) so blind probes can fan out and wait once; see `06-oast.md`.
-- Host-scope active checks are wired in the runner but remain roadmap.
+- Host-scope active checks run once per scheme/host/port authority on the first
+  observed page (Phase 4j); A5 `smuggling.*`/`desync.client` use this path.
 
 ## 5. Probe routing — the one real bug of Phase 2
 
@@ -273,5 +274,6 @@ automatic via `phase()`). That is the whole point of the contract design.
 - Blind/OAST checks (SSRF, XXE, cmdi, JNDI) → shipped in Phase 3, see
   [`06-oast.md`](06-oast.md).
 - Boolean/time-based SQLi over OAST (delayed callbacks) → Phase 4 depth.
-- HTTP smuggling (A5) → Phase 4.
+- HTTP smuggling/desync (A5) → shipped in Phase 4j (`smuggling.clte`,
+  `smuggling.tecl`, `desync.client`; see [`15-smuggling.md`](15-smuggling.md)).
 - XML/multipart/GraphQL derivation → when the checks that need them land.

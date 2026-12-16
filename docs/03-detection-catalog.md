@@ -9,7 +9,7 @@ mappings: `../../burp-va-research/resources/knowledge-base/Issues/`.
 **This catalog is factual reference data** (issue names, severity conventions are
 not copyrightable expression; remediation TEXT must be rewritten in our own words).
 
-> **As-built (Phase 4i):** shipped checks so far — passive: 18 (Group D core);
+> **As-built (Phase 4j):** shipped checks so far — passive: 18 (Group D core);
 > active: `xss.reflected`, `xss.stored` (S2), `sqli.error`, `traversal.file`,
 > `redirect.open`, `jwt.none`, `ssti.expression`, `el.expression` (see
 > [`05-active-audit.md`](05-active-audit.md)); blind/OAST: `ssrf.oast`,
@@ -17,9 +17,11 @@ not copyrightable expression; remediation TEXT must be rewritten in our own word
 > plus obfuscations), `ognl.gadget` and `spel.gadget` A3 Java object-graph
 > gadget checks reusing issue `1052448`, plus five `codeinjection.*` runtime
 > probes (see [`06-oast.md`](06-oast.md) §3 and
-> [`14-gadgets.md`](14-gadgets.md)). The `check id` column below is the
-> *target corpus*; unfilled ids are roadmap, marked per group. 39 issue
-> definitions ship in `issue-defs/*.toml` (35 used by built-in checks, 1
+> [`14-gadgets.md`](14-gadgets.md)); A5 Host-scope framing checks:
+> `smuggling.clte`, `smuggling.tecl`, and `desync.client` (see
+> [`15-smuggling.md`](15-smuggling.md)). The `check id` column below is the
+> *target corpus*; unfilled ids are roadmap, marked per group. 42 issue
+> definitions ship in `issue-defs/*.toml` (38 used by built-in checks, 1
 > generic `dsl.generated` definition for declarative checks, 3 catalog-only
 > placeholders); the full 190 remain the coverage target.
 
@@ -136,20 +138,22 @@ Detection machinery: payload canaries → context-aware reflection → sink clas
 
 ## Catalog data format (`issue-defs/*.toml`)
 
-> **As-built (Phase 5b):** the shipped catalog is TOML — `issue-defs/
-> {headers,cookies,creds,cors,active,oast}.toml`, 39 definitions embedded into
-> the binary via `include_str!` and loaded by `vane-checks`' `TomlCatalog`
-> (`crates/vane-checks/src/catalog.rs`). The 15 active defs use real Burp
-> typeIndexes (`2097920` XSS reflected, `2097936` XSS stored, `1049088` SQLi,
-> `1049344` traversal, `5243136` redirect, `2099457` JWT-none, `1052800` SSTI,
-> `1052448` EL injection, and the five A3 code-injection ids in `06-oast.md`;
-> `2099459` JWT-weak-HMAC is a catalog-only placeholder; `9000001`
-> `dsl-generated` is the generic definition for declarative YAML checks). The 4
-> blind defs use `3146256` (external HTTP interaction), `1049600` (XXE),
-> `1048832` (OS command injection), `3146240` (external DNS interaction /
-> JNDI). All prose is our own — clean-room. The `detection:` field below
-> remains a plan item (the declarative DSL landed in Phase 5b and uses this
-> catalog via `issue_def_id`).
+> **As-built (Phase 4j):** the shipped catalog is TOML — `issue-defs/
+> {headers,cookies,creds,cors,active,oast,smuggling}.toml`, 42 definitions
+> embedded into the binary via `include_str!` and loaded by `vane-checks`'
+> `TomlCatalog` (`crates/vane-checks/src/catalog.rs`). The 15 active defs use
+> real Burp typeIndexes (`2097920` XSS reflected, `2097936` XSS stored,
+> `1049088` SQLi, `1049344` traversal, `5243136` redirect, `2099457` JWT-none,
+> `1052800` SSTI, `1052448` EL injection, and the five A3 code-injection ids
+> in `06-oast.md`; `2099459` JWT-weak-HMAC is a catalog-only placeholder;
+> `9000001` `dsl-generated` is the generic definition for declarative YAML
+> checks). The 4 blind defs use `3146256` (external HTTP interaction),
+> `1049600` (XXE), `1048832` (OS command injection), `3146240` (external DNS
+> interaction / JNDI). `smuggling.toml` adds three clean-room definitions
+> `9000200`–`9000202` for CL.TE, TE.CL, and client-side desync (high,
+> CWE-444, A5). All prose is our own — clean-room. The `detection:` field
+> below remains a plan item (the declarative DSL landed in Phase 5b and uses
+> this catalog via `issue_def_id`).
 
 ```toml
 [[def]]

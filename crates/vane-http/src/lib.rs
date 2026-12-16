@@ -15,6 +15,8 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use vane_core::active::RawProbeOutcome;
 use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
 use vane_core::SessionConfig;
 use vane_core::{RedirectPolicy, ScanConfig};
@@ -473,6 +475,102 @@ impl HttpStack {
         }
     }
 
+    /// Send raw request bytes over a fresh TCP connection to `url` and read
+    /// HTTP responses until one completes (plus a short idle grace for extra
+    /// pipelined/smuggled responses), EOF, or `timeout`. Used by smuggling /
+    /// desync checks that must control framing bytes directly; the same global
+    /// rate limit and per-host slot as `send` are acquired for the exchange.
+    pub async fn send_raw(
+        &self,
+        url: &url::Url,
+        payload: &[u8],
+        read_timeout: Duration,
+    ) -> Result<RawProbeOutcome, SendError> {
+        self.supports(url)?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| SendError::Transport("URL has no host".into()))?
+            .to_string();
+        let port = url.port_or_known_default().unwrap_or(80);
+        self.politeness_wait(&host).await;
+        let outcome = self
+            .send_raw_inner(&host, port, payload, read_timeout)
+            .await;
+        self.release_host(&host);
+        outcome
+    }
+
+    async fn send_raw_inner(
+        &self,
+        host: &str,
+        port: u16,
+        payload: &[u8],
+        read_timeout: Duration,
+    ) -> Result<RawProbeOutcome, SendError> {
+        let stream =
+            tokio::time::timeout(read_timeout, tokio::net::TcpStream::connect((host, port)))
+                .await
+                .map_err(|_| SendError::Timeout(read_timeout))?
+                .map_err(|e| SendError::Transport(e.to_string()))?;
+        let mut stream = stream;
+        tokio::time::timeout(read_timeout, stream.write_all(payload))
+            .await
+            .map_err(|_| SendError::Timeout(read_timeout))?
+            .map_err(|e| SendError::Transport(e.to_string()))?;
+        let sent_at = Instant::now();
+        let deadline = sent_at + read_timeout;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut first_byte_elapsed = None;
+        let mut deadline_hit = false;
+        loop {
+            let statuses = parse_raw_statuses(&buf);
+            let now = Instant::now();
+            if now >= deadline {
+                deadline_hit = statuses.is_empty();
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let waiting_for_more = !statuses.is_empty();
+            let wait = if waiting_for_more {
+                remaining.min(Duration::from_millis(100))
+            } else {
+                remaining
+            };
+            if wait.is_zero() {
+                deadline_hit = statuses.is_empty();
+                break;
+            }
+            match tokio::time::timeout(wait, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    if first_byte_elapsed.is_none() {
+                        first_byte_elapsed = Some(sent_at.elapsed());
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if !waiting_for_more {
+                        deadline_hit = true;
+                    }
+                    break;
+                }
+            }
+        }
+        let statuses = parse_raw_statuses(&buf);
+        Ok(RawProbeOutcome {
+            timed_out: deadline_hit && statuses.is_empty(),
+            statuses,
+            raw: buf,
+            first_byte_elapsed,
+            elapsed: sent_at.elapsed(),
+        })
+    }
+
     /// Snapshot of recorded traffic (evidence for findings and reports).
     pub fn traffic(&self) -> Vec<LoggedExchange> {
         self.log.lock().unwrap().entries.clone()
@@ -605,6 +703,109 @@ fn serialize_response(
     Bytes::from(out)
 }
 
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn chunked_end(data: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    loop {
+        let line_end_rel = find_bytes(&data[pos..], b"\r\n")?;
+        let line_end = pos + line_end_rel;
+        let line = std::str::from_utf8(&data[pos..line_end]).ok()?;
+        let size_text = line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_text, 16).ok()?;
+        pos = line_end + 2;
+        if size == 0 {
+            if data[pos..].starts_with(b"\r\n") {
+                return Some(pos + 2);
+            }
+            let trailer_end = find_bytes(&data[pos..], b"\r\n\r\n")?;
+            return Some(pos + trailer_end + 4);
+        }
+        let end = pos.checked_add(size)?.checked_add(2)?;
+        if end > data.len() {
+            return None;
+        }
+        pos = end;
+    }
+}
+
+/// Parse complete HTTP/1.x responses from the front of `buf` in order. Stops
+/// at the first incomplete or malformed response; returns the status codes of
+/// the complete ones. Close-delimited responses (no Content-Length / chunked)
+/// count as complete once their headers arrive.
+fn parse_raw_statuses(buf: &[u8]) -> Vec<u16> {
+    let mut statuses = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some(head_rel) = find_bytes(&buf[pos..], b"\r\n\r\n") else {
+            break;
+        };
+        let head_end = pos + head_rel + 4;
+        let head = &buf[pos..pos + head_rel];
+        let first_line_end = head
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap_or(head.len());
+        let first_line = String::from_utf8_lossy(&head[..first_line_end]);
+        let mut parts = first_line.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        let Some(code) = parts.next().and_then(|s| s.parse::<u16>().ok()) else {
+            break;
+        };
+        if !version.starts_with("HTTP/1.") {
+            break;
+        }
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        for line in head.split(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(line);
+            let line = line.trim_end_matches('\r');
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim().to_ascii_lowercase();
+                if name == "content-length" {
+                    content_length = value.trim().parse().ok();
+                }
+                if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+                    chunked = true;
+                }
+            }
+        }
+        let no_body = (100..200).contains(&code) || code == 204 || code == 304;
+        if no_body {
+            statuses.push(code);
+            pos = head_end;
+            continue;
+        }
+        if chunked {
+            match chunked_end(&buf[head_end..]) {
+                Some(len) => {
+                    pos = head_end + len;
+                    statuses.push(code);
+                }
+                None => break,
+            }
+        } else if let Some(len) = content_length {
+            let end = head_end.saturating_add(len);
+            if end > buf.len() {
+                break;
+            }
+            pos = end;
+            statuses.push(code);
+        } else {
+            statuses.push(code);
+            break;
+        }
+    }
+    statuses
+}
+
 /// Adapter: HttpStack as the scoped audit I/O gate for active checks.
 pub struct StackAuditHttp<'a> {
     stack: &'a HttpStack,
@@ -628,6 +829,23 @@ impl vane_core::active::AuditHttp for StackAuditHttp<'_> {
         Box::pin(async move {
             stack
                 .send(request, &policy)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })
+    }
+
+    fn send_raw<'b>(
+        &'b self,
+        url: url::Url,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = anyhow::Result<vane_core::active::RawProbeOutcome>> + Send + 'b>,
+    > {
+        let stack = self.stack;
+        Box::pin(async move {
+            stack
+                .send_raw(&url, &payload, timeout)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))
         })
@@ -945,5 +1163,90 @@ mod tests {
         assert!(!info.authenticated);
         assert_eq!(info.login_status, Some(401));
         assert!(!stack.cookie_names().contains(&"sid".to_string()));
+    }
+    #[test]
+    fn raw_status_parser_handles_content_length_chunked_and_partial() {
+        let first = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let chunked =
+            b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let second = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        let mut buf = Vec::new();
+        buf.extend_from_slice(first);
+        assert_eq!(parse_raw_statuses(&buf), vec![200]);
+        buf.extend_from_slice(chunked);
+        assert_eq!(parse_raw_statuses(&buf), vec![200, 201]);
+        buf.extend_from_slice(second);
+        assert_eq!(parse_raw_statuses(&buf), vec![200, 201, 404]);
+        // Incomplete body is not counted.
+        let partial = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
+        assert!(parse_raw_statuses(partial).is_empty());
+        // A chunked body truncated mid-chunk is not counted.
+        let partial_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
+        assert!(parse_raw_statuses(partial_chunk).is_empty());
+    }
+
+    #[tokio::test]
+    async fn raw_probe_reads_one_and_multiple_responses_and_times_out() {
+        // Server 1: sends a complete response, then a second response shortly
+        // after (as a desynced server would); raw probe should capture both.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let cfg = cfg_no_throttle();
+        let stack = HttpStack::new(&cfg);
+        let url: url::Url = format!("http://{}:{}/", addr.ip(), addr.port())
+            .parse()
+            .unwrap();
+        let outcome = stack
+            .send_raw(
+                &url,
+                b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.statuses, vec![200, 404]);
+        assert!(outcome.first_byte_elapsed.is_some());
+        assert!(!outcome.timed_out);
+        assert!(outcome.raw.windows(9).any(|w| w == b"Not Found"));
+
+        // Server 2: accepts and reads, then stalls past the probe timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let url: url::Url = format!("http://{}:{}/", addr.ip(), addr.port())
+            .parse()
+            .unwrap();
+        let outcome = stack
+            .send_raw(
+                &url,
+                b"POST / HTTP/1.1\r\nHost: x\r\n\r\n",
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.timed_out);
+        assert!(outcome.statuses.is_empty());
+        assert!(outcome.first_byte_elapsed.is_none());
+        assert!(outcome.elapsed >= Duration::from_millis(70));
     }
 }

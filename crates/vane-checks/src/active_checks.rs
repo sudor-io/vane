@@ -18,6 +18,7 @@ pub fn all_active_checks() -> Vec<Box<dyn ActiveCheck>> {
     ];
     checks.extend(crate::injection::injection_checks());
     checks.extend(crate::blind_checks::all_blind_checks());
+    checks.extend(crate::smuggling::smuggling_checks());
     checks
 }
 

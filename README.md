@@ -4,22 +4,24 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 4i complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 4j complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
-JNDI/OGNL/SpEL gadget-chain confirmation, per-language code injection,
-stored/second-order XSS, nested insertion points with location swapping,
-SQLite persistence with delta scans, checkpointed scan resume, SARIF/CI mode
-with a Docker image, the declarative YAML check DSL, the MCP server control
-plane, the named preset registry, and the fuzzer subcommand work end-to-end
-(182 tests green, clippy clean, release build ok). See
+JNDI/OGNL/SpEL gadget-chain confirmation, HTTP smuggling/client-side desync
+A5 checks, per-language code injection, stored/second-order XSS, nested
+insertion points with location swapping, SQLite persistence with delta scans,
+checkpointed scan resume, SARIF/CI mode with a Docker image, the declarative
+YAML check DSL, the MCP server control plane, the named preset registry, and
+the fuzzer subcommand work end-to-end (190 tests green, clippy clean, release
+build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
 [docs/07-sessions.md](docs/07-sessions.md) for authenticated scanning,
 [docs/11-mcp.md](docs/11-mcp.md) for the MCP server,
 [docs/12-presets.md](docs/12-presets.md) for named presets,
-[docs/13-fuzz.md](docs/13-fuzz.md) for the fuzzer, and
-[docs/14-gadgets.md](docs/14-gadgets.md) for JNDI/OGNL/SpEL gadget checks.
+[docs/13-fuzz.md](docs/13-fuzz.md) for the fuzzer,
+[docs/14-gadgets.md](docs/14-gadgets.md) for JNDI/OGNL/SpEL gadget checks,
+and [docs/15-smuggling.md](docs/15-smuggling.md) for HTTP smuggling/desync.
 
 ## What it does today
 
@@ -99,6 +101,13 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
   Nuclei-inspired AND-combined matchers (status, exact body size, body
   contains/any/not, regex, header). Results print as an aligned table with
   match markers or as JSON (`--json`).
+- **Detects HTTP smuggling and client-side desync (A5)**: Host-scope checks run
+  once per scheme/host/port at the intrusive tier using a scoped raw-probe
+  primitive (still rate-limited through the HTTP stack). `smuggling.clte` and
+  `smuggling.tecl` compare ambiguous CL/TE timing against a successful control
+  request; `desync.client` reports a single POST whose `Content-Length` body is
+  answered as a second request on the same connection. Findings are `Firm`
+  with raw request/response evidence.
 
 ## Quickstart
 
@@ -192,6 +201,11 @@ python3 examples/fuzz-demo/target.py 18094 &
 python3 examples/gadget-demo/target.py 18095 &
 ./target/release/vane scan http://127.0.0.1:18095/ \
   --preset examples/gadget-demo/preset.toml --out /tmp/gadget-report
+
+# smuggling demo: CL.TE / TE.CL stalls + client-side desync (intrusive A5)
+python3 examples/smuggling-demo/target.py 18096 &
+./target/release/vane scan http://127.0.0.1:18096/ \
+  --preset examples/smuggling-demo/preset.toml --out /tmp/smuggling-report
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -206,10 +220,10 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | Crate | Role |
 |---|---|
 | `vane-core` | Domain model: Request/Response byte algebra, insertion points, `Phase` gating, findings, failure budgets, active-check contracts |
-| `vane-http` | Throttled hyper stack: per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth |
+| `vane-http` | Throttled hyper stack: per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth, scoped raw probe primitive for framing checks |
 | `vane-crawl` | Frontier + link extraction |
 | `vane-oast` | Self-hosted DNS/HTTP catch-alls, payload minting, poller, correlator |
-| `vane-checks` | Passive + active + blind check corpus, reflection engine, issue catalog |
+| `vane-checks` | Passive + active + blind + A5 smuggling/desync check corpus, reflection engine, issue catalog |
 | `vane-audit` | The runner: crawl → passive → active fan-out → late OAST correlation → consolidation |
 | `vane-report` | HTML/JSON/SARIF 2.1.0 renderers |
 | `vane-fuzz` | Fuzzer engine: positions from insertion points, four attack types, payload sets/processors, Nuclei-inspired matchers, table/JSON results |
@@ -242,6 +256,7 @@ medium/intrusive plus `ci`/`deep` config diffs).
 | [docs/12-presets.md](docs/12-presets.md) | **As-built** named preset registry (Phase 5d): metadata schema, built-ins, resolution, CLI/MCP integration, adding presets |
 | [docs/13-fuzz.md](docs/13-fuzz.md) | **As-built** fuzzer engine & CLI (`vane-fuzz`, `vane fuzz`, Phase 4h): positions, attack types, payload sets/processors, matchers, table/JSON output |
 | [docs/14-gadgets.md](docs/14-gadgets.md) | **As-built** JNDI/OGNL/SpEL gadget-chain checks (Phase 4i): expanded Log4Shell/JNDI expressions, OGNL and SpEL OAST templates, evidence, gating, demo |
+| [docs/15-smuggling.md](docs/15-smuggling.md) | **As-built** HTTP smuggling & client-side desync (Phase 4j): raw probe primitive, Host-scope runner support, CL.TE/TE.CL timing + control, desync two-response detection, gating, demo |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

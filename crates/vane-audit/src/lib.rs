@@ -398,6 +398,13 @@ async fn run_scan_inner(
         let audit_http = vane_http::StackAuditHttp::new(&stack, probe_policy);
         let ip_cfg = config.insertion_points.clone();
         let fb_cfg = &config.failure_budget;
+        let no_ips: [vane_core::InsertionPoint; 0] = [];
+        let host_checks: Vec<&dyn vane_core::active::ActiveCheck> = active_selected
+            .iter()
+            .copied()
+            .filter(|c| c.scope() == vane_core::task::CheckScope::Host)
+            .collect();
+        let mut hosts_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for page in &result.sitemap.pages {
             if cancel.is_cancelled() {
                 on_progress("cancelled".into());
@@ -405,6 +412,37 @@ async fn run_scan_inner(
             }
             if page.exchange.response.is_none() {
                 continue;
+            }
+            let host_key = format!(
+                "{}://{}:{}",
+                page.exchange.request.url.scheme(),
+                page.exchange.request.url.host_str().unwrap_or(""),
+                page.exchange
+                    .request
+                    .url
+                    .port_or_known_default()
+                    .unwrap_or(0)
+            );
+            if hosts_seen.insert(host_key) {
+                for check in &host_checks {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let ctx = vane_core::active::ActiveCheckContext {
+                        exchange: &page.exchange,
+                        insertion_point: None,
+                        insertion_points: &no_ips,
+                        catalog: &catalog,
+                        http: &audit_http,
+                        oast: oast_handle,
+                        stored: stored_ref,
+                    };
+                    let raised = check.run(&ctx).await;
+                    let entry = per_phase.entry(check.phase()).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += raised.len();
+                    findings.extend(raised);
+                }
             }
             let ips = vane_core::derive_insertion_points(&page.exchange.request, &ip_cfg);
             let budget = std::cell::RefCell::new(vane_core::task::FailureBudget::new(
@@ -462,8 +500,8 @@ async fn run_scan_inner(
                         }
                     }
                     vane_core::task::CheckScope::Host => {
-                        // Host-scope checks (config/TLS probes) are roadmap;
-                        // OAST is per-request today.
+                        // Handled once per host above (first observed page for
+                        // each scheme/host/port authority).
                     }
                 }
             }

@@ -102,4 +102,5 @@ confirmations: Expression language injection on `/ognl` and `/spel` (issue
   intentionally not bundled in the default corpus.
 - No SSTI OAST gadget templates yet (arithmetic `ssti.expression` remains the
   A2 proof for template engines).
-- HTTP smuggling/desync (A5) remains the other Phase 4 remaining item.
+- HTTP smuggling/desync (A5) shipped in Phase 4j; see
+  [`15-smuggling.md`](15-smuggling.md).

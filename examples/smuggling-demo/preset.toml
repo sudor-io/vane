@@ -1,0 +1,12 @@
+# Smuggling demo: intrusive tier enables A5 probes; local throughput uncapped.
+[selection]
+passive = true
+light_active = true
+medium_active = true
+intrusive_active = true
+
+[oast]
+enabled = false
+
+[execution]
+max_requests_per_second = 200
