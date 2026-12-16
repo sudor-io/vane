@@ -1,0 +1,3 @@
+# Fuzz demo: fast local throughput; other config fields use light defaults.
+[execution]
+max_requests_per_second = 200

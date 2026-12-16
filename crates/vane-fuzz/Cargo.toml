@@ -1,0 +1,21 @@
+[package]
+name = "vane-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Reusable fuzzing engine for the vane VA engine (positions, attacks, matchers)"
+
+[dependencies]
+vane-core = { workspace = true }
+vane-http = { path = "../vane-http" }
+anyhow = { workspace = true }
+bytes = { workspace = true }
+regex = "1"
+serde = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true }
+url = { workspace = true }

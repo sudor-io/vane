@@ -29,6 +29,7 @@ va-engine/
 │   ├── vane-checks/        # check implementations (per category modules)
 │   ├── vane-oast/          # payload minting, DNS/HTTP catch-alls, poller, correlator
 │   ├── vane-report/        # HTML/JSON/SARIF renderers
+│   ├── vane-fuzz/          # fuzzer engine: positions, attacks, processors, matchers
 │   ├── vane-dsl/           # declarative check schema + interpreter (P2)
 │   ├── vane-store/         # SQLite persistence, blob store, checkpoints (P1)
 │   ├── vane-mcp/           # MCP stdio server adapter over the engine (P2)
@@ -46,7 +47,8 @@ vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
    │           │                        ▲
    │           └─► vane-crawl ─► vane-http ─┘
    ├─► vane-report / vane-store / vane-dsl
-   └─► vane-mcp ─► vane-audit / vane-dsl / vane-oast
+   ├─► vane-mcp ─► vane-audit / vane-dsl / vane-oast
+   └─► vane-fuzz ─► vane-core / vane-http
 ```
 
 **As-built status (Phase 5c):** `vane-mcp` is a thin rmcp 3.x server adapter
@@ -54,6 +56,11 @@ over the engine library (stdio only; see [`11-mcp.md`](11-mcp.md)). It owns task
 lifecycle state and a session-shared OAST listener; scans run on dedicated
 current-thread runtimes because the runner future carries an optional
 `&Store` and is not `Send`.
+
+**As-built status (Phase 4h):** `vane-fuzz` is the reusable single-send-path
+fuzzer engine (positions from insertion-point derivation, four Intruder-style
+attacks, payload processors, Nuclei-inspired matchers) behind `vane fuzz` — see
+[`13-fuzz.md`](13-fuzz.md).
 
 ## 2. Core data model (`vane-core`)
 

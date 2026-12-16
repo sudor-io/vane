@@ -254,11 +254,61 @@ page(s) … crawl skipped` and `loaded 4 finding(s) … passive skipped`, report
 both reflected-XSS findings, and finishes as `run #1 … [resumed]`, first
 recorded run. 126 tests green, fmt+clippy clean, release build ok.
 
+### Phase 4h — Fuzzer (`vane-fuzz`, `vane fuzz`) — ✅ DONE
+
+- [x] New `vane-fuzz` crate: reusable engine API `discover_positions(&Request,
+      &ScanConfig)` (delegates to `derive_insertion_points`),
+      `PositionFilter` (`NAME`/`KIND:NAME` selectors, kind filters, all),
+      `describe_positions`, payload processors, `MatchRules`/compiled matcher,
+      and `fuzz(Request, ScanConfig, FuzzOptions, CancellationToken) ->
+      FuzzOutput`; every request flows through the scoped `HttpStack` with the
+      preset's rate/per-host limits, redirect policy, timeout, session
+      login/re-auth, and traffic log
+- [x] Four attack types with pure validated planning before any request:
+      `sniper` (one position × every payload), `battering-ram` (same payload
+      into all positions), `pitchfork` (per-position sets in lockstep, stops at
+      shortest), `cluster-bomb` (Cartesian product); a single payload set is
+      reused for every position in multi-position attacks, appended sets
+      flattening for sniper/ram; `max_cases` cap; overlapping multi-position
+      ranges rejected
+- [x] Request composition with one multi-edit splice per request: unselected
+      parameters preserved, JSON `param_json` payloads re-quoted/escaped,
+      swapped points keep prefixes, `create_form_body` points inject
+      `Content-Type: application/x-www-form-urlencoded`; per-row transport
+      errors; results ordered in plan order; concurrency bounded by
+      `execution.parallelism` via `JoinSet` + semaphore; Ctrl-C/cancel stops
+      scheduling new cases and returns completed results
+- [x] Payload processors (ordered): `url-encode`, `base64`, `hex`, `uppercase`,
+      `lowercase`, `prefix=TEXT`, `suffix=TEXT`, `replace=FROM=>TO`
+- [x] Nuclei-inspired matchers (AND across configured categories): exact
+      `status` codes, exact `body_size`, `body_contains` (ALL),
+      `body_contains_any`, `body_not_contains`, `body_regex` (ANY; compiled
+      before send), `header_contains` (per header ≥1 substring); empty rules
+      match all completed responses
+- [x] CLI `vane fuzz <request-file> [--url] [--preset <id|path>]`:
+      `--list-positions [--json]`, `--position`/`--kind`/`--all-positions`,
+      `--attack`, `-p/--payload` + `--payload-file` sets, `--processor`,
+      match flags, `--max-cases`, `--follow-redirects` (default no-follow),
+      aligned results table with match markers/summary or `--json` full
+      `FuzzOutput`, Ctrl-C cancellation
+- [x] 11 `vane-fuzz` unit tests, `crates/vane-fuzz/tests/e2e_fuzz.rs` (sniper
+      matchers/param preservation, battering-ram/pitchfork/cluster-bomb real
+      composition, header/regex/size/body matchers),
+      `crates/vane-cli/tests/fuzz_cli.rs` (list positions, payload file,
+      processors, table/JSON, redirects, validation errors), and
+      `examples/fuzz-demo/`
+
+**Exit demo (verified):** `examples/fuzz-demo/` lists `param_url:q`,
+`header:User-Agent`, and `url_path_filename:(filename)`, then fuzzes three
+payloads with a status-500 + `VANE_SQL_ERROR` body matcher: `'` returns 500 and
+is marked `*`, `hello` and `admin` return 200 unmatched, and the summary prints
+`fuzz: 1/3 matched (attack=sniper, positions=1)`. 178 tests green, fmt+clippy
+clean, release build ok.
+
 ### Remaining
 
 - [ ] JNDI/OGNL/SpEL gadget chains beyond evaluation proof
 - [ ] HTTP smuggling/desync probes (A5)
-- [ ] Fuzzer subcommand (`va fuzz`, positions from insertion points, Nuclei-style matchers)
 
 ## Phase 5 — v1.0 (product surface)
 

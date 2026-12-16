@@ -6,11 +6,13 @@
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use std::collections::BTreeMap;
 use std::time::Instant;
 use vane_core::config::ScanConfig;
 use vane_core::http::{Request, Response};
-use vane_core::{Catalog, Phase, RedirectPolicy, Severity};
+use vane_core::{Catalog, InsertionKind, Phase, RedirectPolicy, Severity};
+use vane_fuzz::{AttackType, FuzzOptions, MatchRules, PayloadProcessor, PositionFilter};
 use vane_http::{HttpStack, SendPolicy};
 
 #[derive(Parser)]
@@ -22,6 +24,73 @@ use vane_http::{HttpStack, SendPolicy};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct FuzzArgs {
+    /// Path to a raw HTTP request file (Burp Repeater/Intruder-style input).
+    file: String,
+    /// Override destination URL (scheme://host[:port]).
+    #[arg(long)]
+    url: Option<String>,
+    /// Built-in preset id or TOML path (HTTP policy + insertion derivation).
+    #[arg(long)]
+    preset: Option<String>,
+    /// List derived insertion points and exit (no payloads needed).
+    #[arg(long)]
+    list_positions: bool,
+    /// Position selector: NAME or KIND:NAME (repeatable, case-insensitive).
+    #[arg(long = "position", value_name = "SELECTOR")]
+    positions: Vec<String>,
+    /// Restrict to insertion-point kinds (repeatable, AND with selectors).
+    #[arg(long = "kind", value_name = "KIND")]
+    kinds: Vec<String>,
+    /// Select every derived insertion point (cannot combine with --position/--kind).
+    #[arg(long)]
+    all_positions: bool,
+    /// Attack type: sniper | battering-ram | pitchfork | cluster-bomb.
+    #[arg(long, default_value = "sniper")]
+    attack: String,
+    /// Inline payload value (repeatable; forms one payload set).
+    #[arg(short = 'p', long = "payload", value_name = "VALUE")]
+    payloads: Vec<String>,
+    /// File with one payload per line, blank lines skipped (repeatable; one set per file).
+    #[arg(long = "payload-file", value_name = "PATH")]
+    payload_files: Vec<String>,
+    /// Payload processor, applied in order (repeatable): url-encode, base64,
+    /// hex, uppercase, lowercase, prefix=TEXT, suffix=TEXT, replace=FROM=>TO.
+    #[arg(long = "processor", value_name = "SPEC")]
+    processors: Vec<String>,
+    /// Match exact response status (repeatable).
+    #[arg(long = "match-status", value_name = "CODE")]
+    match_status: Vec<u16>,
+    /// Require body to contain this substring (repeatable; ALL must match).
+    #[arg(long = "match-body", value_name = "TEXT")]
+    match_body: Vec<String>,
+    /// Require body to contain at least one of these substrings (repeatable).
+    #[arg(long = "match-body-any", value_name = "TEXT")]
+    match_body_any: Vec<String>,
+    /// Require body to not contain this substring (repeatable).
+    #[arg(long = "match-body-not", value_name = "TEXT")]
+    match_body_not: Vec<String>,
+    /// Require body to match this Rust regex (repeatable; ANY may match).
+    #[arg(long = "match-regex", value_name = "REGEX")]
+    match_regex: Vec<String>,
+    /// Require header contains substring: Name:substring (repeatable).
+    #[arg(long = "match-header", value_name = "NAME:VALUE")]
+    match_header: Vec<String>,
+    /// Match exact response body size in bytes (repeatable).
+    #[arg(long = "match-size", value_name = "BYTES")]
+    match_size: Vec<usize>,
+    /// Follow redirects instead of showing the first response.
+    #[arg(long)]
+    follow_redirects: bool,
+    /// Maximum planned requests (safety cap, default 10000).
+    #[arg(long, default_value_t = 10_000)]
+    max_cases: usize,
+    /// Emit machine-readable JSON instead of the table (also works with --list-positions).
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -76,6 +145,8 @@ enum Commands {
         #[arg(long = "checks", value_name = "PATH")]
         checks: Vec<String>,
     },
+    /// Fuzz decoded insertion points with payload sets, attacks, and matchers.
+    Fuzz(Box<FuzzArgs>),
     /// Run the Model Context Protocol server over stdio (agent control plane).
     Mcp {
         /// Default built-in preset id or TOML path when a tool call does not
@@ -200,6 +271,261 @@ fn print_presets_table(presets: &[vane_core::Preset]) {
         let cells: Vec<&str> = row.iter().map(String::as_str).collect();
         print_row(&cells);
     }
+}
+
+fn print_positions_table(positions: &[vane_fuzz::PositionInfo]) {
+    if positions.is_empty() {
+        println!("no insertion points derived");
+        return;
+    }
+    let header = ["#", "KIND", "NAME"];
+    let rows: Vec<[String; 3]> = positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| [(i + 1).to_string(), p.kind.clone(), p.name.clone()])
+        .collect();
+    let mut widths = [0usize; 3];
+    for (i, cell) in header.iter().enumerate() {
+        widths[i] = cell.len();
+    }
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    let print_row = |cells: &[&str]| {
+        let line: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{:<width$}", c, width = widths[i]))
+            .collect();
+        println!("{}", line.join("  ").trim_end());
+    };
+    print_row(&header);
+    let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    println!("{}", sep.join("  "));
+    for row in &rows {
+        let cells: Vec<&str> = row.iter().map(String::as_str).collect();
+        print_row(&cells);
+    }
+}
+
+fn escape_table_cell(value: &str) -> String {
+    value
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+}
+
+fn print_fuzz_table(output: &vane_fuzz::FuzzOutput) {
+    let header = [
+        "#", "POSITION", "PAYLOAD", "STATUS", "SIZE", "TIME(ms)", "MATCH", "ERROR",
+    ];
+    let rows: Vec<[String; 8]> = output
+        .results
+        .iter()
+        .map(|r| {
+            let positions = r
+                .assignments
+                .iter()
+                .map(|a| format!("{}:{}", a.kind, a.position))
+                .collect::<Vec<_>>()
+                .join(",");
+            let payloads = r
+                .assignments
+                .iter()
+                .map(|a| escape_table_cell(&a.payload))
+                .collect::<Vec<_>>()
+                .join(",");
+            [
+                r.index.to_string(),
+                positions,
+                payloads,
+                r.status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "ERR".to_string()),
+                r.body_len
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                r.elapsed_ms
+                    .map(|ms| format!("{ms:.1}"))
+                    .unwrap_or_else(|| "-".to_string()),
+                if r.matched { "*" } else { "-" }.to_string(),
+                r.error.clone().unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    let mut widths = [0usize; 8];
+    for (i, cell) in header.iter().enumerate() {
+        widths[i] = cell.len();
+    }
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    let print_row = |cells: &[&str]| {
+        let line: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{:<width$}", c, width = widths[i]))
+            .collect();
+        println!("{}", line.join("  ").trim_end());
+    };
+    print_row(&header);
+    let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    println!("{}", sep.join("  "));
+    for row in &rows {
+        let cells: Vec<&str> = row.iter().map(String::as_str).collect();
+        print_row(&cells);
+    }
+    println!(
+        "fuzz: {}/{} matched (attack={}, positions={})",
+        output.matched_count,
+        output.request_count,
+        output.attack.as_str(),
+        output.positions.len()
+    );
+}
+
+async fn run_fuzz(args: FuzzArgs) -> Result<()> {
+    let raw =
+        std::fs::read_to_string(&args.file).with_context(|| format!("reading {}", args.file))?;
+    let base = parse_raw_request(&raw, args.url.as_deref())?;
+    let mut cfg = vane_core::preset::resolve_preset(args.preset.as_deref())?.config;
+    if !args.follow_redirects {
+        cfg.execution.redirect = RedirectPolicy::Never;
+    }
+
+    let points = vane_fuzz::discover_positions(&base, &cfg);
+    if args.list_positions {
+        let infos = vane_fuzz::describe_positions(&points);
+        if args.json {
+            let output = serde_json::json!({"count": infos.len(), "positions": infos});
+            println!("{}", serde_json::to_string_pretty(&output).unwrap());
+        } else {
+            print_positions_table(&infos);
+        }
+        return Ok(());
+    }
+
+    if args.all_positions && (!args.positions.is_empty() || !args.kinds.is_empty()) {
+        anyhow::bail!("--all-positions cannot be combined with --position/--kind");
+    }
+    let kinds: Vec<InsertionKind> = args
+        .kinds
+        .iter()
+        .map(|raw| {
+            InsertionKind::from_config_name(raw.trim()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown insertion kind '{raw}' (for example param_url, param_body, param_json, header, entire_body, url_path_filename)"
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let selected = PositionFilter {
+        selectors: args.positions,
+        kinds,
+        all: args.all_positions,
+    }
+    .apply(&points)?;
+    let attack = AttackType::parse(&args.attack).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid attack '{}' (expected sniper|battering-ram|pitchfork|cluster-bomb)",
+            args.attack
+        )
+    })?;
+
+    let mut payload_sets: Vec<Vec<String>> = Vec::new();
+    if !args.payloads.is_empty() {
+        payload_sets.push(args.payloads.clone());
+    }
+    for path in &args.payload_files {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading payload file '{path}'"))?;
+        let payloads: Vec<String> = text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        if payloads.is_empty() {
+            anyhow::bail!("payload file '{path}' contains no payloads");
+        }
+        payload_sets.push(payloads);
+    }
+    if payload_sets.is_empty() {
+        anyhow::bail!("no payloads provided; use --payload <VALUE> and/or --payload-file <PATH>");
+    }
+
+    let mut header_contains: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for spec in &args.match_header {
+        let (name, value) = spec.split_once(':').ok_or_else(|| {
+            anyhow::anyhow!("invalid --match-header '{spec}' (expected Name:substring)")
+        })?;
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("invalid --match-header '{spec}': empty header name");
+        }
+        header_contains
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push(value.trim().to_string());
+    }
+    let processors: Vec<PayloadProcessor> = args
+        .processors
+        .iter()
+        .map(|spec| PayloadProcessor::parse(spec))
+        .collect::<Result<Vec<_>>>()?;
+    let matchers = MatchRules {
+        status: args.match_status,
+        body_size: args.match_size,
+        body_contains: args.match_body,
+        body_contains_any: args.match_body_any,
+        body_not_contains: args.match_body_not,
+        body_regex: args.match_regex,
+        header_contains,
+    };
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_signal = cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("· interrupt received; stopping pending fuzz cases");
+            cancel_signal.cancel();
+        }
+    });
+    let outcome = vane_fuzz::fuzz(
+        base,
+        cfg,
+        FuzzOptions {
+            positions: selected,
+            attack,
+            payload_sets,
+            processors,
+            matchers,
+            max_cases: Some(args.max_cases),
+        },
+        cancel,
+    )
+    .await;
+    signal_task.abort();
+    let output = outcome?;
+
+    if let Some(session) = &output.session {
+        eprintln!("· session: {}", session.message);
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print_fuzz_table(&output);
+    }
+    if output.cancelled {
+        eprintln!(
+            "· fuzz cancelled; showing {} completed result(s)",
+            output.request_count
+        );
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -496,6 +822,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Fuzz(args) => run_fuzz(*args).await,
         Commands::Mcp { preset } => {
             let server = vane_mcp::VaneMcp::from_preset(preset.as_deref())?;
             eprintln!("· vane MCP server on stdio");

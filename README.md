@@ -4,19 +4,21 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5d complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 4h complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 per-language code injection, stored/second-order XSS, nested insertion points
 with location swapping, SQLite persistence with delta scans, checkpointed
 scan resume, SARIF/CI mode with a Docker image, the declarative YAML check
-DSL, the MCP server control plane, and the named preset registry work
-end-to-end (161 tests green, clippy clean, release build ok). See
+DSL, the MCP server control plane, the named preset registry, and the fuzzer
+subcommand work end-to-end (178 tests green, clippy clean, release build ok).
+See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
 [docs/07-sessions.md](docs/07-sessions.md) for authenticated scanning,
-[docs/11-mcp.md](docs/11-mcp.md) for the MCP server, and
-[docs/12-presets.md](docs/12-presets.md) for named presets.
+[docs/11-mcp.md](docs/11-mcp.md) for the MCP server,
+[docs/12-presets.md](docs/12-presets.md) for named presets, and
+[docs/13-fuzz.md](docs/13-fuzz.md) for the fuzzer.
 
 ## What it does today
 
@@ -85,6 +87,15 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
   lists them; every `--preset` / `vane phases` / MCP `preset` argument accepts
   a built-in id or falls back to a custom TOML path, and MCP exposes
   `list_presets`.
+- **Fuzzes positions with matchers**: `vane fuzz <request-file>` reuses
+  insertion-point derivation (`--list-positions`, `--position NAME|KIND:NAME`,
+  `--kind`) and the scoped HTTP stack for Burp-Intruder-style `sniper`,
+  `battering-ram`, `pitchfork`, and `cluster-bomb` attacks over inline or
+  file-backed payload sets, ordered payload processors (`url-encode`, `base64`,
+  `hex`, `uppercase`, `lowercase`, `prefix`, `suffix`, `replace`), and
+  Nuclei-inspired AND-combined matchers (status, exact body size, body
+  contains/any/not, regex, header). Results print as an aligned table with
+  match markers or as JSON (`--json`).
 
 ## Quickstart
 
@@ -164,6 +175,15 @@ python3 examples/preset-demo/target.py 18093 &
 ./target/release/vane presets
 ./target/release/vane scan http://127.0.0.1:18093/ \
   --preset ci --out /tmp/preset-ci-report
+
+# fuzz demo: list positions, fuzz `q` with a payload file and matchers
+python3 examples/fuzz-demo/target.py 18094 &
+./target/release/vane fuzz examples/fuzz-demo/request.txt \
+  --url http://127.0.0.1:18094/ --list-positions
+./target/release/vane fuzz examples/fuzz-demo/request.txt \
+  --url http://127.0.0.1:18094/ --preset examples/fuzz-demo/preset.toml \
+  --position q --payload-file examples/fuzz-demo/payloads.txt \
+  --match-status 500 --match-body VANE_SQL_ERROR
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -184,10 +204,11 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | `vane-checks` | Passive + active + blind check corpus, reflection engine, issue catalog |
 | `vane-audit` | The runner: crawl → passive → active fan-out → late OAST correlation → consolidation |
 | `vane-report` | HTML/JSON/SARIF 2.1.0 renderers |
+| `vane-fuzz` | Fuzzer engine: positions from insertion points, four attack types, payload sets/processors, Nuclei-inspired matchers, table/JSON results |
 | `vane-dsl` | Declarative YAML check schema + interpreter (response/header/status/regex/marker matchers, `{marker}`/`{oast}` placeholders, phase gating) |
 | `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, crawl-page archive, phase checkpoints, resume primitives, delta computation |
 | `vane-mcp` | MCP stdio server adapter (`rmcp` 3.x): task lifecycle, finding queries, DSL validation/execution, shared OAST payloads/interactions |
-| `vane-cli` | `vane send`, `vane presets`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks]`, `vane mcp [--preset]`; presets accept built-in ids or TOML paths |
+| `vane-cli` | `vane send`, `vane presets`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks]`, `vane fuzz`, `vane mcp [--preset]`; presets accept built-in ids or TOML paths |
 
 Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
 numeric ids, our own text), `presets/registry.toml` (named preset metadata),
@@ -211,6 +232,7 @@ medium/intrusive plus `ci`/`deep` config diffs).
 | [docs/10-dsl.md](docs/10-dsl.md) | **As-built** declarative check DSL (Phase 5b): YAML schema, placeholders, matchers, OAST, CLI `--checks` |
 | [docs/11-mcp.md](docs/11-mcp.md) | **As-built** MCP server adapter (Phase 5c): stdio transport, tool surface, task lifecycle, finding queries, DSL, OAST control plane |
 | [docs/12-presets.md](docs/12-presets.md) | **As-built** named preset registry (Phase 5d): metadata schema, built-ins, resolution, CLI/MCP integration, adding presets |
+| [docs/13-fuzz.md](docs/13-fuzz.md) | **As-built** fuzzer engine & CLI (`vane-fuzz`, `vane fuzz`, Phase 4h): positions, attack types, payload sets/processors, matchers, table/JSON output |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

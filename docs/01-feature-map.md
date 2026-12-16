@@ -132,7 +132,7 @@ Legend: [B] = how Burp does it (observed), [W] = what we build.
 
 | Feature | [B] | [W] | Pri |
 |---|---|---|---|
-| Fuzzer (Intruder) | payload sets, attack types, grep-match, results table | `fuzz` subcommand: positions (reuse insertion points!), payload processors, matchers — Nuclei-inspired | P1 |
+| Fuzzer (Intruder) | payload sets, attack types, grep-match, results table | `vane-fuzz` library + `vane fuzz` CLI: positions (reuse insertion points!), 4 attack types, payload sets/processors, Nuclei-inspired status/body/regex/header/size matchers, table/JSON results | P1 |
 | Repeater | manual send/edit | `send` subcommand (reads request file/STDIN) | P1 |
 | Decoder | encodings/decodings/hashing | `decode` subcommand | P1 |
 | Comparer | visual diff of two messages | `diff` subcommand (structured diff reused from detection) | P2 |
