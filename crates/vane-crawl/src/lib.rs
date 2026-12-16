@@ -33,8 +33,8 @@ impl SiteMap {
     pub fn from_pages(pages: Vec<CrawledPage>) -> Self {
         let mut map = SiteMap::default();
         for page in pages {
-            let norm = normalize(&page.exchange.request.url);
-            map.seen.insert(norm);
+            let key = request_key(&page.exchange.request);
+            map.seen.insert(key);
             map.pages.push(page);
         }
         map
@@ -92,10 +92,33 @@ impl CrawlLimits {
     }
 }
 
+fn request_key(request: &Request) -> String {
+    let method = request.parsed().method.to_ascii_uppercase();
+    let url = normalize(&request.url);
+    format!("{method} {url}")
+}
+
 /// Run a bounded crawl from `start` under `limits`, using `stack` for all I/O.
 /// Every fetch (including robots.txt seeding) flows through the scoped stack.
 pub async fn crawl(
     start: url::Url,
+    stack: &HttpStack,
+    policy: &SendPolicy,
+    limits: &CrawlLimits,
+    on_page: impl FnMut(&CrawledPage),
+) -> CrawlResult {
+    crawl_with_seeds(start, Vec::new(), stack, policy, limits, on_page).await
+}
+
+/// Like [`crawl`], but queues explicit seed requests (for example requests
+/// generated from an OpenAPI spec) at depth 0. Each seed keeps its method,
+/// target, headers, and body; same-origin scope, page/time limits, robots
+/// seeding, link discovery, traffic politeness, and callbacks are shared with
+/// URL-based crawling. Request dedup keys are `METHOD URL`, so a POST seed and
+/// a GET page for the same URL are both fetched.
+pub async fn crawl_with_seeds(
+    start: url::Url,
+    seeds: Vec<Request>,
     stack: &HttpStack,
     policy: &SendPolicy,
     limits: &CrawlLimits,
@@ -110,8 +133,11 @@ pub async fn crawl(
     });
     let mut sitemap = SiteMap::default();
     let mut errors = Vec::new();
-    let mut queue: VecDeque<(url::Url, usize)> = VecDeque::new();
-    queue.push_back((start.clone(), 0));
+    let mut queue: VecDeque<(Request, usize)> = VecDeque::new();
+    queue.push_back((Request::get(start.clone()), 0));
+    for seed in seeds {
+        queue.push_back((seed, 0));
+    }
 
     // Seed from robots.txt sitemap declarations (same origin only).
     if let Some((host, _port)) = &start_origin {
@@ -125,7 +151,7 @@ pub async fn crawl(
                     let body = String::from_utf8_lossy(resp.body()).to_string();
                     for loc in sitemap::sitemap_urls(&robots, &body) {
                         if same_origin(&loc, &start_origin) {
-                            queue.push_back((loc, 0));
+                            queue.push_back((Request::get(loc), 0));
                         }
                     }
                 }
@@ -133,23 +159,23 @@ pub async fn crawl(
         }
     }
 
-    while let Some((url, depth)) = queue.pop_front() {
+    while let Some((request, depth)) = queue.pop_front() {
         if sitemap.pages.len() >= limits.max_pages {
             break;
         }
         if limits.time_limit.is_some_and(|l| started.elapsed() > l) {
             break;
         }
-        let norm = normalize(&url);
-        if sitemap.visited(&norm) {
+        let key = request_key(&request);
+        if sitemap.visited(&key) {
             continue;
         }
+        let url = request.url.clone();
         // Same-origin scope enforcement (host + port).
         if !same_origin(&url, &start_origin) {
             continue;
         }
 
-        let request = Request::get(url.clone());
         match stack.send(request.clone(), policy).await {
             Ok(response) => {
                 let content_type = response
@@ -170,18 +196,21 @@ pub async fn crawl(
                     depth,
                 };
                 for link in discovered {
-                    let next_norm = normalize(&link);
-                    if depth < limits.max_depth && !sitemap.visited(&next_norm) {
-                        queue.push_back((link, depth + 1));
+                    if depth < limits.max_depth {
+                        let next_request = Request::get(link);
+                        let next_key = request_key(&next_request);
+                        if !sitemap.visited(&next_key) {
+                            queue.push_back((next_request, depth + 1));
+                        }
                     }
                 }
                 on_page(&page);
-                sitemap.record(norm, page);
+                sitemap.record(key, page);
             }
             Err(e) => {
-                errors.push((norm.clone(), e.to_string()));
+                errors.push((normalize(&url), e.to_string()));
                 sitemap.record(
-                    norm,
+                    key,
                     CrawledPage {
                         exchange: HttpExchange::unsent(request),
                         depth,

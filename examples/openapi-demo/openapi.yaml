@@ -1,0 +1,37 @@
+openapi: 3.0.3
+info:
+  title: Vane API demo
+  version: "1.0"
+servers:
+  - url: /api/v1
+paths:
+  /users:
+    get:
+      operationId: listUsers
+      parameters:
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+            example: ada
+      responses:
+        "200":
+          description: user list
+  /notes:
+    post:
+      operationId: createNote
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                  example: hello
+              required: [title]
+      responses:
+        "200":
+          description: note created

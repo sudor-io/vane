@@ -26,6 +26,20 @@ pub struct ScanConfig {
     pub http: HttpConfig,
     pub proxy: ProxyConfig,
     pub rewrite: RewriteConfig,
+    pub api: ApiConfig,
+}
+
+/// API description import settings.
+///
+/// When `openapi` points at an OpenAPI 3.x or Swagger 2.0 document (JSON or
+/// YAML), scanning turns each operation into a seed request before crawling
+/// and audits those responses like any other page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ApiConfig {
+    /// Path to an OpenAPI 3.x or Swagger 2.0 spec file. None disables API
+    /// seeding.
+    pub openapi: Option<String>,
 }
 
 /// Ordered request/response match-replace rules applied by the HTTP stack.
@@ -601,6 +615,10 @@ impl ScanConfig {
         if !overlay.rewrite.rules.is_empty() {
             out.rewrite.rules = overlay.rewrite.rules.clone();
         }
+
+        if overlay.api.openapi != od.api.openapi {
+            out.api.openapi = overlay.api.openapi.clone();
+        }
         out
     }
 
@@ -867,6 +885,25 @@ replacement = "x"
         assert!(minimal.rewrite.rules[0].regex);
         assert!(minimal.rewrite.rules[0].enabled);
         assert!(minimal.rewrite.rules[0].pattern.is_empty());
+    }
+
+    #[test]
+    fn api_preset_overlays() {
+        let defaults = ScanConfig::default();
+        assert!(defaults.api.openapi.is_none());
+
+        let preset = ScanConfig::from_toml_str(
+            r#"
+[api]
+openapi = "examples/openapi-demo/openapi.yaml"
+"#,
+        )
+        .unwrap();
+        let merged = defaults.overlay(&preset);
+        assert_eq!(
+            merged.api.openapi.as_deref(),
+            Some("examples/openapi-demo/openapi.yaml")
+        );
     }
 
     #[test]

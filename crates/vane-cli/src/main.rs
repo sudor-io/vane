@@ -315,6 +315,10 @@ enum Commands {
         /// Request/response rewrite rule files.
         #[command(flatten)]
         rewrite: RewriteArgs,
+        /// OpenAPI 3.x or Swagger 2.0 spec (JSON or YAML) whose operations
+        /// become scan seed requests.
+        #[arg(long, value_name = "PATH")]
+        openapi: Option<String>,
     },
     /// Fuzz decoded insertion points with payload sets, attacks, and matchers.
     Fuzz(Box<FuzzArgs>),
@@ -834,6 +838,7 @@ async fn main() -> Result<()> {
             http,
             proxy,
             rewrite,
+            openapi,
         } => {
             let fail_threshold = match fail_on.as_deref() {
                 Some(raw) => Some(Severity::parse(raw).ok_or_else(|| {
@@ -904,6 +909,9 @@ async fn main() -> Result<()> {
             http.apply(&mut cfg)?;
             proxy.apply(&mut cfg);
             rewrite.apply(&mut cfg)?;
+            if let Some(path) = openapi {
+                cfg.api.openapi = Some(path);
+            }
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_signal = cancel.clone();
             let signal_task = tokio::spawn(async move {

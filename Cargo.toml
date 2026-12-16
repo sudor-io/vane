@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/vane-core",
+    "crates/vane-api",
     "crates/vane-http",
     "crates/vane-checks",
     "crates/vane-crawl",

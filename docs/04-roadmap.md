@@ -816,6 +816,64 @@ high` crawls 3 pages with 0 errors, finds the high reflected-XSS finding on
 `/vuln?q=hello`, and exits 2. 272 tests green, fmt+clippy clean, release build
 ok.
 
+### Phase 5l — OpenAPI / Swagger API seeding — ✅ DONE
+
+- [x] New `vane-api` crate: parses OpenAPI 3.x and Swagger 2.0 documents
+      (JSON or YAML) into concrete seed `Request`s (`import_openapi_file` /
+      `import_openapi_str`); supports server/basePath resolution (server
+      variables, relative/absolute server URLs contributing path only,
+      operation/path-level server overrides, Swagger `basePath`), local
+      JSON-pointer `$ref`s for parameters/requestBodies/schemas/path items
+      with cycle/depth guards, `allOf` property merging, `oneOf`/`anyOf` first
+      branch, all HTTP operation methods, path/query/header/cookie parameters
+      with operation-level overrides, path-template URL encoding, sample
+      selection from examples/defaults/enums/type+format, JSON and
+      form-urlencoded bodies (OpenAPI 3 `requestBody` + Swagger 2 `body`/
+      `formData`), deterministic raw request bytes (method, target, Host,
+      Connection close, headers, Content-Type/Length, body), clear errors for
+      missing version/paths, empty operations, external/unresolved refs, bad
+      header values, and malformed templates
+- [x] `ApiConfig` in `ScanConfig` / `[api]` TOML overlay with `openapi:
+      Option<String>` (default None); CLI `scan --openapi <PATH>`; spec parsed
+      before any network or store work with path+cause errors; progress line
+      `api: imported N operation(s) from <path>`
+- [x] `vane-crawl` gains `crawl_with_seeds`: queues explicit seed requests at
+      depth 0 after the start URL, preserves each request's method/headers/body
+      as `CrawledPage.exchange.request`, shares same-origin scope, page/time
+      limits, politeness, redirects, proxy/TLS/HTTP2/rewrite/cookies, robots
+      seeding, link discovery, and callbacks; request dedup uses `METHOD URL`
+      so GET/POST same URL both fetch; rejected seeds archive as unsent
+- [x] `vane-audit` imports `[api] openapi` before crawl or store setup and
+      feeds seeds through `crawl_target` to the shared passive/active stages,
+      evidence, store archives, resume/delta flow, and reports
+- [x] JSON body scanning fix: `active_checks::probe_request` now re-quotes/
+      escapes `ParamJson` payloads through `helpers::encode_splice`, so
+      SQLi/XSS/traversal/open-redirect probes stay valid JSON and reach
+      server-side string handling (POST JSON seed bodies are now genuinely
+      attackable by built-in active checks)
+- [x] Tests: `vane-api` 3 unit + doc test (OpenAPI 3 YAML all parameter/body
+      parts, Swagger 2 JSON `$ref`/`allOf`/formData, bad-doc/external-ref/
+      unresolved-ref errors); `vane-core` `api_preset_overlays`;
+      `vane-audit/tests/e2e_api.rs` (2) baseline vs seeded scan finding SQLi
+      on GET query + POST JSON body with evidence and invalid-spec fail;
+      `vane-cli/tests/api_cli.rs` (3) `--openapi` flag exit 2 + report JSON,
+      preset `[api]` inheritance, missing/malformed/empty spec pre-network
+      failure
+- [x] Docs: [`22-openapi.md`](22-openapi.md); updated
+      [`02-architecture.md`](02-architecture.md),
+      [`01-feature-map.md`](01-feature-map.md), and README
+- [x] Demo: `examples/openapi-demo/` (`target.py`, `openapi.yaml`, README)
+      with unlinked GET query and POST JSON API operations
+
+**Exit demo (verified):** `examples/openapi-demo/` target on port 18310:
+baseline `vane scan http://127.0.0.1:18310/ --out /tmp/openapi-demo-baseline
+--fail-on high` crawls 1 page, reports 4 passive findings, exits 0 (no high);
+with `--openapi examples/openapi-demo/openapi.yaml` the scan logs `api:
+imported 2 operation(s)`, crawls 3 pages with 0 errors, reports 8 findings
+including high SQL injection on both `/api/v1/notes` (JSON body `title`) and
+`/api/v1/users?search=ada` (query `search`), and exits 2 under `--fail-on
+high`. 282 tests green, fmt+clippy clean, release build ok.
+
 ### Phase 5 — remaining
 
 - [ ] Docs site; first external users

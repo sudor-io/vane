@@ -9,6 +9,7 @@ description = "Audit runner for the vane VA engine"
 [dependencies]
 vane-core = { workspace = true }
 vane-http = { workspace = true }
+vane-api = { path = "../vane-api" }
 vane-checks = { path = "../vane-checks" }
 vane-crawl = { path = "../vane-crawl" }
 vane-oast = { path = "../vane-oast" }
@@ -23,3 +24,5 @@ tracing = { workspace = true }
 [dev-dependencies]
 base64 = "0.22"
 vane-dsl = { path = "../vane-dsl" }
+tempfile = { workspace = true }
+serde_json = "1"

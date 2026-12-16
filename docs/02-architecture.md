@@ -22,6 +22,7 @@ va-engine/
 │   │   │   ├── insertion/#   kinds, derivation (PURE fn), nesting, swapping
 │   │   │   ├── issue/    #   Finding, severity/confidence, consolidation, issue-defs
 │   │   │   └── task/     #   AuditTask, AuditItem, work units, queue types
+│   ├── vane-api/           # OpenAPI 3.x/Swagger 2.0 import: spec -> seed Requests
 │   ├── vane-http/          # async HTTP stack: scoped clients, throttles, redirects,
 │   │   └── src/          #   session profiles, traffic log, proxy chaining, rewrite rules
 │   ├── vane-crawl/         # frontier, parsers (HTML/robots/sitemap/JS URLs), site map store
@@ -51,7 +52,7 @@ vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
    └─► vane-fuzz ─► vane-core / vane-http
 ```
 
-**As-built status (Phases 5g–5k):** `vane-http` speaks HTTP/1.1 and HTTP/2
+**As-built status (Phases 5g–5l):** `vane-http` speaks HTTP/1.1 and HTTP/2
 over `http://` and `https://` via `hyper-rustls` + rustls (`ring` provider,
 bundled Mozilla `webpki-roots`): HTTPS negotiates `h2`/`http/1.1` via ALPN, and
 cleartext h2c prior knowledge is opt-in via `[http]`/`--h2c` (see
@@ -67,7 +68,12 @@ request/response match-replace rules inside the shared stack (request rules
 before hyper builds the outbound message, response rules before redirects,
 cookies, checks, and traffic logging; body rewrites keep framing consistent)
 while raw framing probes bypass rewriting — see
-[`21-rewrite.md`](21-rewrite.md).
+[`21-rewrite.md`](21-rewrite.md). `vane-api` imports OpenAPI 3.x/Swagger 2.0
+JSON/YAML operations as concrete seed requests (server/basePath, local `$ref`
+resolution, path/query/header/cookie params, JSON/form bodies) that
+`vane-crawl` fetches at depth 0 through the same stack so API endpoints enter
+passive/active checks, evidence, store archives, and reports — see
+[`22-openapi.md`](22-openapi.md).
 
 **As-built status (Phase 5f):** `vane-dsl::nuclei` adds a ProjectDiscovery
 Nuclei HTTP template compatibility layer beside the native YAML DSL; templates

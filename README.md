@@ -4,7 +4,7 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5k complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 5l complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 JNDI/OGNL/SpEL gadget-chain confirmation, HTTP smuggling/client-side desync
 A5 checks, per-language code injection, stored/second-order XSS, nested
@@ -16,10 +16,11 @@ certs, TLS version bounds, and insecure lab mode, HTTP/2 via ALPN and opt-in
 cleartext h2c, upstream HTTP proxy chaining (forward `http://` + `CONNECT`
 tunnels, Basic auth, `no_proxy`), ordered request/response match-replace
 rewrite rules (`[rewrite]`/`--rewrite`, regex + literal, raw-probe bypass),
-the MCP server control plane, the named preset registry, the fuzzer
-subcommand, and the 40→60 check corpus expansion work end-to-end (272 tests
-green, 60 built-in checks, 55 issue definitions, clippy clean, release build
-ok). See
+OpenAPI 3.x / Swagger 2.0 API seeding (`[api]`/`--openapi`, JSON + YAML specs,
+query/path/header/cookie params + JSON/form bodies), the MCP server control
+plane, the named preset registry, the fuzzer subcommand, and the 40→60 check
+corpus expansion work end-to-end (282 tests green, 60 built-in checks, 55
+issue definitions, clippy clean, release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
@@ -33,8 +34,9 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
 [docs/17-nuclei.md](docs/17-nuclei.md) for Nuclei template compatibility,
 [docs/18-https.md](docs/18-https.md) for HTTPS/TLS transport and controls,
 [docs/19-http2.md](docs/19-http2.md) for HTTP/2 transport,
-[docs/20-proxy.md](docs/20-proxy.md) for HTTP proxy chaining, and
-[docs/21-rewrite.md](docs/21-rewrite.md) for match/replace rewrite rules.
+[docs/20-proxy.md](docs/20-proxy.md) for HTTP proxy chaining,
+[docs/21-rewrite.md](docs/21-rewrite.md) for match/replace rewrite rules, and
+[docs/22-openapi.md](docs/22-openapi.md) for OpenAPI/Swagger API seeding.
 
 ## What it does today
 
@@ -59,6 +61,11 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
   replacement. Response rewrites apply before redirects, cookies, checks, and
   traffic logging; body rewrites get fresh framing/`Content-Length`; raw
   smuggling/desync probes bypass rules so their bytes stay exact.
+- **Imports API descriptions**: `[api] openapi` config or `scan --openapi
+  <spec>` on OpenAPI 3.x / Swagger 2.0 JSON/YAML specs turns every operation
+  into a crawl seed request with its method, path/query/header/cookie
+  parameters, and JSON/form body; unlinked API endpoints then enter the shared
+  passive/active audit, traffic log, evidence, and report pipeline.
 - **Controls TLS**: `[tls]` config or `--insecure`, `--ca-file`,
   `--client-cert`/`--client-key`, and `--tls-min`/`--tls-max` on `scan`,
   `send`, and `fuzz`: custom PEM roots added beside Mozilla roots, mutual-TLS
@@ -279,6 +286,11 @@ python3 examples/corpus-demo/target.py 18097 &
 python3 examples/rewrite-demo/target.py 18300 &
 ./target/release/vane scan http://127.0.0.1:18300/ \
   --rewrite examples/rewrite-demo/rules.toml --out /tmp/rewrite-report --fail-on high
+
+# OpenAPI demo: unlinked GET query + POST JSON operations seeded from YAML
+python3 examples/openapi-demo/target.py 18310 &
+./target/release/vane scan http://127.0.0.1:18310/ \
+  --openapi examples/openapi-demo/openapi.yaml --out /tmp/openapi-report --fail-on high
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -293,8 +305,9 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | Crate | Role |
 |---|---|
 | `vane-core` | Domain model: Request/Response byte algebra, insertion points, `Phase` gating, findings, failure budgets, active-check contracts |
+| `vane-api` | OpenAPI 3.x / Swagger 2.0 import (JSON/YAML): `$ref` resolution, server/basePath joining, sample parameter/body generation, and concrete seed `Request` builder for scan crawling |
 | `vane-http` | Throttled hyper stack over HTTP/HTTPS (rustls + Mozilla roots): per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth, scoped raw HTTP probe primitive for framing checks, upstream HTTP proxy routing (forward + `CONNECT`, Basic auth, `no_proxy`), request/response match-replace rewrite rules (`[rewrite]`) |
-| `vane-crawl` | Frontier + link extraction |
+| `vane-crawl` | Frontier + link extraction; URL crawler and depth-0 explicit seed-request crawling (API imports) |
 | `vane-oast` | Self-hosted DNS/HTTP catch-alls, payload minting, poller, correlator |
 | `vane-checks` | Passive (24) + active/blind/A5 (36) = 60 built-in checks, reflection engine, 55-definition issue catalog |
 | `vane-audit` | The runner: crawl → passive → active fan-out → late OAST correlation → consolidation |
@@ -303,7 +316,7 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | `vane-dsl` | Declarative YAML check schema + interpreter (response/header/status/regex/marker matchers, `{marker}`/`{oast}` placeholders, phase gating) and additive Nuclei HTTP template compatibility (`vane-dsl::nuclei`) |
 | `vane-store` | SQLite persistence: runs, fingerprint-keyed findings, SHA-256 blob store, crawl-page archive, phase checkpoints, resume primitives, delta computation |
 | `vane-mcp` | MCP stdio server adapter (`rmcp` 3.x): task lifecycle, finding queries, DSL validation/execution, shared OAST payloads/interactions |
-| `vane-cli` | `vane send`, `vane presets`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks] [--nuclei-templates] [--nuclei-phase] [--rewrite]`, `vane fuzz`, `vane mcp [--preset]`; presets accept built-in ids or TOML paths |
+| `vane-cli` | `vane send`, `vane presets`, `vane phases`, `vane scan [--preset] [--store] [--resume] [--fail-on] [--checks] [--nuclei-templates] [--nuclei-phase] [--rewrite] [--openapi]`, `vane fuzz`, `vane mcp [--preset]`; presets accept built-in ids or TOML paths |
 
 Data (not code): `issue-defs/*.toml` (issue definitions, Burp-parity
 numeric ids, our own text), `presets/registry.toml` (named preset metadata),
@@ -336,6 +349,7 @@ medium/intrusive plus `ci`/`deep` config diffs).
 | [docs/19-http2.md](docs/19-http2.md) | **As-built** HTTP/2 transport (Phase 5i): ALPN h2 with HTTP/1.1 fallback, opt-in cleartext h2c prior knowledge, `[http]`/CLI flags, raw-probe boundary, verification, demo, limits |
 | [docs/20-proxy.md](docs/20-proxy.md) | **As-built** HTTP proxy chaining (Phase 5j): forward `http://` + `CONNECT` tunnels for HTTPS/h2c/raw probes, Basic auth, `no_proxy` matching, `[proxy]`/CLI flags, error surfacing, verification, demo, limits |
 | [docs/21-rewrite.md](docs/21-rewrite.md) | **As-built** match/replace rewrite rules (Phase 5k): ordered request/response rules over headers/body/all, regex capture expansion + literal bytes, `[rewrite]`/`--rewrite` TOML files, response `Content-Length` normalization, raw-probe bypass, verification, demo, limits |
+| [docs/22-openapi.md](docs/22-openapi.md) | **As-built** OpenAPI/Swagger API seeding (Phase 5l): `[api]`/`--openapi` JSON+YAML specs, server/basePath + local `$ref` resolution, path/query/header/cookie params + JSON/form bodies, seed-request crawl + JSON body probe encoding, verification, demo, limits |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

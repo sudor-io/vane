@@ -29,7 +29,15 @@ fn marker(check: &str, nonce: u32) -> String {
 }
 
 fn probe_request(ip: &InsertionPoint, base: &Request, payload: &[u8]) -> Request {
-    ip.build_request(base, payload)
+    if ip.kind == InsertionKind::ParamJson {
+        // JSON string ranges include their quotes; re-quote/escape payloads so
+        // the probe stays valid JSON and reaches server-side code that expects
+        // a string parameter.
+        let encoded = crate::helpers::encode_splice(ip, &String::from_utf8_lossy(payload));
+        ip.build_request(base, &encoded)
+    } else {
+        ip.build_request(base, payload)
+    }
 }
 
 // ------------------------------------------------------------- reflected XSS

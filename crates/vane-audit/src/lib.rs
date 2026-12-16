@@ -16,7 +16,7 @@ use vane_core::issue::{ConsolidationAction, Finding, FindingFingerprint, OastInt
 use vane_core::oast::{Oast, OastSpec};
 use vane_core::stored::StoredRegistry;
 use vane_core::{Phase, ScanConfig};
-use vane_crawl::{crawl, CrawlLimits, CrawlResult, CrawledPage, SiteMap};
+use vane_crawl::{crawl, crawl_with_seeds, CrawlLimits, CrawlResult, CrawledPage, SiteMap};
 use vane_http::{HttpStack, SendPolicy};
 use vane_oast::OastServer;
 use vane_store::{RecordedScan, Store, StoredPage};
@@ -182,6 +182,20 @@ async fn run_scan_inner(
     let stack = HttpStack::new(&config)?;
     let policy = SendPolicy::from_config(&config);
     let limits = CrawlLimits::from_config(&config);
+    // API import: turn OpenAPI/Swagger operations into seed requests before
+    // any network or store work. Errors name the file and spec problem.
+    let api_seeds = match config.api.openapi.as_deref() {
+        Some(path) => {
+            let seeds = vane_api::import_openapi_file(std::path::Path::new(path), &target)
+                .map_err(|e| anyhow::anyhow!("loading API spec '{path}': {e:#}"))?;
+            on_progress(format!(
+                "api: imported {} operation(s) from {path}",
+                seeds.len()
+            ));
+            seeds
+        }
+        None => Vec::new(),
+    };
 
     // Store-backed scans allocate (or resume) a run before any network work.
     let mut resumed = false;
@@ -261,7 +275,15 @@ async fn run_scan_inner(
                     errors: Vec::new(),
                 }
             } else {
-                let result = crawl_target(&target, &stack, &policy, &limits, &on_progress).await;
+                let result = crawl_target(
+                    &target,
+                    api_seeds.clone(),
+                    &stack,
+                    &policy,
+                    &limits,
+                    &on_progress,
+                )
+                .await;
                 let pages: Vec<StoredPage> =
                     result.sitemap.pages.iter().map(archive_page).collect();
                 store.save_crawl_pages(id, &pages)?;
@@ -269,7 +291,7 @@ async fn run_scan_inner(
                 result
             }
         }
-        None => crawl_target(&target, &stack, &policy, &limits, &on_progress).await,
+        None => crawl_target(&target, api_seeds, &stack, &policy, &limits, &on_progress).await,
     };
 
     // Select checks by phase gating.
@@ -603,19 +625,30 @@ async fn run_scan_inner(
 
 async fn crawl_target(
     target: &url::Url,
+    api_seeds: Vec<Request>,
     stack: &HttpStack,
     policy: &SendPolicy,
     limits: &CrawlLimits,
     on_progress: &impl Fn(String),
 ) -> CrawlResult {
     on_progress(format!("crawling {target}"));
-    let result = crawl(target.clone(), stack, policy, limits, |page| {
-        on_progress(format!(
-            "fetched {} (depth {})",
-            page.exchange.request.url, page.depth
-        ));
-    })
-    .await;
+    let result = if api_seeds.is_empty() {
+        crawl(target.clone(), stack, policy, limits, |page| {
+            on_progress(format!(
+                "fetched {} (depth {})",
+                page.exchange.request.url, page.depth
+            ));
+        })
+        .await
+    } else {
+        crawl_with_seeds(target.clone(), api_seeds, stack, policy, limits, |page| {
+            on_progress(format!(
+                "fetched {} (depth {})",
+                page.exchange.request.url, page.depth
+            ));
+        })
+        .await
+    };
     on_progress(format!(
         "crawl complete: {} pages, {} errors",
         result.sitemap.pages.len(),

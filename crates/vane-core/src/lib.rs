@@ -20,7 +20,7 @@ pub mod task;
 pub use active::{ActiveCheck, ActiveCheckContext, AuditHttp};
 pub use check::{Catalog, Check, CheckContext, IssueDef};
 pub use config::{
-    ExecutionConfig, FailureBudgetConfig, InsertionPointConfig, OastConfig, ProxyConfig,
+    ApiConfig, ExecutionConfig, FailureBudgetConfig, InsertionPointConfig, OastConfig, ProxyConfig,
     RedirectPolicy, RewriteConfig, RewriteDirection, RewritePart, RewriteRule, ScanConfig,
     SelectionConfig, SessionConfig,
 };

@@ -19,7 +19,7 @@ Legend: [B] = how Burp does it (observed), [W] = what we build.
 | Site map | graph of URL↔request/response with annotations | `sitemap` store keyed by URL+method, content-addressed | P0 |
 | Form submission | auto-fills forms during crawl (detected inputs) | HTML form extraction + heuristic submit (password fields skipped) | P1 |
 | Content discovery | hidden path brute-force (built-in wordlists) | Wordlist-driven path fuzz with response-similarity filtering | P2 |
-| API import | OpenAPI/Swagger definitions → endpoints | OpenAPI parser → seed URLs | P2 |
+| API import | OpenAPI/Swagger definitions → endpoints | API seeding shipped (Phase 5l): `vane-api` imports OpenAPI 3.x and Swagger 2.0 JSON/YAML operations into concrete seed requests (server/basePath, local `$ref`, path/query/header/cookie params, JSON/form bodies) queued into the shared crawl/audit pipeline; `[api] openapi` + `scan --openapi`; Postman/HAR/WSDL/GraphQL schema import remains roadmap | P2 |
 | Auth for crawling | session handling rules, macro replay | Session profile: login macro, token extraction, re-auth on 401 | P1 |
 | JS rendering | CDP-driven embedded Chromium for JS-heavy apps | Optional headless-Chromium adapter (CDP via `chromiumoxide`) | P2 |
 | JS analysis | static + dynamic JS analysis with per-item time budgets | Static URL/endpoint extraction from JS; dynamic later | P2 |
