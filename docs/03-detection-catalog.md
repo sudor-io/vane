@@ -9,16 +9,19 @@ mappings: `../../burp-va-research/resources/knowledge-base/Issues/`.
 **This catalog is factual reference data** (issue names, severity conventions are
 not copyrightable expression; remediation TEXT must be rewritten in our own words).
 
-> **As-built (Phase 4g):** shipped checks so far — passive: 18 (Group D core);
+> **As-built (Phase 4i):** shipped checks so far — passive: 18 (Group D core);
 > active: `xss.reflected`, `xss.stored` (S2), `sqli.error`, `traversal.file`,
 > `redirect.open`, `jwt.none`, `ssti.expression`, `el.expression` (see
 > [`05-active-audit.md`](05-active-audit.md)); blind/OAST: `ssrf.oast`,
-> `xxe.oast`, `cmdi.oast`, `log4shell.jndi`, plus five `codeinjection.*`
-> runtime probes (see [`06-oast.md`](06-oast.md) §3). The `check id` column
-> below is the *target corpus*; unfilled ids are roadmap, marked per group.
-> 39 issue definitions ship in `issue-defs/*.toml` (35 used by built-in
-> checks, 1 generic `dsl.generated` definition for declarative checks, 3
-> catalog-only placeholders); the full 190 remain the coverage target.
+> `xxe.oast`, `cmdi.oast`, `log4shell.jndi` (expanded to ldap/ldaps/rmi/dns
+> plus obfuscations), `ognl.gadget` and `spel.gadget` A3 Java object-graph
+> gadget checks reusing issue `1052448`, plus five `codeinjection.*` runtime
+> probes (see [`06-oast.md`](06-oast.md) §3 and
+> [`14-gadgets.md`](14-gadgets.md)). The `check id` column below is the
+> *target corpus*; unfilled ids are roadmap, marked per group. 39 issue
+> definitions ship in `issue-defs/*.toml` (35 used by built-in checks, 1
+> generic `dsl.generated` definition for declarative checks, 3 catalog-only
+> placeholders); the full 190 remain the coverage target.
 
 ## Group A — Injection family (reflection/context analysis + error signatures)
 

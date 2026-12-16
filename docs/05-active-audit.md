@@ -265,8 +265,11 @@ automatic via `phase()`). That is the whole point of the contract design.
 - Boolean/time-based SQLi, baseline sampling → Phase 4 depth.
 - Stored/second-order XSS → shipped in Phase 4d (`xss.stored`, S2; a
   registry plus a runner revisit pass, see [`04-roadmap.md`](04-roadmap.md)).
-- Broader code-injection corpus (OGNL/SpEL object graphs, PHP/Perl/Ruby/
-  Python code wrappers) → Phase 4b incremental.
+- OGNL/SpEL gadget chain confirmation and expanded JNDI lookup variants →
+  shipped in Phase 4i (`ognl.gadget`, `spel.gadget`, expanded
+  `log4shell.jndi`; see [`14-gadgets.md`](14-gadgets.md)).
+- Language code-injection wrappers (PHP/JS/Perl/Ruby/Python) → shipped in
+  Phase 4c, see [`06-oast.md`](06-oast.md).
 - Blind/OAST checks (SSRF, XXE, cmdi, JNDI) → shipped in Phase 3, see
   [`06-oast.md`](06-oast.md).
 - Boolean/time-based SQLi over OAST (delayed callbacks) → Phase 4 depth.

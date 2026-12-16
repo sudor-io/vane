@@ -4,21 +4,22 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 4h complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 4i complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
-per-language code injection, stored/second-order XSS, nested insertion points
-with location swapping, SQLite persistence with delta scans, checkpointed
-scan resume, SARIF/CI mode with a Docker image, the declarative YAML check
-DSL, the MCP server control plane, the named preset registry, and the fuzzer
-subcommand work end-to-end (178 tests green, clippy clean, release build ok).
-See
+JNDI/OGNL/SpEL gadget-chain confirmation, per-language code injection,
+stored/second-order XSS, nested insertion points with location swapping,
+SQLite persistence with delta scans, checkpointed scan resume, SARIF/CI mode
+with a Docker image, the declarative YAML check DSL, the MCP server control
+plane, the named preset registry, and the fuzzer subcommand work end-to-end
+(182 tests green, clippy clean, release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
 [docs/07-sessions.md](docs/07-sessions.md) for authenticated scanning,
 [docs/11-mcp.md](docs/11-mcp.md) for the MCP server,
-[docs/12-presets.md](docs/12-presets.md) for named presets, and
-[docs/13-fuzz.md](docs/13-fuzz.md) for the fuzzer.
+[docs/12-presets.md](docs/12-presets.md) for named presets,
+[docs/13-fuzz.md](docs/13-fuzz.md) for the fuzzer, and
+[docs/14-gadgets.md](docs/14-gadgets.md) for JNDI/OGNL/SpEL gadget checks.
 
 ## What it does today
 
@@ -52,11 +53,13 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
   the saved passive findings instead of re-running them, then finishes the
   active stage and completes the same run.
 - **Proves blind bugs out-of-band**: a self-hosted OAST listener (UDP DNS +
-  TCP HTTP catch-alls) plus nine blind probes — SSRF, blind XXE, blind OS
-  command injection, Log4Shell-style JNDI lookups, and code-execution sinks
-  for PHP, server-side JavaScript, Perl, Ruby, and Python. A callback is
-  Certain proof; callbacks that arrive after a check's wait window are
-  correlated at end of scan.
+  TCP HTTP catch-alls) plus eleven blind probes — SSRF, blind XXE, blind OS
+  command injection, Log4Shell-style JNDI lookups across `ldap`/`ldaps`/`rmi`/
+  `dns` and obfuscated expressions, OGNL and SpEL Java object-graph gadget
+  chains beyond arithmetic evaluation, and code-execution sinks for PHP,
+  server-side JavaScript, Perl, Ruby, and Python. A callback is Certain proof;
+  callbacks that arrive after a check's wait window are correlated at end of
+  scan.
 - **Scans authenticated areas**: a login macro (form POST/GET, extra fields,
   success indicator) runs before discovery; cookies live in the HTTP stack so
   crawler and every probe carry the session, and a 401 or redirect-to-login
@@ -184,6 +187,11 @@ python3 examples/fuzz-demo/target.py 18094 &
   --url http://127.0.0.1:18094/ --preset examples/fuzz-demo/preset.toml \
   --position q --payload-file examples/fuzz-demo/payloads.txt \
   --match-status 500 --match-body VANE_SQL_ERROR
+
+# gadget demo: JNDI / OGNL / SpEL expression gadget callbacks (A3)
+python3 examples/gadget-demo/target.py 18095 &
+./target/release/vane scan http://127.0.0.1:18095/ \
+  --preset examples/gadget-demo/preset.toml --out /tmp/gadget-report
 ```
 
 Run a scan from the library (see `vane-audit` tests for a full worked
@@ -233,6 +241,7 @@ medium/intrusive plus `ci`/`deep` config diffs).
 | [docs/11-mcp.md](docs/11-mcp.md) | **As-built** MCP server adapter (Phase 5c): stdio transport, tool surface, task lifecycle, finding queries, DSL, OAST control plane |
 | [docs/12-presets.md](docs/12-presets.md) | **As-built** named preset registry (Phase 5d): metadata schema, built-ins, resolution, CLI/MCP integration, adding presets |
 | [docs/13-fuzz.md](docs/13-fuzz.md) | **As-built** fuzzer engine & CLI (`vane-fuzz`, `vane fuzz`, Phase 4h): positions, attack types, payload sets/processors, matchers, table/JSON output |
+| [docs/14-gadgets.md](docs/14-gadgets.md) | **As-built** JNDI/OGNL/SpEL gadget-chain checks (Phase 4i): expanded Log4Shell/JNDI expressions, OGNL and SpEL OAST templates, evidence, gating, demo |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

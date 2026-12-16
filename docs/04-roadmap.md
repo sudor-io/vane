@@ -305,9 +305,37 @@ is marked `*`, `hello` and `admin` return 200 unmatched, and the summary prints
 `fuzz: 1/3 matched (attack=sniper, positions=1)`. 178 tests green, fmt+clippy
 clean, release build ok.
 
+### Phase 4i — JNDI / OGNL / SpEL gadget chains — ✅ DONE
+
+- [x] Expanded `log4shell.jndi` (A3, issue `3146240`) beyond the two ldap
+      expressions to seven templates covering `ldap`, `ldaps`, `rmi`, and `dns`
+      protocols plus `${lower:j}`, `${lower:l}${lower:d}ap`, and
+      `${env:VANE:-j}ndi` lookup obfuscations; still probes log-like headers
+      plus parameter points and confirms via DNS callback
+- [x] New A3 OAST checks `ognl.gadget` (4 `%{}`/`${}` OGNL templates using
+      `@java.net.InetAddress@getByName`, `@java.lang.Runtime@getRuntime` and a
+      chained runtime expression) and `spel.gadget` (5 `${}`/`#{}`/Thymeleaf
+      inline SpEL templates using `T(java.net.InetAddress).getByName`,
+      `T(java.lang.Runtime).getRuntime`, and `new java.net.URL(...)`) — both
+      Request-scope, `uses_oast`, issue def `1052448`, skipping
+      `entire_body`/`url_path_filename`, proving Java object-graph access via
+      DNS/HTTP callbacks rather than arithmetic evaluation
+- [x] 2 new `vane-checks` unit tests (gadget table/templates, JNDI scheme and
+      obfuscation coverage), `crates/vane-audit/tests/e2e_gadgets.rs` (shared
+      OastServer fixture with per-family endpoints performing real DNS/HTTP
+      callbacks, one merged finding per endpoint, inert `/safe` control, and a
+      light-tier gating test), and `examples/gadget-demo/`
+
+**Exit demo (verified):** `examples/gadget-demo/` scans `/ognl`, `/spel`, and
+`/log` sinks at the medium tier with fixed OAST loopback ports and reports
+three out-of-band confirmations — Expression language injection (`1052448`)
+on `/ognl` and `/spel` parameter `expr` from OGNL and SpEL gadget callbacks,
+and External service interaction (DNS) (`3146240`) on `/log` parameter `msg`;
+a light-tier scan sends no A3 gadget probes. 182 tests green, fmt+clippy
+clean, release build ok.
+
 ### Remaining
 
-- [ ] JNDI/OGNL/SpEL gadget chains beyond evaluation proof
 - [ ] HTTP smuggling/desync probes (A5)
 
 ## Phase 5 — v1.0 (product surface)
