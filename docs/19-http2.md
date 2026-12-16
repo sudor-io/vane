@@ -55,6 +55,8 @@ HTTPS negotiation.
 - **Cleartext h2c**: when `h2c = true`, cleartext `http://` requests use a
   second hyper client configured with `http2_only(true)`, sending HTTP/2 prior
   knowledge directly on the TCP stream. There is no HTTP/1.1 Upgrade dance.
+  Through an upstream proxy ([`20-proxy.md`](20-proxy.md)), h2c instead opens
+  a `CONNECT` tunnel and sends prior-knowledge HTTP/2 inside it.
 - **HTTP/1.1 default**: with `http2 = true, h2c = false` (defaults), the TLS
   client offers `h2` then `http/1.1`, while plain `http://` stays on HTTP/1.1.
   With `--http1` / `http2 = false`, the connector enables HTTP/1.1 only and the
@@ -107,4 +109,6 @@ HTTP/2 framing desync is not tested by those checks.
   [`15-smuggling.md`](15-smuggling.md)).
 - Server push, extended CONNECT, and per-request protocol metadata in reports
   are not exposed yet; Vane records normalized response bytes/timings.
-- Proxy chaining remains roadmap (P1).
+- Proxy chaining ships in Phase 5j: HTTPS ALPN negotiation and h2c prior
+  knowledge both work through `CONNECT` tunnels; see
+  [`20-proxy.md`](20-proxy.md).

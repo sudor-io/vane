@@ -4,7 +4,7 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5i complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 5j complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 JNDI/OGNL/SpEL gadget-chain confirmation, HTTP smuggling/client-side desync
 A5 checks, per-language code injection, stored/second-order XSS, nested
@@ -13,10 +13,11 @@ checkpointed scan resume, SARIF/CI mode with a Docker image, the declarative
 YAML check DSL, ProjectDiscovery Nuclei HTTP template compatibility, HTTPS/TLS
 transport via rustls with Mozilla roots plus configurable CAs, mTLS client
 certs, TLS version bounds, and insecure lab mode, HTTP/2 via ALPN and opt-in
-cleartext h2c, the MCP server control plane, the named preset registry, the
-fuzzer subcommand, and the 40→60 check corpus expansion work end-to-end
-(244 tests green, 60 built-in checks, 55 issue definitions, clippy clean,
-release build ok). See
+cleartext h2c, upstream HTTP proxy chaining (forward `http://` + `CONNECT`
+tunnels, Basic auth, `no_proxy`), the MCP server control plane, the named
+preset registry, the fuzzer subcommand, and the 40→60 check corpus expansion
+work end-to-end (259 tests green, 60 built-in checks, 55 issue definitions,
+clippy clean, release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
 engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
@@ -28,8 +29,9 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
 [docs/15-smuggling.md](docs/15-smuggling.md) for HTTP smuggling/desync,
 [docs/16-check-corpus.md](docs/16-check-corpus.md) for the 60-check corpus,
 [docs/17-nuclei.md](docs/17-nuclei.md) for Nuclei template compatibility, and
-[docs/18-https.md](docs/18-https.md) for HTTPS/TLS transport and controls, and
-[docs/19-http2.md](docs/19-http2.md) for HTTP/2 transport.
+[docs/18-https.md](docs/18-https.md) for HTTPS/TLS transport and controls,
+[docs/19-http2.md](docs/19-http2.md) for HTTP/2 transport, and
+[docs/20-proxy.md](docs/20-proxy.md) for HTTP proxy chaining.
 
 ## What it does today
 
@@ -41,6 +43,12 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
   cleartext h2c prior knowledge is opt-in (`[http] h2c = true` or `--h2c`).
   `--http1` forces HTTP/1.1 on `scan`, `send`, and `fuzz`. Raw smuggling/desync
   framing probes stay HTTP/1.1.
+- **Chains through an upstream HTTP proxy**: `[proxy]` config or `--proxy` /
+  `--no-proxy` on `scan`, `send`, and `fuzz`: plain `http://` uses absolute-form
+  forward requests and `https://`, opt-in h2c, and raw framing probes use
+  `CONNECT` tunnels with the normal TLS/HTTP stack inside; URL userinfo becomes
+  `Proxy-Authorization: Basic ...`; `no_proxy` bypasses matching domains,
+  subdomains, IPs, CIDRs, or `*`.
 - **Controls TLS**: `[tls]` config or `--insecure`, `--ca-file`,
   `--client-cert`/`--client-key`, and `--tls-min`/`--tls-max` on `scan`,
   `send`, and `fuzz`: custom PEM roots added beside Mozilla roots, mutual-TLS
@@ -270,7 +278,7 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | Crate | Role |
 |---|---|
 | `vane-core` | Domain model: Request/Response byte algebra, insertion points, `Phase` gating, findings, failure budgets, active-check contracts |
-| `vane-http` | Throttled hyper stack over HTTP/HTTPS (rustls + Mozilla roots): per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth, scoped raw HTTP probe primitive for framing checks |
+| `vane-http` | Throttled hyper stack over HTTP/HTTPS (rustls + Mozilla roots): per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth, scoped raw HTTP probe primitive for framing checks, upstream HTTP proxy routing (forward + `CONNECT`, Basic auth, `no_proxy`) |
 | `vane-crawl` | Frontier + link extraction |
 | `vane-oast` | Self-hosted DNS/HTTP catch-alls, payload minting, poller, correlator |
 | `vane-checks` | Passive (24) + active/blind/A5 (36) = 60 built-in checks, reflection engine, 55-definition issue catalog |
@@ -311,6 +319,7 @@ medium/intrusive plus `ci`/`deep` config diffs).
 | [docs/17-nuclei.md](docs/17-nuclei.md) | **As-built** Nuclei HTTP template compatibility (Phase 5f): supported subset, matchers/extractors/variables/OAST, synthetic issue ids, loaders/CLI, limits, verification, demo |
 | [docs/18-https.md](docs/18-https.md) | **As-built** HTTPS/TLS transport & controls (Phases 5g–5h): rustls/hyper-rustls connector, Mozilla roots, custom CA, mTLS, insecure mode, TLS version bounds, raw HTTPS probes, limits |
 | [docs/19-http2.md](docs/19-http2.md) | **As-built** HTTP/2 transport (Phase 5i): ALPN h2 with HTTP/1.1 fallback, opt-in cleartext h2c prior knowledge, `[http]`/CLI flags, raw-probe boundary, verification, demo, limits |
+| [docs/20-proxy.md](docs/20-proxy.md) | **As-built** HTTP proxy chaining (Phase 5j): forward `http://` + `CONNECT` tunnels for HTTPS/h2c/raw probes, Basic auth, `no_proxy` matching, `[proxy]`/CLI flags, error surfacing, verification, demo, limits |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

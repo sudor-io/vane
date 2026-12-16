@@ -20,8 +20,8 @@ pub mod task;
 pub use active::{ActiveCheck, ActiveCheckContext, AuditHttp};
 pub use check::{Catalog, Check, CheckContext, IssueDef};
 pub use config::{
-    ExecutionConfig, FailureBudgetConfig, InsertionPointConfig, OastConfig, RedirectPolicy,
-    ScanConfig, SelectionConfig, SessionConfig,
+    ExecutionConfig, FailureBudgetConfig, InsertionPointConfig, OastConfig, ProxyConfig,
+    RedirectPolicy, ScanConfig, SelectionConfig, SessionConfig,
 };
 pub use derive::derive_insertion_points;
 pub use http::{

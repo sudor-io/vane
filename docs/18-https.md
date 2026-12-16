@@ -105,6 +105,9 @@ settings. The CLI exposes the same options on `scan`, `send`, and `fuzz`
 - HTTP/2 over TLS (ALPN h2 with HTTP/1.1 fallback) and opt-in cleartext h2c
   shipped in Phase 5i; HTTP/3 is not implemented. See
   [`19-http2.md`](19-http2.md).
+- Upstream HTTP proxy chaining shipped in Phase 5j: `https://` targets open a
+  `CONNECT` tunnel and then apply the same TLS configuration inside it. See
+  [`20-proxy.md`](20-proxy.md).
 - Raw framing probes remain HTTP/1.1 over TLS (no h2 framing); an HTTPS raw
   probe performs a fresh TLS handshake before sending, so timing-based
   smuggling heuristics should account for handshake latency when interpreting

@@ -51,14 +51,18 @@ vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
    └─► vane-fuzz ─► vane-core / vane-http
 ```
 
-**As-built status (Phases 5g–5i):** `vane-http` speaks HTTP/1.1 and HTTP/2
+**As-built status (Phases 5g–5j):** `vane-http` speaks HTTP/1.1 and HTTP/2
 over `http://` and `https://` via `hyper-rustls` + rustls (`ring` provider,
 bundled Mozilla `webpki-roots`): HTTPS negotiates `h2`/`http/1.1` via ALPN, and
 cleartext h2c prior knowledge is opt-in via `[http]`/`--h2c` (see
 [`19-http2.md`](19-http2.md)). `[tls]` controls custom PEM CA bundles, mTLS
 client certs, TLS 1.2/1.3 bounds, and an explicit insecure lab mode; raw
 framing probes remain HTTP/1.1 and run over HTTPS with the same TLS config —
-see [`18-https.md`](18-https.md).
+see [`18-https.md`](18-https.md). `[proxy]` routes destinations through one
+upstream HTTP proxy (absolute-form forward requests for `http://`, `CONNECT`
+tunnels for `https://`/h2c/raw probes, Basic auth from URL userinfo,
+`no_proxy` host matching) while keeping every request on the same scoped
+`HttpStack` — see [`20-proxy.md`](20-proxy.md).
 
 **As-built status (Phase 5f):** `vane-dsl::nuclei` adds a ProjectDiscovery
 Nuclei HTTP template compatibility layer beside the native YAML DSL; templates
@@ -303,7 +307,7 @@ fail_item_after = 2
 | Concern | Crate | Why |
 |---|---|---|
 | async runtime | tokio (+ util) | cancellation tokens, semaphores |
-| HTTP client | hyper (thin wrapper) | full control over h1/h2, proxies, TLS timing |
+| HTTP client | hyper + hyper-util (thin wrapper) | full control over h1/h2, forward/CONNECT proxy routing (`Matcher` for `no_proxy`), TLS timing |
 | TLS | rustls + webpki roots | Mozilla roots by default; custom CA bundle, mTLS client certs, TLS 1.2/1.3 bounds, explicit insecure mode |
 | parsing | `html5ever`, `serde_json`, `quick-xml`, `url` | spec-grade |
 | config | serde + figment (layered TOML/env) | preset diffing |

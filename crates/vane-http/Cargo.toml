@@ -11,6 +11,7 @@ vane-core = { workspace = true }
 tokio = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+tower-service = { workspace = true }
 hyper-rustls = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }

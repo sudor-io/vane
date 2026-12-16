@@ -24,6 +24,26 @@ pub struct ScanConfig {
     pub session: SessionConfig,
     pub tls: TlsConfig,
     pub http: HttpConfig,
+    pub proxy: ProxyConfig,
+}
+
+/// Upstream HTTP proxy settings.
+///
+/// When `url` is set, `http://` requests are forwarded through the proxy using
+/// absolute-form request targets and `https://` requests are tunneled with
+/// HTTP `CONNECT` before the normal TLS handshake. Credentials may be embedded
+/// as URL userinfo (`http://user:pass@host:port`) and are sent as
+/// `Proxy-Authorization: Basic ...` on forward requests and CONNECT.
+/// Destinations matching `no_proxy` connect directly.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ProxyConfig {
+    /// HTTP proxy URL (`http://host[:port]`, optional userinfo). None disables
+    /// proxying.
+    pub url: Option<String>,
+    /// Destination hosts that bypass the proxy: domains (including subdomains),
+    /// leading-dot domains, IP addresses, CIDR networks, or `*` for all.
+    pub no_proxy: Vec<String>,
 }
 
 /// HTTP transport protocol settings.
@@ -494,6 +514,15 @@ impl ScanConfig {
         let hd = &od.http;
         pick!(out.http.http2, h.http2, hd.http2);
         pick!(out.http.h2c, h.h2c, hd.h2c);
+
+        let px = &overlay.proxy;
+        let pxd = &od.proxy;
+        if px.url != pxd.url {
+            out.proxy.url = px.url.clone();
+        }
+        if !px.no_proxy.is_empty() {
+            out.proxy.no_proxy = px.no_proxy.clone();
+        }
         out
     }
 
@@ -679,6 +708,31 @@ h2c = true
         let merged = defaults.overlay(&h2c);
         assert!(merged.http.http2);
         assert!(merged.http.h2c);
+    }
+
+    #[test]
+    fn proxy_preset_overlays() {
+        let defaults = ScanConfig::default();
+        assert!(defaults.proxy.url.is_none());
+        assert!(defaults.proxy.no_proxy.is_empty());
+
+        let preset = ScanConfig::from_toml_str(
+            r#"
+[proxy]
+url = "http://proxyuser:proxypass@127.0.0.1:8080"
+no_proxy = ["localhost", "127.0.0.1", ".internal.test"]
+"#,
+        )
+        .unwrap();
+        let merged = defaults.overlay(&preset);
+        assert_eq!(
+            merged.proxy.url.as_deref(),
+            Some("http://proxyuser:proxypass@127.0.0.1:8080")
+        );
+        assert_eq!(
+            merged.proxy.no_proxy,
+            vec!["localhost", "127.0.0.1", ".internal.test"]
+        );
     }
 
     #[test]

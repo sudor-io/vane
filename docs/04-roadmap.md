@@ -707,6 +707,62 @@ h2c-only fixture (2 pages, 0 crawl errors), finds the high reflected-XSS
 finding on `/vuln?q=hello`, and exits 2. 244 tests green, fmt+clippy clean,
 release build ok.
 
+### Phase 5j — Proxy chaining (forward + CONNECT, no_proxy, auth) — ✅ DONE
+
+- [x] `ProxyConfig` in `ScanConfig` / `[proxy]` TOML (overlay-aware) with
+      `url` (`http://[user:pass@]host[:port]`, `None` disables) and `no_proxy`
+      (domains/subdomains, leading-dot domains, IPs, CIDRs, `*`); defaults
+      preserve direct behavior so existing presets need no changes
+- [x] `vane-http` proxy runtime validates URLs in `HttpStack::new`
+      (`StackInitError::ProxyConfig`) before network work: only `http://`
+      endpoints, host required, non-zero port, no path/query/fragment, errors
+      never echo userinfo; Basic auth derived via `hyper-util`'s `Matcher`
+      (Percent-decoded userinfo → `Proxy-Authorization: Basic ...`)
+- [x] Per-destination routing: `http://` forward proxy emits absolute-form
+      request targets and injects configured `Proxy-Authorization` on the
+      proxy hop; `https://` opens an HTTP/1.1 `CONNECT` tunnel then runs the
+      normal TLS/ALPN stack inside (custom CA, mTLS, TLS bounds, insecure mode,
+      h2/http1.1); h2c opens a `CONNECT` tunnel then sends HTTP/2 prior
+      knowledge; raw framing probes tunnel both `http://` and `https://` via
+      `CONNECT` and preserve exact payload bytes; proxy auth is never injected
+      into tunneled destination requests
+- [x] `no_proxy` uses `hyper-util` `Matcher` semantics and is evaluated per
+      request, so bypassed hosts, redirects, and session re-auth stay correct;
+      redirects, rate limiting, per-host concurrency, timeouts, cookie jar,
+      traffic logging, crawler, checks, OAST, and reports all remain on the
+      single shared `HttpStack`
+- [x] Error surfacing: forward `407` and `CONNECT 407` become
+      `SendError::Transport("proxy error: ... (407)")`, other `CONNECT`
+      failures include `proxy error: CONNECT failed with HTTP <code>`, and
+      hyper errors render the full source chain (`error_chain`) so connector
+      causes survive
+- [x] CLI `--proxy <URL>` and repeatable/comma-separated `--no-proxy <HOSTS>`
+      flattened onto `scan`, `send`, and `fuzz` (including
+      `fuzz --list-positions`); MCP/preset scans inherit `[proxy]`
+- [x] Tests: `vane-http` unit tests for validation/no_proxy matching, forward
+      absolute-form + Basic auth, redirects/session login through proxy,
+      HTTPS CONNECT with custom CA + mTLS, ALPN h2 inside tunnel with no proxy
+      auth leakage, h2c over CONNECT, 407/refused-proxy error surfacing,
+      no_proxy bypass, and raw HTTP/HTTPS tunneling; `vane-core`
+      `proxy_preset_overlays`; CLI `proxy_cli.rs` (5 tests)
+- [x] Docs: [`20-proxy.md`](20-proxy.md); updated
+      [`18-https.md`](18-https.md), [`19-http2.md`](19-http2.md),
+      [`02-architecture.md`](02-architecture.md),
+      [`01-feature-map.md`](01-feature-map.md), and README
+- [x] Demo: `examples/proxy-demo/` +
+      `crates/vane-http/examples/proxy_server.rs` (Basic-auth forward/CONNECT
+      proxy plus HTTP and HTTPS reflected-XSS origins)
+
+**Exit demo (verified):** local `examples/proxy-demo/` fixture (`proxy_server.rs`): `vane send`
+through the Basic-auth (`demo:demo`) proxy returns `200 OK` and the proxy log
+shows `GET http://127.0.0.1:18200/ proxy-auth=ok`; wrong credentials fail with
+`proxy error: proxy authentication required (407)`; `--no-proxy 127.0.0.1`
+bypasses a dead proxy and still returns `200 OK`; `vane scan
+https://127.0.0.1:18201/ --ca-file <ca.pem> --proxy http://demo:demo@127.0.0.1:18202
+--fail-on high` logs `CONNECT 127.0.0.1:18201 proxy-auth=ok`, crawls 2 pages
+with 0 errors, finds the high reflected-XSS finding on `/vuln?q=hello`, and
+exits 2. 259 tests green, fmt+clippy clean, release build ok.
+
 ### Phase 5 — remaining
 
 - [ ] Docs site; first external users

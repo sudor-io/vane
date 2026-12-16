@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::connect::Connect;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -28,8 +29,10 @@ use vane_core::SessionConfig;
 use vane_core::{RedirectPolicy, ScanConfig};
 
 pub mod cookie;
+mod proxy;
 
 use cookie::CookieJar;
+use proxy::{connect_tunnel_stream, ProxyConnector, ProxyRuntime};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StackInitError {
@@ -37,6 +40,8 @@ pub enum StackInitError {
     TlsConfig(String),
     #[error("invalid HTTP configuration: {0}")]
     HttpConfig(String),
+    #[error("invalid proxy configuration: {0}")]
+    ProxyConfig(String),
     #[error("{role} PEM file '{path}': {detail}")]
     TlsPem {
         role: &'static str,
@@ -106,11 +111,22 @@ struct SessionRuntime {
     login_url: url::Url,
 }
 
+type DirectClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type ProxyClient = Client<HttpsConnector<ProxyConnector>, Full<Bytes>>;
+
 /// The scoped HTTP stack.
 pub struct HttpStack {
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: DirectClient,
     /// HTTP/2 prior-knowledge (h2c) cleartext client, present when enabled.
-    client_h2c: Option<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>,
+    client_h2c: Option<DirectClient>,
+    /// Proxied HTTP/1.1+h2 client (forward-form HTTP, CONNECT tunnel for HTTPS).
+    client_proxy: Option<ProxyClient>,
+    /// Proxied h2c client: CONNECT tunnel, then HTTP/2 prior knowledge.
+    client_proxy_h2c: Option<ProxyClient>,
+    /// Validated proxy settings, present when `[proxy] url` is configured.
+    proxy: Option<ProxyRuntime>,
+    /// Whether cleartext h2c prior knowledge is enabled.
+    http_h2c: bool,
     /// TLS client configuration shared with raw (non-hyper) HTTPS probes.
     tls_config: Arc<rustls::ClientConfig>,
     /// Global rate limiter: minimum interval between sends.
@@ -140,12 +156,14 @@ impl HttpStack {
                 "http.h2c requires http.http2 = true".into(),
             ));
         }
+        let proxy = ProxyRuntime::from_config(&cfg.proxy).map_err(StackInitError::ProxyConfig)?;
         let tls_config = build_tls_config(&cfg.tls)?;
         let mut stack = Self::with_transport_config(
             cfg.execution.max_requests_per_second,
             cfg.execution.per_host_concurrency,
             tls_config,
             &cfg.http,
+            proxy,
         );
         if !cfg.session.cookies.is_empty() {
             stack
@@ -176,6 +194,7 @@ impl HttpStack {
             per_host_concurrency,
             default_tls_config(),
             &HttpConfig::default(),
+            None,
         )
     }
 
@@ -184,41 +203,47 @@ impl HttpStack {
         per_host_concurrency: usize,
         tls_config: rustls::ClientConfig,
         http: &HttpConfig,
+        proxy: Option<ProxyRuntime>,
     ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         connector.enforce_http(false);
-        let (client, client_h2c) = if http.http2 {
-            let https = HttpsConnectorBuilder::new()
-                .with_tls_config(tls_config.clone())
-                .https_or_http()
-                .enable_http1()
-                .enable_http2()
-                .wrap_connector(connector);
-            let client = Client::builder(TokioExecutor::new()).build(https.clone());
-            let client_h2c = if http.h2c {
-                let mut builder = Client::builder(TokioExecutor::new());
-                builder.http2_only(true);
-                Some(builder.build(https))
-            } else {
-                None
-            };
-            (client, client_h2c)
-        } else {
-            let https = HttpsConnectorBuilder::new()
-                .with_tls_config(tls_config.clone())
-                .https_or_http()
-                .enable_http1()
-                .wrap_connector(connector);
-            let client = Client::builder(TokioExecutor::new()).build(https);
-            (client, None)
+        let direct_https = https_connector(connector, &tls_config, http.http2);
+        let client = build_client(direct_https.clone());
+        let http_h2c = http.http2 && http.h2c;
+        let client_h2c = http_h2c.then(|| build_h2c_client(direct_https));
+
+        let (client_proxy, client_proxy_h2c) = match proxy.as_ref() {
+            Some(proxy) => {
+                let forward =
+                    ProxyConnector::new(proxy.proxy_uri.clone(), proxy.auth.clone(), false);
+                let client_proxy = build_client(https_connector(forward, &tls_config, http.http2));
+                let client_proxy_h2c = if http_h2c {
+                    let tunnel =
+                        ProxyConnector::new(proxy.proxy_uri.clone(), proxy.auth.clone(), true);
+                    Some(build_h2c_client(https_connector(
+                        tunnel,
+                        &tls_config,
+                        http.http2,
+                    )))
+                } else {
+                    None
+                };
+                (Some(client_proxy), client_proxy_h2c)
+            }
+            None => (None, None),
         };
+
         let min_interval = max_rps
             .filter(|r| *r > 0.0)
             .map(|r| Duration::from_secs_f64(1.0 / r));
         Self {
             client,
             client_h2c,
+            client_proxy,
+            client_proxy_h2c,
+            proxy,
+            http_h2c,
             tls_config: Arc::new(tls_config),
             min_interval,
             last_send: Mutex::new(None),
@@ -430,6 +455,22 @@ impl HttpStack {
             // URI are percent-encoded (servers decode; existing % left alone).
             let target = request.parsed().target.clone();
             let absolute_uri = absolute_uri_from_target(&request.url, &target)?;
+            let uri: hyper::Uri = absolute_uri.parse().map_err(|e| {
+                SendError::Transport(format!("invalid request URI '{absolute_uri}': {e}"))
+            })?;
+            let proxied = self
+                .proxy
+                .as_ref()
+                .is_some_and(|proxy| proxy.should_proxy(&uri));
+            let is_http = request.url.scheme() == "http";
+            // Forward-proxied plain HTTP uses absolute-form; CONNECT tunnels
+            // (HTTPS and h2c) carry proxy auth in the CONNECT handshake only,
+            // never in the tunneled destination request.
+            let proxy_auth = if proxied && is_http && !self.http_h2c {
+                self.proxy.as_ref().and_then(|proxy| proxy.auth.as_ref())
+            } else {
+                None
+            };
             let cookie_header = self
                 .cookies
                 .lock()
@@ -437,7 +478,7 @@ impl HttpStack {
                 .apply(&request.url, request.header("cookie"));
             let mut parts = hyper::http::Request::builder()
                 .method(request.parsed().method.as_str())
-                .uri(absolute_uri);
+                .uri(uri);
             for h in &request.parsed().headers {
                 if matches!(
                     h.name.as_str(),
@@ -445,30 +486,66 @@ impl HttpStack {
                 ) {
                     continue; // hyper owns framing; the jar owns cookies
                 }
+                if proxy_auth.is_some() && h.name.as_str() == "proxy-authorization" {
+                    continue; // configured proxy credentials take precedence
+                }
                 parts = parts.header(&h.name, &h.value);
             }
             if let Some(cookie) = &cookie_header {
                 parts = parts.header("cookie", cookie);
             }
+            if let Some(auth) = proxy_auth {
+                parts = parts.header("proxy-authorization", auth);
+            }
             let body_bytes = raw.slice(request.parsed().body.start.min(raw.len())..);
             let req = parts
                 .body(Full::new(body_bytes))
                 .map_err(|e| SendError::Transport(e.to_string()))?;
-            let client = if request.url.scheme() == "http" {
-                self.client_h2c.as_ref().unwrap_or(&self.client)
+            let resp = if proxied {
+                if is_http {
+                    if self.http_h2c {
+                        self.client_proxy_h2c
+                            .as_ref()
+                            .expect("proxied h2c client built with proxy runtime")
+                            .request(req)
+                            .await
+                    } else {
+                        self.client_proxy
+                            .as_ref()
+                            .expect("proxy client built with proxy runtime")
+                            .request(req)
+                            .await
+                    }
+                } else {
+                    self.client_proxy
+                        .as_ref()
+                        .expect("proxy client built with proxy runtime")
+                        .request(req)
+                        .await
+                }
+            } else if is_http {
+                self.client_h2c
+                    .as_ref()
+                    .unwrap_or(&self.client)
+                    .request(req)
+                    .await
             } else {
-                &self.client
+                self.client.request(req).await
             };
-            let resp = client.request(req).await;
             match resp {
                 Ok(resp) => {
+                    if proxied && resp.status().as_u16() == 407 {
+                        return Err(SendError::Transport(
+                            "proxy error: proxy authentication required (407)".into(),
+                        ));
+                    }
                     let status = resp.status();
                     let headers = resp.headers().clone();
                     let body = resp
                         .into_body()
                         .collect()
                         .await
-                        .map_err(|e| SendError::Transport(e.to_string()))?
+                        .map_err(|e| SendError::Transport(error_chain(&e)))?
                         .to_bytes();
                     Ok::<Response, SendError>(Response::from_raw(
                         serialize_response(
@@ -483,7 +560,7 @@ impl HttpStack {
                         },
                     ))
                 }
-                Err(e) => Err(SendError::Transport(e.to_string())),
+                Err(e) => Err(SendError::Transport(error_chain(&e))),
             }
         })
         .await;
@@ -571,9 +648,25 @@ impl HttpStack {
         let port = url
             .port_or_known_default()
             .unwrap_or(if secure { 443 } else { 80 });
+        let use_proxy = match self.proxy.as_ref() {
+            Some(proxy) => {
+                let uri: hyper::Uri = url.as_str().parse().map_err(|e| {
+                    SendError::Transport(format!("invalid URL for proxy routing '{url}': {e}"))
+                })?;
+                proxy.should_proxy(&uri)
+            }
+            None => false,
+        };
         self.politeness_wait(&host).await;
         let outcome = self
-            .send_raw_inner(&host, port, secure, payload, read_timeout)
+            .send_raw_inner(
+                &host,
+                port,
+                secure,
+                payload,
+                read_timeout,
+                use_proxy.then_some(self.proxy.as_ref()).flatten(),
+            )
             .await;
         self.release_host(&host);
         outcome
@@ -586,24 +679,45 @@ impl HttpStack {
         secure: bool,
         payload: &[u8],
         read_timeout: Duration,
+        proxy: Option<&ProxyRuntime>,
     ) -> Result<RawProbeOutcome, SendError> {
-        let tcp = tokio::time::timeout(read_timeout, tokio::net::TcpStream::connect((host, port)))
-            .await
-            .map_err(|_| SendError::Timeout(read_timeout))?
-            .map_err(|e| SendError::Transport(e.to_string()))?;
-        let mut stream: Box<dyn RawStream> = if secure {
-            let name = host.trim_start_matches('[').trim_end_matches(']');
-            let server_name = ServerName::try_from(name.to_string()).map_err(|e| {
-                SendError::Transport(format!("invalid TLS server name '{host}': {e}"))
-            })?;
-            let connector = tokio_rustls::TlsConnector::from(Arc::clone(&self.tls_config));
-            let tls = tokio::time::timeout(read_timeout, connector.connect(server_name, tcp))
+        let mut stream: Box<dyn RawStream> = match proxy {
+            Some(proxy) => {
+                let tunnel = connect_tunnel_stream(
+                    &proxy.proxy_uri,
+                    proxy.auth.as_ref(),
+                    host,
+                    port,
+                    read_timeout,
+                )
+                .await
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        SendError::Timeout(read_timeout)
+                    } else {
+                        SendError::Transport(e.to_string())
+                    }
+                })?;
+                if secure {
+                    Box::new(tls_handshake(&self.tls_config, host, tunnel, read_timeout).await?)
+                } else {
+                    Box::new(tunnel)
+                }
+            }
+            None => {
+                let tcp = tokio::time::timeout(
+                    read_timeout,
+                    tokio::net::TcpStream::connect((host, port)),
+                )
                 .await
                 .map_err(|_| SendError::Timeout(read_timeout))?
-                .map_err(|e| SendError::Transport(format!("TLS handshake failed: {e}")))?;
-            Box::new(tls)
-        } else {
-            Box::new(tcp)
+                .map_err(|e| SendError::Transport(e.to_string()))?;
+                if secure {
+                    Box::new(tls_handshake(&self.tls_config, host, tcp, read_timeout).await?)
+                } else {
+                    Box::new(tcp)
+                }
+            }
         };
         tokio::time::timeout(read_timeout, stream.write_all(payload))
             .await
@@ -669,6 +783,25 @@ impl HttpStack {
     }
 }
 
+async fn tls_handshake<S>(
+    tls_config: &Arc<rustls::ClientConfig>,
+    host: &str,
+    stream: S,
+    timeout: Duration,
+) -> Result<tokio_rustls::client::TlsStream<S>, SendError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let name = host.trim_start_matches('[').trim_end_matches(']');
+    let server_name = ServerName::try_from(name.to_string())
+        .map_err(|e| SendError::Transport(format!("invalid TLS server name '{host}': {e}")))?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls_config));
+    tokio::time::timeout(timeout, connector.connect(server_name, stream))
+        .await
+        .map_err(|_| SendError::Timeout(timeout))?
+        .map_err(|e| SendError::Transport(format!("TLS handshake failed: {e}")))
+}
+
 trait RawStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> RawStream for T {}
 
@@ -679,6 +812,37 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
 
 fn default_tls_config() -> rustls::ClientConfig {
     build_tls_config(&TlsConfig::default()).expect("default TLS configuration is valid")
+}
+
+fn https_connector<C>(
+    connector: C,
+    tls_config: &rustls::ClientConfig,
+    http2: bool,
+) -> HttpsConnector<C> {
+    let base = HttpsConnectorBuilder::new()
+        .with_tls_config(tls_config.clone())
+        .https_or_http();
+    if http2 {
+        base.enable_http1().enable_http2().wrap_connector(connector)
+    } else {
+        base.enable_http1().wrap_connector(connector)
+    }
+}
+
+fn build_client<C>(connector: C) -> Client<C, Full<Bytes>>
+where
+    C: Connect + Clone,
+{
+    Client::builder(TokioExecutor::new()).build(connector)
+}
+
+fn build_h2c_client<C>(connector: C) -> Client<C, Full<Bytes>>
+where
+    C: Connect + Clone,
+{
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder.http2_only(true);
+    builder.build(connector)
 }
 
 fn build_tls_config(tls: &TlsConfig) -> Result<rustls::ClientConfig, StackInitError> {
@@ -1033,6 +1197,19 @@ fn serialize_response(
     Bytes::from(out)
 }
 
+/// Render an error and its full source chain so connector/proxy causes survive
+/// hyper's terse `Display` (`client error (Connect)`).
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -1185,7 +1362,7 @@ impl vane_core::active::AuditHttp for StackAuditHttp<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vane_core::config::ScanConfig;
+    use vane_core::config::{ProxyConfig, ScanConfig};
 
     /// Minimal one-shot HTTP/1.1 test server: reads one request, writes one response.
     async fn serve_once(
@@ -2154,5 +2331,703 @@ mod tests {
         assert!(outcome.statuses.is_empty());
         assert!(outcome.first_byte_elapsed.is_none());
         assert!(outcome.elapsed >= Duration::from_millis(70));
+    }
+
+    // ------------------------------------------------------ proxy fixtures
+
+    #[derive(Debug, Clone)]
+    struct ProxyHit {
+        method: String,
+        target: String,
+        proxy_auth: Option<String>,
+        host: Option<String>,
+    }
+
+    async fn spawn_proxy(
+        required_auth: Option<&str>,
+    ) -> (u16, Arc<Mutex<Vec<ProxyHit>>>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let required_auth = required_auth.map(str::to_string);
+        let shared = hits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    continue;
+                };
+                let hits = shared.clone();
+                let required = required_auth.clone();
+                tokio::spawn(async move {
+                    let _ = serve_proxy_connection(&mut client, hits, required).await;
+                });
+            }
+        });
+        (addr.port(), hits, handle)
+    }
+
+    async fn serve_proxy_connection(
+        client: &mut tokio::net::TcpStream,
+        hits: Arc<Mutex<Vec<ProxyHit>>>,
+        required_auth: Option<String>,
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (head, body) = read_http(client).await;
+        let mut first_line = head.lines().next().unwrap_or("").split_whitespace();
+        let method = first_line.next().unwrap_or("").to_string();
+        let target = first_line.next().unwrap_or("").to_string();
+        let version = first_line.next().unwrap_or("HTTP/1.1").to_string();
+        let proxy_auth = header_value(&head, "proxy-authorization");
+        let host = header_value(&head, "host");
+        hits.lock().unwrap().push(ProxyHit {
+            method: method.clone(),
+            target: target.clone(),
+            proxy_auth: proxy_auth.clone(),
+            host,
+        });
+        if let Some(expected) = required_auth.as_deref() {
+            if proxy_auth.as_deref() != Some(expected) {
+                client
+                    .write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"vane-test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
+                let _ = client.shutdown().await;
+                return Ok(());
+            }
+        }
+        if method == "CONNECT" {
+            let (upstream_host, upstream_port) = target.rsplit_once(':').ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "bad CONNECT target")
+            })?;
+            let upstream_port: u16 = upstream_port.parse().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "bad CONNECT port")
+            })?;
+            let mut upstream =
+                tokio::net::TcpStream::connect((upstream_host, upstream_port)).await?;
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            client.flush().await?;
+            let _ = tokio::io::copy_bidirectional(client, &mut upstream).await;
+            return Ok(());
+        }
+        let uri: hyper::Uri = target.parse().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "bad forward target")
+        })?;
+        let upstream_host = uri.host().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "forward target has no host",
+            )
+        })?;
+        let upstream_port = uri.port_u16().unwrap_or(80);
+        let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let mut upstream = tokio::net::TcpStream::connect((upstream_host, upstream_port)).await?;
+        let mut forwarded = format!("{method} {path} {version}\r\n");
+        for line in head.lines().skip(1) {
+            if line.is_empty() {
+                continue;
+            }
+            let Some((name, _)) = line.split_once(':') else {
+                continue;
+            };
+            if matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "proxy-authorization" | "proxy-connection" | "connection"
+            ) {
+                continue;
+            }
+            forwarded.push_str(line);
+            forwarded.push_str("\r\n");
+        }
+        forwarded.push_str("Connection: close\r\n\r\n");
+        upstream.write_all(forwarded.as_bytes()).await?;
+        if !body.is_empty() {
+            upstream.write_all(body.as_bytes()).await?;
+        }
+        upstream.flush().await?;
+        let mut response = Vec::new();
+        upstream.read_to_end(&mut response).await?;
+        client.write_all(&response).await?;
+        let _ = client.shutdown().await;
+        Ok(())
+    }
+
+    async fn serve_capture_once(
+        body: &'static [u8],
+    ) -> (
+        String,
+        Arc<Mutex<Option<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let shared = captured.clone();
+        let handle = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (head, body_in) = read_http(&mut stream).await;
+            *shared.lock().unwrap() = Some(format!("{head}\n{body_in}"));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+            let _ = stream.shutdown().await;
+        });
+        (
+            format!("http://{}:{}", addr.ip(), addr.port()),
+            captured,
+            handle,
+        )
+    }
+
+    fn serve_tls_h2_probe_once(pki: &TestPki) -> (u16, tokio::task::JoinHandle<()>) {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio_rustls::TlsAcceptor;
+
+        let mut sc = tls_server_config(pki, false, false);
+        sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(sc));
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(tls) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+            let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                let body = format!(
+                    "{:?};proxy-auth={}",
+                    req.version(),
+                    req.headers().contains_key("proxy-authorization")
+                );
+                Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap(),
+                )
+            });
+            if negotiated_h2 {
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            } else {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            }
+        });
+        (addr.port(), handle)
+    }
+
+    fn serve_h2c_probe_once() -> (u16, tokio::task::JoinHandle<()>) {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                let body = format!(
+                    "{:?};proxy-auth={}",
+                    req.version(),
+                    req.headers().contains_key("proxy-authorization")
+                );
+                Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tcp), service)
+                .await;
+        });
+        (addr.port(), handle)
+    }
+
+    fn serve_raw_http_once() -> (u16, Arc<Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let shared = captured.clone();
+        let handle = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let mut total = 0usize;
+            while total < buf.len() {
+                let Ok(n) = stream.read(&mut buf[total..]).await else {
+                    break;
+                };
+                total += n;
+                if n == 0 || buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            *shared.lock().unwrap() = buf[..total].to_vec();
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nraw-tunnel",
+                )
+                .await;
+            let _ = stream.shutdown().await;
+        });
+        (addr.port(), captured, handle)
+    }
+
+    #[test]
+    fn proxy_config_validation_and_no_proxy_matching() {
+        let empty = ProxyConfig::default();
+        assert!(ProxyRuntime::from_config(&empty).unwrap().is_none());
+
+        let cfg = ProxyConfig {
+            url: Some("http://user:secret@127.0.0.1:8080".into()),
+            no_proxy: vec![
+                "localhost".into(),
+                ".internal.test".into(),
+                "10.0.0.0/8".into(),
+                "example.org".into(),
+            ],
+        };
+        let runtime = ProxyRuntime::from_config(&cfg).unwrap().unwrap();
+        assert_eq!(runtime.auth.as_ref().unwrap(), "Basic dXNlcjpzZWNyZXQ=");
+        assert!(runtime.should_proxy(&"http://public.test/".parse().unwrap()));
+        assert!(runtime.should_proxy(&"https://public.test/".parse().unwrap()));
+        assert!(!runtime.should_proxy(&"http://localhost/".parse().unwrap()));
+        assert!(!runtime.should_proxy(&"http://localhost:1234/".parse().unwrap()));
+        assert!(!runtime.should_proxy(&"http://api.internal.test/".parse().unwrap()));
+        assert!(!runtime.should_proxy(&"http://10.1.2.3/".parse().unwrap()));
+        assert!(!runtime.should_proxy(&"http://example.org/".parse().unwrap()));
+        assert!(!runtime.should_proxy(&"http://sub.example.org/".parse().unwrap()));
+        assert!(runtime.should_proxy(&"http://notexample.org/".parse().unwrap()));
+
+        // Scheme-less host:port defaults to http://; `*` bypasses everything.
+        let star = ProxyConfig {
+            url: Some("127.0.0.1:8080".into()),
+            no_proxy: vec!["*".into()],
+        };
+        let runtime = ProxyRuntime::from_config(&star).unwrap().unwrap();
+        assert_eq!(runtime.proxy_uri.port_u16(), Some(8080));
+        assert!(!runtime.should_proxy(&"http://anything.test/".parse().unwrap()));
+
+        let trailing = ProxyConfig {
+            url: Some("http://127.0.0.1:8080/".into()),
+            no_proxy: Vec::new(),
+        };
+        assert!(ProxyRuntime::from_config(&trailing).unwrap().is_some());
+
+        for (url, needle) in [
+            ("", "empty"),
+            ("   ", "empty"),
+            ("socks5://127.0.0.1:1080", "only http://"),
+            ("https://proxy.test:443", "only http://"),
+            ("http://", "host"),
+            ("http://127.0.0.1:0", "non-zero"),
+            ("http://127.0.0.1:8080/path", "without path"),
+            ("http://127.0.0.1:8080/?q=1", "without path"),
+            ("http://127.0.0.1:8080/#fragment", "without path"),
+        ] {
+            let cfg = ProxyConfig {
+                url: Some(url.into()),
+                no_proxy: Vec::new(),
+            };
+            let err = ProxyRuntime::from_config(&cfg).unwrap_err();
+            assert!(
+                err.contains(needle),
+                "proxy url {url:?} error {err:?} should mention {needle:?}"
+            );
+        }
+
+        // Credentials in rejected URLs are never echoed back.
+        for url in [
+            "https://user:supersecret@proxy.test:443",
+            "http://user:supersecret@127.0.0.1:0",
+            "http://user:supersecret@127.0.0.1:notaport",
+            "http://user:supersecret@127.0.0.1:8080/path",
+            "socks5://user:supersecret@proxy.test:1080",
+        ] {
+            let cfg = ProxyConfig {
+                url: Some(url.into()),
+                no_proxy: Vec::new(),
+            };
+            let err = ProxyRuntime::from_config(&cfg).unwrap_err();
+            assert!(!err.contains("supersecret"), "userinfo leaked: {err}");
+            assert!(!err.contains("user:"), "userinfo leaked: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_forward_proxy_uses_absolute_form_and_basic_auth() {
+        let (origin, captured, origin_handle) = serve_capture_once(b"via-forward").await;
+        let expected_auth = "Basic cHJveHl1c2VyOnByb3h5cGFzcw==";
+        let (proxy_port, hits, proxy_handle) = spawn_proxy(Some(expected_auth)).await;
+
+        let mut cfg = cfg_no_throttle();
+        cfg.proxy.url = Some(format!("http://proxyuser:proxypass@127.0.0.1:{proxy_port}"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let url: url::Url = format!("{origin}/hello?x=1").parse().unwrap();
+        let resp = stack.send(Request::get(url), &policy).await.unwrap();
+        origin_handle.await.unwrap();
+
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"via-forward");
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].method, "GET");
+        assert_eq!(hits[0].target, format!("{origin}/hello?x=1"));
+        assert_eq!(hits[0].proxy_auth.as_deref(), Some(expected_auth));
+        assert_eq!(hits[0].host.as_deref(), origin.strip_prefix("http://"));
+        drop(hits);
+
+        let origin_head = captured.lock().unwrap().clone().unwrap();
+        assert!(
+            origin_head.starts_with("GET /hello?x=1 HTTP/1.1\r\n"),
+            "origin must receive origin-form target: {origin_head}"
+        );
+        assert!(
+            header_value(&origin_head, "proxy-authorization").is_none(),
+            "proxy credentials must not reach the origin: {origin_head}"
+        );
+        proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn redirects_and_session_login_run_through_forward_proxy() {
+        let (origin, state) = auth_server().await;
+        let expected_auth = "Basic cHJveHl1c2VyOnByb3h5cGFzcw==";
+        let (proxy_port, hits, proxy_handle) = spawn_proxy(Some(expected_auth)).await;
+        let mut cfg = session_cfg(&origin);
+        cfg.proxy.url = Some(format!("http://proxyuser:proxypass@127.0.0.1:{proxy_port}"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        let info = stack.login().await.unwrap();
+        assert!(info.authenticated, "{info:?}");
+        assert_eq!(info.login_status, Some(200));
+        assert_eq!(state.logins(), 1);
+
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("{origin}/protected").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"secret area");
+
+        let hits = hits.lock().unwrap();
+        assert!(hits.len() >= 3, "login redirect + protected: {hits:?}");
+        for hit in hits.iter() {
+            assert_eq!(
+                hit.method,
+                if hit.target.ends_with("/login") {
+                    "POST"
+                } else {
+                    "GET"
+                }
+            );
+            assert!(
+                hit.target.starts_with(&origin),
+                "forward proxy requires absolute-form target: {}",
+                hit.target
+            );
+            assert_eq!(hit.proxy_auth.as_deref(), Some(expected_auth));
+        }
+        assert!(hits.iter().any(|h| h.target.ends_with("/login")));
+        assert!(hits.iter().any(|h| h.target.ends_with("/protected")));
+        assert!(!stack.traffic().is_empty());
+        proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn https_connect_tunnel_custom_ca_and_mtls_work() {
+        let pki = test_pki();
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = write_pem(&dir, "ca.pem", &pki.ca_pem);
+        let cert_path = write_pem(&dir, "client.pem", &pki.client_cert_pem);
+        let key_path = write_pem(&dir, "client-key.pem", &pki.client_key_pem);
+        let (port, handle) = serve_tls_once(
+            tls_server_config(&pki, true, false),
+            "200 OK",
+            b"mtls-proxy-ok",
+        );
+        let expected_auth = "Basic cHJveHl1c2VyOnByb3h5cGFzcw==";
+        let (proxy_port, hits, proxy_handle) = spawn_proxy(Some(expected_auth)).await;
+
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.ca_file = Some(ca_path);
+        cfg.tls.client_cert = Some(cert_path);
+        cfg.tls.client_key = Some(key_path);
+        cfg.proxy.url = Some(format!("http://proxyuser:proxypass@127.0.0.1:{proxy_port}"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"mtls-proxy-ok");
+
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].method, "CONNECT");
+        assert_eq!(hits[0].target, format!("127.0.0.1:{port}"));
+        assert_eq!(hits[0].proxy_auth.as_deref(), Some(expected_auth));
+        drop(hits);
+        proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn https_connect_keeps_alpn_h2_and_hides_proxy_auth() {
+        let pki = test_pki();
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = write_pem(&dir, "ca.pem", &pki.ca_pem);
+        let (port, handle) = serve_tls_h2_probe_once(&pki);
+        let expected_auth = "Basic cHJveHl1c2VyOnByb3h5cGFzcw==";
+        let (proxy_port, hits, proxy_handle) = spawn_proxy(Some(expected_auth)).await;
+
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.ca_file = Some(ca_path);
+        cfg.proxy.url = Some(format!("http://proxyuser:proxypass@127.0.0.1:{proxy_port}"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        handle.abort();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"HTTP/2.0;proxy-auth=false");
+
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].method, "CONNECT");
+        assert_eq!(hits[0].target, format!("127.0.0.1:{port}"));
+        assert_eq!(hits[0].proxy_auth.as_deref(), Some(expected_auth));
+        drop(hits);
+        proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn h2c_over_proxy_tunnels_with_connect() {
+        let (port, handle) = serve_h2c_probe_once();
+        let expected_auth = "Basic cHJveHl1c2VyOnByb3h5cGFzcw==";
+        let (proxy_port, hits, proxy_handle) = spawn_proxy(Some(expected_auth)).await;
+
+        let mut cfg = cfg_no_throttle();
+        cfg.http.h2c = true;
+        cfg.proxy.url = Some(format!("http://proxyuser:proxypass@127.0.0.1:{proxy_port}"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("http://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        handle.abort();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"HTTP/2.0;proxy-auth=false");
+
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].method, "CONNECT");
+        assert_eq!(hits[0].target, format!("127.0.0.1:{port}"));
+        assert_eq!(hits[0].proxy_auth.as_deref(), Some(expected_auth));
+        drop(hits);
+        proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_auth_failures_surface_as_transport_errors() {
+        let expected_auth = "Basic cHJveHl1c2VyOnByb3h5cGFzcw==";
+        let (proxy_port, _hits, proxy_handle) = spawn_proxy(Some(expected_auth)).await;
+
+        // Forward HTTP proxy 407.
+        let mut cfg = cfg_no_throttle();
+        cfg.proxy.url = Some(format!("http://127.0.0.1:{proxy_port}"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let err = stack
+            .send(
+                Request::get("http://127.0.0.1:9/".parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, SendError::Transport(_))
+                && msg.contains("proxy error")
+                && msg.contains("(407)"),
+            "forward 407 must be a proxy transport error: {msg}"
+        );
+
+        // CONNECT 407.
+        let err = stack
+            .send(
+                Request::get("https://127.0.0.1:9/".parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, SendError::Transport(_))
+                && msg.contains("proxy error")
+                && msg.contains("(407)"),
+            "CONNECT 407 must be a proxy transport error: {msg}"
+        );
+
+        // Refused proxy connection surfaces the connector cause.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let mut cfg = cfg_no_throttle();
+        cfg.proxy.url = Some(format!("http://127.0.0.1:{dead_port}"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let err = stack
+            .send(
+                Request::get("http://127.0.0.1:9/".parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, SendError::Transport(_)) && msg.contains("proxy error"),
+            "dead proxy must be a proxy transport error: {msg}"
+        );
+        proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn no_proxy_bypasses_forward_proxy() {
+        let (origin, _captured, origin_handle) = serve_capture_once(b"direct-hit").await;
+        let (proxy_port, hits, proxy_handle) = spawn_proxy(None).await;
+        let mut cfg = cfg_no_throttle();
+        cfg.proxy.url = Some(format!("http://127.0.0.1:{proxy_port}"));
+        cfg.proxy.no_proxy = vec!["127.0.0.1".into()];
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("{origin}/direct").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        origin_handle.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"direct-hit");
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "no_proxy destination must bypass the proxy"
+        );
+        proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn raw_probes_tunnel_http_and_https_through_connect() {
+        // Plain HTTP raw probe must be tunneled with CONNECT and preserve bytes.
+        let (origin_port, captured, origin_handle) = serve_raw_http_once();
+        let expected_auth = "Basic cHJveHl1c2VyOnByb3h5cGFzcw==";
+        let (proxy_port, hits, proxy_handle) = spawn_proxy(Some(expected_auth)).await;
+        let mut cfg = cfg_no_throttle();
+        cfg.proxy.url = Some(format!("http://proxyuser:proxypass@127.0.0.1:{proxy_port}"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        let url: url::Url = format!("http://127.0.0.1:{origin_port}/raw?x=1")
+            .parse()
+            .unwrap();
+        let payload =
+            b"GET /raw?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Probe: exact\r\nConnection: close\r\n\r\n";
+        let outcome = stack
+            .send_raw(&url, payload, Duration::from_millis(500))
+            .await
+            .unwrap();
+        origin_handle.await.unwrap();
+        assert_eq!(outcome.statuses, vec![200]);
+        assert!(outcome.raw.windows(10).any(|w| w == b"raw-tunnel"));
+        assert_eq!(
+            captured.lock().unwrap().as_slice(),
+            payload,
+            "raw probe bytes must be preserved through CONNECT"
+        );
+        {
+            let hits = hits.lock().unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].method, "CONNECT");
+            assert_eq!(hits[0].target, format!("127.0.0.1:{origin_port}"));
+            assert_eq!(hits[0].proxy_auth.as_deref(), Some(expected_auth));
+        }
+        proxy_handle.abort();
+
+        // HTTPS raw probe: CONNECT tunnel, TLS with custom CA, then raw bytes.
+        let pki = test_pki();
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = write_pem(&dir, "ca.pem", &pki.ca_pem);
+        let (tls_port, tls_handle) = serve_tls_once(
+            tls_server_config(&pki, false, false),
+            "200 OK",
+            b"raw-https-tunnel",
+        );
+        let (proxy_port, hits, proxy_handle) = spawn_proxy(Some(expected_auth)).await;
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.ca_file = Some(ca_path);
+        cfg.proxy.url = Some(format!("http://proxyuser:proxypass@127.0.0.1:{proxy_port}"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        let url: url::Url = format!("https://127.0.0.1:{tls_port}/").parse().unwrap();
+        let outcome = stack
+            .send_raw(
+                &url,
+                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap();
+        tls_handle.await.unwrap();
+        assert_eq!(outcome.statuses, vec![200]);
+        assert!(outcome.raw.windows(16).any(|w| w == b"raw-https-tunnel"));
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].method, "CONNECT");
+        assert_eq!(hits[0].target, format!("127.0.0.1:{tls_port}"));
+        assert_eq!(hits[0].proxy_auth.as_deref(), Some(expected_auth));
+        drop(hits);
+        proxy_handle.abort();
     }
 }

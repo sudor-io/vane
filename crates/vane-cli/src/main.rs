@@ -98,6 +98,35 @@ impl HttpArgs {
     }
 }
 
+#[derive(Args, Clone, Debug, Default)]
+struct ProxyArgs {
+    /// Route HTTP(S) traffic through an upstream HTTP proxy
+    /// (http://[user:pass@]host[:port]); http:// requests are forwarded and
+    /// https:// requests and raw probes tunnel via CONNECT.
+    #[arg(long, value_name = "URL")]
+    proxy: Option<String>,
+    /// Destination hosts that bypass the proxy: comma-separated domains,
+    /// leading-dot domains, IPs, CIDRs, or * (repeatable).
+    #[arg(long = "no-proxy", value_name = "HOSTS")]
+    no_proxy: Vec<String>,
+}
+
+impl ProxyArgs {
+    fn apply(&self, cfg: &mut ScanConfig) {
+        if let Some(url) = &self.proxy {
+            cfg.proxy.url = Some(url.clone());
+        }
+        for list in &self.no_proxy {
+            for entry in list.split(',') {
+                let entry = entry.trim();
+                if !entry.is_empty() {
+                    cfg.proxy.no_proxy.push(entry.to_string());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Args)]
 struct FuzzArgs {
     /// Path to a raw HTTP request file (Burp Repeater/Intruder-style input).
@@ -169,6 +198,9 @@ struct FuzzArgs {
     /// HTTP protocol options.
     #[command(flatten)]
     http: HttpArgs,
+    /// Upstream HTTP proxy options (captured, fuzzing, crawls, raw probes).
+    #[command(flatten)]
+    proxy: ProxyArgs,
 }
 
 #[derive(Subcommand)]
@@ -190,6 +222,9 @@ enum Commands {
         /// HTTP protocol options.
         #[command(flatten)]
         http: HttpArgs,
+        /// Upstream HTTP proxy options.
+        #[command(flatten)]
+        proxy: ProxyArgs,
     },
     /// Show which audit phases a preset activates (tier-ladder introspection).
     Phases {
@@ -242,6 +277,9 @@ enum Commands {
         /// HTTP protocol options.
         #[command(flatten)]
         http: HttpArgs,
+        /// Upstream HTTP proxy options.
+        #[command(flatten)]
+        proxy: ProxyArgs,
     },
     /// Fuzz decoded insertion points with payload sets, attacks, and matchers.
     Fuzz(Box<FuzzArgs>),
@@ -496,6 +534,7 @@ async fn run_fuzz(args: FuzzArgs) -> Result<()> {
     }
     args.tls.apply(&mut cfg);
     args.http.apply(&mut cfg)?;
+    args.proxy.apply(&mut cfg);
 
     let points = vane_fuzz::discover_positions(&base, &cfg);
     if args.list_positions {
@@ -643,6 +682,7 @@ async fn main() -> Result<()> {
             no_redirect,
             tls,
             http,
+            proxy,
         } => {
             let raw = std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?;
             let request = parse_raw_request(&raw, url.as_deref())?;
@@ -654,6 +694,7 @@ async fn main() -> Result<()> {
             }
             tls.apply(&mut cfg);
             http.apply(&mut cfg)?;
+            proxy.apply(&mut cfg);
             let stack = HttpStack::new(&cfg)?;
             let policy = SendPolicy::from_config(&cfg);
             let started = Instant::now();
@@ -753,6 +794,7 @@ async fn main() -> Result<()> {
             nuclei_phase,
             tls,
             http,
+            proxy,
         } => {
             let fail_threshold = match fail_on.as_deref() {
                 Some(raw) => Some(Severity::parse(raw).ok_or_else(|| {
@@ -821,6 +863,7 @@ async fn main() -> Result<()> {
             }
             tls.apply(&mut cfg);
             http.apply(&mut cfg)?;
+            proxy.apply(&mut cfg);
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_signal = cancel.clone();
             let signal_task = tokio::spawn(async move {
