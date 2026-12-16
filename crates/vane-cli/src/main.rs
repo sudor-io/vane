@@ -72,6 +72,32 @@ impl TlsArgs {
     }
 }
 
+#[derive(Args, Clone, Debug, Default)]
+struct HttpArgs {
+    /// Force HTTP/1.1 (disable HTTP/2 ALPN negotiation and cleartext h2c).
+    #[arg(long, conflicts_with = "h2c")]
+    http1: bool,
+    /// Use cleartext HTTP/2 prior knowledge (h2c) for http:// targets.
+    #[arg(long, conflicts_with = "http1")]
+    h2c: bool,
+}
+
+impl HttpArgs {
+    fn apply(&self, cfg: &mut ScanConfig) -> Result<()> {
+        if self.http1 {
+            cfg.http.http2 = false;
+            cfg.http.h2c = false;
+        }
+        if self.h2c {
+            cfg.http.h2c = true;
+        }
+        if cfg.http.h2c && !cfg.http.http2 {
+            anyhow::bail!("http.h2c requires http.http2 = true");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Args)]
 struct FuzzArgs {
     /// Path to a raw HTTP request file (Burp Repeater/Intruder-style input).
@@ -140,6 +166,9 @@ struct FuzzArgs {
     /// TLS client options for HTTPS targets.
     #[command(flatten)]
     tls: TlsArgs,
+    /// HTTP protocol options.
+    #[command(flatten)]
+    http: HttpArgs,
 }
 
 #[derive(Subcommand)]
@@ -158,6 +187,9 @@ enum Commands {
         /// TLS client options for HTTPS targets.
         #[command(flatten)]
         tls: TlsArgs,
+        /// HTTP protocol options.
+        #[command(flatten)]
+        http: HttpArgs,
     },
     /// Show which audit phases a preset activates (tier-ladder introspection).
     Phases {
@@ -207,6 +239,9 @@ enum Commands {
         /// TLS client options for HTTPS targets.
         #[command(flatten)]
         tls: TlsArgs,
+        /// HTTP protocol options.
+        #[command(flatten)]
+        http: HttpArgs,
     },
     /// Fuzz decoded insertion points with payload sets, attacks, and matchers.
     Fuzz(Box<FuzzArgs>),
@@ -460,6 +495,7 @@ async fn run_fuzz(args: FuzzArgs) -> Result<()> {
         cfg.execution.redirect = RedirectPolicy::Never;
     }
     args.tls.apply(&mut cfg);
+    args.http.apply(&mut cfg)?;
 
     let points = vane_fuzz::discover_positions(&base, &cfg);
     if args.list_positions {
@@ -606,6 +642,7 @@ async fn main() -> Result<()> {
             url,
             no_redirect,
             tls,
+            http,
         } => {
             let raw = std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?;
             let request = parse_raw_request(&raw, url.as_deref())?;
@@ -616,6 +653,7 @@ async fn main() -> Result<()> {
                 cfg.execution.redirect = RedirectPolicy::Never;
             }
             tls.apply(&mut cfg);
+            http.apply(&mut cfg)?;
             let stack = HttpStack::new(&cfg)?;
             let policy = SendPolicy::from_config(&cfg);
             let started = Instant::now();
@@ -714,6 +752,7 @@ async fn main() -> Result<()> {
             nuclei_templates,
             nuclei_phase,
             tls,
+            http,
         } => {
             let fail_threshold = match fail_on.as_deref() {
                 Some(raw) => Some(Severity::parse(raw).ok_or_else(|| {
@@ -781,6 +820,7 @@ async fn main() -> Result<()> {
                 eprintln!("· OAST listener enabled for Nuclei interactsh placeholders");
             }
             tls.apply(&mut cfg);
+            http.apply(&mut cfg)?;
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_signal = cancel.clone();
             let signal_task = tokio::spawn(async move {

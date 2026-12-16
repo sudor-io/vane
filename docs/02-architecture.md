@@ -51,12 +51,14 @@ vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
    └─► vane-fuzz ─► vane-core / vane-http
 ```
 
-**As-built status (Phases 5g–5h):** `vane-http` speaks HTTP/1.1 over
-`http://` and `https://` via `hyper-rustls` + rustls (`ring` provider,
-bundled Mozilla `webpki-roots`), with `[tls]` controls for custom PEM CA
-bundles, mTLS client certs, TLS 1.2/1.3 bounds, and an explicit insecure lab
-mode; raw framing probes also run over HTTPS with the same TLS config — see
-[`18-https.md`](18-https.md).
+**As-built status (Phases 5g–5i):** `vane-http` speaks HTTP/1.1 and HTTP/2
+over `http://` and `https://` via `hyper-rustls` + rustls (`ring` provider,
+bundled Mozilla `webpki-roots`): HTTPS negotiates `h2`/`http/1.1` via ALPN, and
+cleartext h2c prior knowledge is opt-in via `[http]`/`--h2c` (see
+[`19-http2.md`](19-http2.md)). `[tls]` controls custom PEM CA bundles, mTLS
+client certs, TLS 1.2/1.3 bounds, and an explicit insecure lab mode; raw
+framing probes remain HTTP/1.1 and run over HTTPS with the same TLS config —
+see [`18-https.md`](18-https.md).
 
 **As-built status (Phase 5f):** `vane-dsl::nuclei` adds a ProjectDiscovery
 Nuclei HTTP template compatibility layer beside the native YAML DSL; templates

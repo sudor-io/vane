@@ -4,7 +4,7 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5h complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 5i complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 JNDI/OGNL/SpEL gadget-chain confirmation, HTTP smuggling/client-side desync
 A5 checks, per-language code injection, stored/second-order XSS, nested
@@ -12,10 +12,10 @@ insertion points with location swapping, SQLite persistence with delta scans,
 checkpointed scan resume, SARIF/CI mode with a Docker image, the declarative
 YAML check DSL, ProjectDiscovery Nuclei HTTP template compatibility, HTTPS/TLS
 transport via rustls with Mozilla roots plus configurable CAs, mTLS client
-certs, TLS version bounds, and insecure lab mode, the MCP server control
-plane, the named preset registry, the fuzzer subcommand, and the 40→60 check
-corpus expansion work end-to-end
-(236 tests green, 60 built-in checks, 55 issue definitions, clippy clean,
+certs, TLS version bounds, and insecure lab mode, HTTP/2 via ALPN and opt-in
+cleartext h2c, the MCP server control plane, the named preset registry, the
+fuzzer subcommand, and the 40→60 check corpus expansion work end-to-end
+(244 tests green, 60 built-in checks, 55 issue definitions, clippy clean,
 release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
@@ -28,7 +28,8 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
 [docs/15-smuggling.md](docs/15-smuggling.md) for HTTP smuggling/desync,
 [docs/16-check-corpus.md](docs/16-check-corpus.md) for the 60-check corpus,
 [docs/17-nuclei.md](docs/17-nuclei.md) for Nuclei template compatibility, and
-[docs/18-https.md](docs/18-https.md) for HTTPS/TLS transport and controls.
+[docs/18-https.md](docs/18-https.md) for HTTPS/TLS transport and controls, and
+[docs/19-http2.md](docs/19-http2.md) for HTTP/2 transport.
 
 ## What it does today
 
@@ -36,6 +37,10 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
   page-capped). HTTPS uses rustls with the bundled Mozilla root store and
   normal certificate/hostname verification; redirects, sessions, active
   probes, and reports share the same scoped stack.
+- **Speaks HTTP/2**: HTTPS offers ALPN `h2` with HTTP/1.1 fallback by default;
+  cleartext h2c prior knowledge is opt-in (`[http] h2c = true` or `--h2c`).
+  `--http1` forces HTTP/1.1 on `scan`, `send`, and `fuzz`. Raw smuggling/desync
+  framing probes stay HTTP/1.1.
 - **Controls TLS**: `[tls]` config or `--insecure`, `--ca-file`,
   `--client-cert`/`--client-key`, and `--tls-min`/`--tls-max` on `scan`,
   `send`, and `fuzz`: custom PEM roots added beside Mozilla roots, mutual-TLS
@@ -305,6 +310,7 @@ medium/intrusive plus `ci`/`deep` config diffs).
 | [docs/16-check-corpus.md](docs/16-check-corpus.md) | **As-built** 40→60 check corpus expansion (Phase 5e): 20 new passive/active/OAST checks, 55 issue definitions, `#` URI encoding fix, verification, demo |
 | [docs/17-nuclei.md](docs/17-nuclei.md) | **As-built** Nuclei HTTP template compatibility (Phase 5f): supported subset, matchers/extractors/variables/OAST, synthetic issue ids, loaders/CLI, limits, verification, demo |
 | [docs/18-https.md](docs/18-https.md) | **As-built** HTTPS/TLS transport & controls (Phases 5g–5h): rustls/hyper-rustls connector, Mozilla roots, custom CA, mTLS, insecure mode, TLS version bounds, raw HTTPS probes, limits |
+| [docs/19-http2.md](docs/19-http2.md) | **As-built** HTTP/2 transport (Phase 5i): ALPN h2 with HTTP/1.1 fallback, opt-in cleartext h2c prior knowledge, `[http]`/CLI flags, raw-probe boundary, verification, demo, limits |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

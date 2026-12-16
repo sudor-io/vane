@@ -214,10 +214,10 @@ reports none of these.
 - Probes only target the first observed page's path per host and do not test
   every endpoint or HTTP method; a host with path-specific desync may require
   manual follow-up with `vane send`/`vane fuzz`.
-- The raw primitive is HTTP/1.1 only (HTTP/2 is not supported yet), does not
-  send session cookies, and is not part of the hyper traffic log. HTTPS probes
-  are supported through a TLS-wrapped raw stream using the stack's TLS
-  configuration.
+- The raw primitive is HTTP/1.1 only (the shared hyper stack supports HTTP/2
+  since Phase 5i, but raw framing probes bypass it), does not send session
+  cookies, and is not part of the hyper traffic log. HTTPS probes are supported
+  through a TLS-wrapped raw stream using the stack's TLS configuration.
 - No exploitation mode (no cross-user smuggling confirmation); detection stops
   at observing parser disagreement/desync responses.
 - Docs site and first external users remain the Phase 5 remainder.

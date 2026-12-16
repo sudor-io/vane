@@ -207,6 +207,7 @@ sending network traffic.
 - No OAST callback-aware payload templates yet (payloads are literal values;
   paste a minted callback URL from `vane mcp` if needed).
 - No fuzzer state persistence/resume or content-discovery response-similarity
-  filtering; HTTP/2 depends on the shared HTTP stack.
+  filtering; HTTP/2 comes from the shared HTTP stack (`--http1` / `--h2c`,
+  Phase 5i).
 - `VaneMcp` does not expose a fuzz tool yet; the library and CLI are the
   supported surface.

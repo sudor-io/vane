@@ -669,6 +669,44 @@ rejects a `max_version = "1.2"` client and accepts `min_version = "1.3"`;
 insecure mode accepts a private CA and raw HTTPS probe returns parsed `200`.
 236 tests green, fmt+clippy clean, release build ok.
 
+### Phase 5i — HTTP/2 transport (ALPN + h2c) — ✅ DONE
+
+- [x] `HttpConfig` in `ScanConfig` / `[http]` TOML (overlay-aware) with
+      `http2` (default `true`) and `h2c` (default `false`); defaults negotiate
+      HTTP/2 over TLS via ALPN with HTTP/1.1 fallback while leaving cleartext
+      HTTP/1.1 unchanged unless h2c is enabled, so existing presets need no
+      changes
+- [x] `vane-http` enables `hyper`/`hyper-util`/`hyper-rustls` HTTP/2 features;
+      the TLS connector offers ALPN `h2` + `http/1.1` when `http2 = true`, and
+      builds a second hyper client with `http2_only(true)` for opt-in
+      cleartext h2c prior knowledge (no HTTP/1.1 Upgrade dance)
+- [x] `HttpStack::new` rejects `h2c = true` with `http2 = false` before any
+      network work via `StackInitError::HttpConfig`; the same validation runs
+      in the CLI
+- [x] CLI `--http1` (force HTTP/1.1, clears both flags) and `--h2c` (enable
+      cleartext prior knowledge) flattened onto `scan`, `send`, and `fuzz`, with
+      clap conflict enforcement; MCP/preset scans inherit `[http]` through
+      `ScanConfig`
+- [x] Raw framing probes (`send_raw`) remain HTTP/1.1 plain/HTTPS and bypass
+      the HTTP/2 clients; documented as a smuggling/desync boundary
+- [x] Tests: `vane-http` ALPN h2 negotiation + HTTP/1.1 fallback, h2c prior
+      knowledge cleartext-only server, h2c-disabled rejection, invalid config
+      combination; `vane-core` `http_preset_overlays`; CLI `http2_cli.rs`
+      (3 tests) for conflict/validation/list-positions plumbing
+- [x] Docs: [`19-http2.md`](19-http2.md); updated
+      [`18-https.md`](18-https.md), [`15-smuggling.md`](15-smuggling.md),
+      [`13-fuzz.md`](13-fuzz.md), [`02-architecture.md`](02-architecture.md),
+      [`01-feature-map.md`](01-feature-map.md), and README
+- [x] Demo: `examples/http2-demo/` + `crates/vane-http/examples/http2_server.rs`
+      (HTTPS ALPN server plus h2c-only listener)
+
+**Exit demo (verified):** local demo target: default `vane send` over HTTPS
+reports `x-served-protocol: HTTP/2.0` while `--http1` reports `HTTP/1.1`;
+`vane scan http://127.0.0.1:18197/ --h2c --fail-on high` crawls the
+h2c-only fixture (2 pages, 0 crawl errors), finds the high reflected-XSS
+finding on `/vuln?q=hello`, and exits 2. 244 tests green, fmt+clippy clean,
+release build ok.
+
 ### Phase 5 — remaining
 
 - [ ] Docs site; first external users

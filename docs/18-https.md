@@ -1,6 +1,8 @@
 # HTTPS / TLS Transport and Controls — As-Built (Phases 5g–5h)
 
-`vane-http` speaks HTTP/1.1 over both `http://` and `https://`. HTTPS uses
+`vane-http` speaks HTTP/1.1 and HTTP/2 over `https://` (HTTP/2 arrives in
+Phase 5i — see [`19-http2.md`](19-http2.md)) and HTTP/1.1 or opt-in h2c over
+`http://`. HTTPS uses
 `hyper-rustls` + `rustls` with the `ring` crypto provider and the bundled
 Mozilla root store (`webpki-roots`), so public TLS targets work without
 external CA files or a native TLS library. Certificate hostname and chain
@@ -23,8 +25,8 @@ vane scan https://self-signed.lab/ --insecure --tls-max 1.2
 ## 1. Transport (Phase 5g)
 
 - `HttpStack` builds a `hyper_util::client::legacy::Client` over
-  `hyper_rustls::HttpsConnector<HttpConnector>` with HTTP/1.1 enabled and a
-  10-second TCP connect timeout. `supports()` accepts `http` and `https`;
+  `hyper_rustls::HttpsConnector<HttpConnector>` with HTTP/1.1 enabled (HTTP/2
+  added in Phase 5i) and a 10-second TCP connect timeout. `supports()` accepts `http` and `https`;
   other schemes still return `SendError::UnsupportedScheme`.
 - Default TLS client configuration: rustls safe default protocol versions
   (TLS 1.2 + TLS 1.3), ring provider, webpki-embedded Mozilla roots, no client
@@ -100,10 +102,13 @@ settings. The CLI exposes the same options on `scan`, `send`, and `fuzz`
 - Trust defaults to the bundled Mozilla store; `ca_file` adds private roots and
   `insecure` skips verification. CRL/OCSP policy controls, encrypted client
   keys, and cipher-suite selection are not configurable yet.
-- HTTP/1.1 only over TLS (no HTTP/2 or HTTP/3 yet); ALPN stays HTTP/1.1.
-- Raw framing probes run HTTP/1.1 over TLS; an HTTPS raw probe performs a
-  fresh TLS handshake before sending, so timing-based smuggling heuristics
-  should account for handshake latency when interpreting results.
+- HTTP/2 over TLS (ALPN h2 with HTTP/1.1 fallback) and opt-in cleartext h2c
+  shipped in Phase 5i; HTTP/3 is not implemented. See
+  [`19-http2.md`](19-http2.md).
+- Raw framing probes remain HTTP/1.1 over TLS (no h2 framing); an HTTPS raw
+  probe performs a fresh TLS handshake before sending, so timing-based
+  smuggling heuristics should account for handshake latency when interpreting
+  results.
 - The upstream rustls `ring` provider is used instead of aws-lc-rs to avoid a
   C/cmake build toolchain; the provider's deprecation note about missing
   post-quantum key exchange does not affect HTTP/1.1 template scanning.

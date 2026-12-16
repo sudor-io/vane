@@ -24,4 +24,5 @@ anyhow = { workspace = true }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+hyper = { workspace = true, features = ["server"] }
 tempfile = { workspace = true }

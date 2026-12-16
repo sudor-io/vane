@@ -23,6 +23,31 @@ pub struct ScanConfig {
     pub oast: OastConfig,
     pub session: SessionConfig,
     pub tls: TlsConfig,
+    pub http: HttpConfig,
+}
+
+/// HTTP transport protocol settings.
+///
+/// By default TLS connections negotiate HTTP/2 via ALPN (falling back to
+/// HTTP/1.1 when the server does not offer h2). Cleartext `http://` stays on
+/// HTTP/1.1 unless `h2c` enables HTTP/2 prior knowledge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HttpConfig {
+    /// Enable HTTP/2 (ALPN h2 over TLS with HTTP/1.1 fallback).
+    pub http2: bool,
+    /// Send HTTP/2 with prior knowledge (h2c) to cleartext `http://` targets.
+    /// Requires `http2 = true`.
+    pub h2c: bool,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            http2: true,
+            h2c: false,
+        }
+    }
 }
 
 /// TLS client settings for HTTPS targets.
@@ -464,6 +489,11 @@ impl ScanConfig {
         if t.max_version != td.max_version {
             out.tls.max_version = t.max_version.clone();
         }
+
+        let h = &overlay.http;
+        let hd = &od.http;
+        pick!(out.http.http2, h.http2, hd.http2);
+        pick!(out.http.h2c, h.h2c, hd.h2c);
         out
     }
 
@@ -619,6 +649,36 @@ max_version = "1.3"
         assert!(defaults.tls.ca_file.is_none());
         assert!(defaults.tls.client_cert.is_none());
         assert!(defaults.tls.client_key.is_none());
+    }
+
+    #[test]
+    fn http_preset_overlays() {
+        let defaults = ScanConfig::default();
+        assert!(defaults.http.http2);
+        assert!(!defaults.http.h2c);
+
+        let preset = ScanConfig::from_toml_str(
+            r#"
+[http]
+http2 = false
+h2c = false
+"#,
+        )
+        .unwrap();
+        let merged = defaults.overlay(&preset);
+        assert!(!merged.http.http2);
+        assert!(!merged.http.h2c);
+
+        // Enabling h2c alone keeps HTTP/2 enabled and picks up the flag.
+        let h2c = ScanConfig::from_toml_str(
+            "[http]
+h2c = true
+",
+        )
+        .unwrap();
+        let merged = defaults.overlay(&h2c);
+        assert!(merged.http.http2);
+        assert!(merged.http.h2c);
     }
 
     #[test]

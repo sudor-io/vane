@@ -22,7 +22,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use vane_core::active::RawProbeOutcome;
-use vane_core::config::TlsConfig;
+use vane_core::config::{HttpConfig, TlsConfig};
 use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
 use vane_core::SessionConfig;
 use vane_core::{RedirectPolicy, ScanConfig};
@@ -35,6 +35,8 @@ use cookie::CookieJar;
 pub enum StackInitError {
     #[error("invalid TLS configuration: {0}")]
     TlsConfig(String),
+    #[error("invalid HTTP configuration: {0}")]
+    HttpConfig(String),
     #[error("{role} PEM file '{path}': {detail}")]
     TlsPem {
         role: &'static str,
@@ -107,6 +109,8 @@ struct SessionRuntime {
 /// The scoped HTTP stack.
 pub struct HttpStack {
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    /// HTTP/2 prior-knowledge (h2c) cleartext client, present when enabled.
+    client_h2c: Option<Client<HttpsConnector<HttpConnector>, Full<Bytes>>>,
     /// TLS client configuration shared with raw (non-hyper) HTTPS probes.
     tls_config: Arc<rustls::ClientConfig>,
     /// Global rate limiter: minimum interval between sends.
@@ -131,11 +135,17 @@ pub struct HttpStack {
 
 impl HttpStack {
     pub fn new(cfg: &ScanConfig) -> Result<Self, StackInitError> {
+        if cfg.http.h2c && !cfg.http.http2 {
+            return Err(StackInitError::HttpConfig(
+                "http.h2c requires http.http2 = true".into(),
+            ));
+        }
         let tls_config = build_tls_config(&cfg.tls)?;
-        let mut stack = Self::with_tls_config(
+        let mut stack = Self::with_transport_config(
             cfg.execution.max_requests_per_second,
             cfg.execution.per_host_concurrency,
             tls_config,
+            &cfg.http,
         );
         if !cfg.session.cookies.is_empty() {
             stack
@@ -161,28 +171,54 @@ impl HttpStack {
     }
 
     pub fn from_limits(max_rps: Option<f64>, per_host_concurrency: usize) -> Self {
-        Self::with_tls_config(max_rps, per_host_concurrency, default_tls_config())
+        Self::with_transport_config(
+            max_rps,
+            per_host_concurrency,
+            default_tls_config(),
+            &HttpConfig::default(),
+        )
     }
 
-    fn with_tls_config(
+    fn with_transport_config(
         max_rps: Option<f64>,
         per_host_concurrency: usize,
         tls_config: rustls::ClientConfig,
+        http: &HttpConfig,
     ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         connector.enforce_http(false);
-        let https = HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config.clone())
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(connector);
-        let client = Client::builder(TokioExecutor::new()).build(https);
+        let (client, client_h2c) = if http.http2 {
+            let https = HttpsConnectorBuilder::new()
+                .with_tls_config(tls_config.clone())
+                .https_or_http()
+                .enable_http1()
+                .enable_http2()
+                .wrap_connector(connector);
+            let client = Client::builder(TokioExecutor::new()).build(https.clone());
+            let client_h2c = if http.h2c {
+                let mut builder = Client::builder(TokioExecutor::new());
+                builder.http2_only(true);
+                Some(builder.build(https))
+            } else {
+                None
+            };
+            (client, client_h2c)
+        } else {
+            let https = HttpsConnectorBuilder::new()
+                .with_tls_config(tls_config.clone())
+                .https_or_http()
+                .enable_http1()
+                .wrap_connector(connector);
+            let client = Client::builder(TokioExecutor::new()).build(https);
+            (client, None)
+        };
         let min_interval = max_rps
             .filter(|r| *r > 0.0)
             .map(|r| Duration::from_secs_f64(1.0 / r));
         Self {
             client,
+            client_h2c,
             tls_config: Arc::new(tls_config),
             min_interval,
             last_send: Mutex::new(None),
@@ -197,8 +233,9 @@ impl HttpStack {
         }
     }
 
-    /// HTTP/1.1 over `http://` and `https://` (TLS via rustls; trust roots
-    /// and protocol bounds come from [`TlsConfig`]).
+    /// HTTP over `http://` and `https://` (HTTP/1.1 plus HTTP/2 via ALPN or
+    /// opt-in h2c; TLS via rustls, with trust roots and protocol bounds from
+    /// [`TlsConfig`]).
     pub fn supports(&self, url: &url::Url) -> Result<(), SendError> {
         match url.scheme() {
             "http" | "https" => Ok(()),
@@ -417,7 +454,12 @@ impl HttpStack {
             let req = parts
                 .body(Full::new(body_bytes))
                 .map_err(|e| SendError::Transport(e.to_string()))?;
-            let resp = self.client.request(req).await;
+            let client = if request.url.scheme() == "http" {
+                self.client_h2c.as_ref().unwrap_or(&self.client)
+            } else {
+                &self.client
+            };
+            let resp = client.request(req).await;
             match resp {
                 Ok(resp) => {
                     let status = resp.status();
@@ -1782,6 +1824,176 @@ mod tests {
         }
     }
 
+    /// TLS test server offering ALPN `h2` or `http/1.1`; responds with the
+    /// version hyper saw so the client can prove which protocol was used.
+    fn serve_tls_version_once(pki: &TestPki) -> (u16, tokio::task::JoinHandle<()>) {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio_rustls::TlsAcceptor;
+
+        let mut sc = tls_server_config(pki, false, false);
+        sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(sc));
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(tls) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+            let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                let body = format!("{:?}", req.version());
+                Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap(),
+                )
+            });
+            if negotiated_h2 {
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            } else {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            }
+        });
+        (addr.port(), handle)
+    }
+
+    #[tokio::test]
+    async fn https_negotiates_h2_via_alpn_and_can_force_http1() {
+        let pki = test_pki();
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = write_pem(&dir, "ca.pem", &pki.ca_pem);
+
+        // Default config offers h2 + http/1.1; the server selects h2.
+        let (port, handle) = serve_tls_version_once(&pki);
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.ca_file = Some(ca_path.clone());
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        handle.abort();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"HTTP/2.0");
+
+        // Disabling HTTP/2 omits ALPN h2; the same server handles HTTP/1.1.
+        let (port, handle) = serve_tls_version_once(&pki);
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.ca_file = Some(ca_path);
+        cfg.http.http2 = false;
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        handle.abort();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn h2c_prior_knowledge_cleartext_http2_works() {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                let body = format!("{:?}", req.version());
+                Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tcp), service)
+                .await;
+        });
+
+        let mut cfg = cfg_no_throttle();
+        cfg.http.h2c = true;
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(
+                    format!("http://127.0.0.1:{}/", addr.port())
+                        .parse()
+                        .unwrap(),
+                ),
+                &policy,
+            )
+            .await
+            .unwrap();
+        handle.abort();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"HTTP/2.0");
+    }
+
+    #[tokio::test]
+    async fn h2c_disabled_keeps_cleartext_on_http1() {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let service = service_fn(|_req: hyper::Request<hyper::body::Incoming>| async move {
+                Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"h2c-only")))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tcp), service)
+                .await;
+        });
+
+        let mut cfg = cfg_no_throttle();
+        cfg.http.h2c = false;
+        cfg.execution.request_timeout = Duration::from_millis(500);
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let result = stack
+            .send(
+                Request::get(
+                    format!("http://127.0.0.1:{}/", addr.port())
+                        .parse()
+                        .unwrap(),
+                ),
+                &policy,
+            )
+            .await;
+        handle.abort();
+        assert!(result.is_err(), "h2c server must reject HTTP/1.1 request");
+    }
+
     #[test]
     fn tls_config_validation_reports_clear_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -1832,6 +2044,19 @@ mod tests {
         cfg.tls.min_version = Some("1.0".into());
         let err = expect_init_err(&cfg);
         assert!(err.to_string().contains("unsupported TLS min_version"));
+    }
+
+    #[test]
+    fn http_config_validation_requires_http2_for_h2c() {
+        let mut cfg = cfg_no_throttle();
+        cfg.http.http2 = false;
+        cfg.http.h2c = true;
+        let err = expect_init_err(&cfg);
+        assert!(
+            matches!(err, StackInitError::HttpConfig(_)),
+            "expected HTTP config error: {err}"
+        );
+        assert!(err.to_string().contains("http.h2c requires http.http2"));
     }
 
     #[test]
