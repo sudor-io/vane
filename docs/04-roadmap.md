@@ -508,6 +508,47 @@ scripting (reflected)** (`2097920`) on `/vuln?q=hello` parameter `q`, and a
 custom TOML path resolves the same way. 161 tests green, fmt+clippy clean,
 release build ok.
 
+### Phase 5e — Check corpus expansion (40 → 60) — ✅ DONE
+
+- [x] 6 new passive P1 checks (`crates/vane-checks/src/passive_extra.rs`):
+      `headers.csp_malformed` (`2098438`), `headers.content_type_incorrect`
+      (`8389632`), `headers.nosniff_missing` (`9000300`),
+      `headers.frame_protection` (`9000301`), `cookies.samesite` (`9000302`),
+      `cookies.prefix` (`9000303`); cookie parser extended with Path/SameSite
+      and shared with the original cookie checks
+- [x] 12 new active checks (`crates/vane-checks/src/active_extra.rs`):
+      `sqli.boolean` (A2) and `sqli.time` (A4) against issue `1049088`;
+      `jwt.weak_hmac` (A1, `2099459`, HMAC-SHA256 dictionary check) and
+      `jwt.unverified` (A1, `9000304`); active CORS probes `cors.origin_probe`
+      (`2098689`), `cors.subdomain_origin` (`9000305`), `cors.null_origin`
+      (`9000306`); `config.http_put` (`9000307`, OPTIONS Allow);
+      `disclosure.backup` (`9000308`) and Host-scope `disclosure.source`
+      (`9000309`); `graphql.introspection` (`9000310`) and
+      `graphql.suggestions` (`9000311`)
+- [x] 2 new A3 OAST checks (`blind_checks.rs`): `ssti.oast` (issue `1052800`,
+      6 template-engine execution templates) and `ssi.oast` (issue `9000312`,
+      `exec`/`wget` directives) raising the blind corpus to 13 checks
+- [x] `absolute_uri_from_target` now percent-encodes `#` as `%23` so query
+      payloads containing fragments (e.g. SSI `<!--#exec`) route intact; added
+      regression test
+- [x] 13 new clean-room issue definitions (`9000300`–`9000312`) appended to
+      existing data files; three existing placeholders (`2098438`, `8389632`,
+      `2099459`) are now used; catalog is 55 definitions (54 referenced + 1
+      `dsl.generated`)
+- [x] Tests: 4 passive-extra, 4 active-extra, 1 template-gadget, 1 `vane-http`
+      URI-encoding regression, 1 catalog count test (24 passive + 36 active =
+      60), and `crates/vane-audit/tests/e2e_corpus.rs` (6 live-fixture tests
+      covering every new check) plus `examples/corpus-demo/`
+
+**Exit demo (verified):** `examples/corpus-demo/` scanned at the light tier
+reports malformed CSP (`2098438`), missing nosniff (`9000300`), frameable
+response (`9000301`), cookie missing SameSite (`9000302`), `__Secure-` cookie
+without Secure (`9000303`), content-type mismatch (`8389632`), CORS arbitrary
+origin (`2098689`), weak JWT HMAC (`2099459`), boolean SQLi (`1049088`),
+backup disclosure (`9000308`), source disclosure (`9000309`), GraphQL
+introspection/suggestions (`9000310`/`9000311`), and HTTP PUT enabled
+(`9000307`). 207 tests green, fmt+clippy clean, release build ok.
+
 ### Phase 5 — remaining
 
 - [ ] Docs site; first external users

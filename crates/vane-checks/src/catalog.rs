@@ -123,6 +123,19 @@ mod tests {
     }
 
     #[test]
+    fn built_in_corpus_has_at_least_sixty_checks() {
+        let passive = crate::checks::all_checks().len();
+        let active = crate::active_checks::all_active_checks().len();
+        assert_eq!(passive, 24);
+        assert_eq!(active, 36);
+        assert!(
+            passive + active >= 60,
+            "expected >= 60 built-in checks, got {passive} passive + {active} active"
+        );
+        assert_eq!(TomlCatalog::embedded().all().len(), 55);
+    }
+
+    #[test]
     fn overrides_keep_the_embedded_catalog() {
         let c = TomlCatalog::with_overrides(&[]);
         assert!(c.lookup(2097920).is_some(), "active defs survive");

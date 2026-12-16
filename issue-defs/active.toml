@@ -149,3 +149,83 @@ cwe = []
 phase = "A2"
 summary = "A custom declarative check reported this finding. The check definition supplies the specific finding name, severity, and guidance."
 references = []
+
+[[def]]
+id = 9000304
+slug = "jwt-signature-not-verified"
+name = "JWT signature not verified"
+typical_severity = "high"
+cwe = ["CWE-347"]
+phase = "A1"
+summary = "The service accepts a JWT whose payload has been altered while its signature is invalid. If token signatures are not verified, an attacker can rewrite claims such as subject or role and assume another identity."
+references = ["https://portswigger.net/web-security/jwt"]
+
+[[def]]
+id = 9000305
+slug = "cors-all-subdomains"
+name = "Cross-origin resource sharing: all subdomains trusted"
+typical_severity = "medium"
+cwe = ["CWE-942"]
+phase = "A1"
+summary = "The endpoint reflects an attacker-chosen sibling subdomain into Access-Control-Allow-Origin with credentials, implying every subdomain of the parent domain is trusted. A compromise or dangling record on any subdomain then allows reading authenticated responses across origins."
+references = ["https://portswigger.net/web-security/cors"]
+
+[[def]]
+id = 9000306
+slug = "cors-null-origin"
+name = "Cross-origin resource sharing: null origin trusted"
+typical_severity = "high"
+cwe = ["CWE-942"]
+phase = "A1"
+summary = "The endpoint reflects the literal Origin: null into Access-Control-Allow-Origin together with credentials. Sandboxed iframes and data: documents send a null origin and can therefore read authenticated responses from this resource."
+references = ["https://portswigger.net/web-security/cors"]
+
+[[def]]
+id = 9000307
+slug = "http-put-enabled"
+name = "HTTP PUT method enabled"
+typical_severity = "high"
+cwe = ["CWE-650"]
+phase = "A2"
+summary = "An OPTIONS response advertises the PUT method as allowed on the endpoint. When uploads are not authenticated or validated, clients can create or overwrite server-side resources and potentially deploy script content."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods/PUT"]
+
+[[def]]
+id = 9000308
+slug = "backup-file-disclosure"
+name = "Backup file / source code disclosure"
+typical_severity = "low"
+cwe = ["CWE-538"]
+phase = "A2"
+summary = "A predictable backup or editor-temp variant of a served resource is reachable and returns different content than the original page. Backup files frequently expose source code, configuration values, and credentials."
+references = ["https://owasp.org/www-community/vulnerabilities/Unrestricted_File_Upload"]
+
+[[def]]
+id = 9000309
+slug = "source-code-disclosure"
+name = "Source code disclosure"
+typical_severity = "low"
+cwe = ["CWE-538"]
+phase = "A2"
+summary = "A well-known source-control, environment, or deployment descriptor file is publicly served (for example .git/HEAD, .env, .svn/entries, or WEB-INF/web.xml). Such files reveal credentials, source, and internal server layout."
+references = ["https://owasp.org/www-community/attacks/Insecure_Direct_Object_References"]
+
+[[def]]
+id = 9000310
+slug = "graphql-introspection-enabled"
+name = "GraphQL introspection enabled"
+typical_severity = "low"
+cwe = ["CWE-200"]
+phase = "A2"
+summary = "The GraphQL endpoint answers an introspection query with schema metadata. Exposed schema types, fields, and argument names give an attacker a precise map of the API surface."
+references = ["https://graphql.org/learn/introspection/"]
+
+[[def]]
+id = 9000311
+slug = "graphql-field-suggestions"
+name = "GraphQL field suggestions enabled"
+typical_severity = "low"
+cwe = ["CWE-200"]
+phase = "A2"
+summary = "An invalid GraphQL query returned field-name suggestions. Suggestion messages let attackers enumerate schema fields even when introspection is disabled."
+references = ["https://graphql.org/learn/introspection/"]

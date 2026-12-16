@@ -10,7 +10,7 @@ use vane_core::task::CheckScope;
 use vane_core::{Finding, Phase};
 
 pub fn all_checks() -> Vec<Box<dyn Check>> {
-    vec![
+    let mut checks: Vec<Box<dyn Check>> = vec![
         Box::new(CspNotEnforced),
         Box::new(CspUntrustedScript),
         Box::new(CspUntrustedStyle),
@@ -29,7 +29,9 @@ pub fn all_checks() -> Vec<Box<dyn Check>> {
         Box::new(CsrfMissingToken),
         Box::new(CorsArbitraryOrigin),
         Box::new(UnencryptedCommunications),
-    ]
+    ];
+    checks.extend(crate::passive_extra::extra_passive_checks());
+    checks
 }
 
 // ---------------------------------------------------------------- headers
@@ -370,20 +372,24 @@ impl Check for CacheableResponse {
 // ---------------------------------------------------------------- cookies
 
 /// One parsed Set-Cookie header value.
-struct CookieAttr<'a> {
-    name: &'a str,
-    httponly: bool,
-    secure: bool,
-    domain: Option<&'a str>,
+pub(crate) struct CookieAttr<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) httponly: bool,
+    pub(crate) secure: bool,
+    pub(crate) domain: Option<&'a str>,
+    pub(crate) path: Option<&'a str>,
+    pub(crate) samesite: Option<&'a str>,
 }
 
-fn parse_cookie(value: &str) -> CookieAttr<'_> {
+pub(crate) fn parse_cookie(value: &str) -> CookieAttr<'_> {
     let mut parts = value.split(';');
     let first = parts.next().unwrap_or("");
     let name = first.split('=').next().unwrap_or("").trim();
     let mut httponly = false;
     let mut secure = false;
     let mut domain = None;
+    let mut path = None;
+    let mut samesite = None;
     for attr in parts {
         let attr = attr.trim();
         let lower = attr.to_ascii_lowercase();
@@ -396,12 +402,20 @@ fn parse_cookie(value: &str) -> CookieAttr<'_> {
         if lower.starts_with("domain=") {
             domain = attr.split_once('=').map(|(_, v)| v.trim());
         }
+        if lower.starts_with("path=") {
+            path = attr.split_once('=').map(|(_, v)| v.trim());
+        }
+        if lower.starts_with("samesite=") {
+            samesite = attr.split_once('=').map(|(_, v)| v.trim());
+        }
     }
     CookieAttr {
         name,
         httponly,
         secure,
         domain,
+        path,
+        samesite,
     }
 }
 
@@ -537,7 +551,7 @@ const SESSION_PARAM_HINTS: &[&str] = &[
     "auth",
 ];
 
-fn looks_session_like(name: &str) -> bool {
+pub(crate) fn looks_session_like(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     SESSION_PARAM_HINTS
         .iter()

@@ -9,7 +9,9 @@ mappings: `../../burp-va-research/resources/knowledge-base/Issues/`.
 **This catalog is factual reference data** (issue names, severity conventions are
 not copyrightable expression; remediation TEXT must be rewritten in our own words).
 
-> **As-built (Phase 4j):** shipped checks so far — passive: 18 (Group D core);
+> **As-built (Phase 5e):** shipped checks so far — passive: 24 (Group D core
+> plus malformed CSP, content-type mismatch, nosniff, frame protection,
+> SameSite and cookie prefixes);
 > active: `xss.reflected`, `xss.stored` (S2), `sqli.error`, `traversal.file`,
 > `redirect.open`, `jwt.none`, `ssti.expression`, `el.expression` (see
 > [`05-active-audit.md`](05-active-audit.md)); blind/OAST: `ssrf.oast`,
@@ -19,11 +21,20 @@ not copyrightable expression; remediation TEXT must be rewritten in our own word
 > probes (see [`06-oast.md`](06-oast.md) §3 and
 > [`14-gadgets.md`](14-gadgets.md)); A5 Host-scope framing checks:
 > `smuggling.clte`, `smuggling.tecl`, and `desync.client` (see
-> [`15-smuggling.md`](15-smuggling.md)). The `check id` column below is the
-> *target corpus*; unfilled ids are roadmap, marked per group. 42 issue
-> definitions ship in `issue-defs/*.toml` (38 used by built-in checks, 1
-> generic `dsl.generated` definition for declarative checks, 3 catalog-only
-> placeholders); the full 190 remain the coverage target.
+> [`15-smuggling.md`](15-smuggling.md)); Phase 5e additions: `ssti.oast`,
+> `ssi.oast`, `sqli.boolean`, `sqli.time`, `jwt.weak_hmac`,
+> `jwt.unverified`, active CORS probes (`cors.origin_probe`,
+> `cors.subdomain_origin`, `cors.null_origin`), `config.http_put`,
+> `disclosure.backup`, `disclosure.source`, `graphql.introspection`,
+> `graphql.suggestions`, and passive `headers.csp_malformed`,
+> `headers.content_type_incorrect`, `headers.nosniff_missing`,
+> `headers.frame_protection`, `cookies.samesite`, `cookies.prefix` (see
+> [`16-check-corpus.md`](16-check-corpus.md)). The `check id` column below is
+> the *target corpus*; unfilled ids are roadmap, marked per group. **60
+> built-in checks** ship (24 passive + 36 active) backed by 55 issue
+> definitions in `issue-defs/*.toml` (54 referenced by built-in checks plus 1
+> generic `dsl.generated` definition for declarative checks); the full 190
+> definitions remain the coverage target.
 
 ## Group A — Injection family (reflection/context analysis + error signatures)
 
@@ -138,20 +149,23 @@ Detection machinery: payload canaries → context-aware reflection → sink clas
 
 ## Catalog data format (`issue-defs/*.toml`)
 
-> **As-built (Phase 4j):** the shipped catalog is TOML — `issue-defs/
-> {headers,cookies,creds,cors,active,oast,smuggling}.toml`, 42 definitions
+> **As-built (Phase 5e):** the shipped catalog is TOML — `issue-defs/
+> {headers,cookies,creds,cors,active,oast,smuggling}.toml`, 55 definitions
 > embedded into the binary via `include_str!` and loaded by `vane-checks`'
-> `TomlCatalog` (`crates/vane-checks/src/catalog.rs`). The 15 active defs use
-> real Burp typeIndexes (`2097920` XSS reflected, `2097936` XSS stored,
-> `1049088` SQLi, `1049344` traversal, `5243136` redirect, `2099457` JWT-none,
-> `1052800` SSTI, `1052448` EL injection, and the five A3 code-injection ids
-> in `06-oast.md`; `2099459` JWT-weak-HMAC is a catalog-only placeholder;
-> `9000001` `dsl-generated` is the generic definition for declarative YAML
-> checks). The 4 blind defs use `3146256` (external HTTP interaction),
-> `1049600` (XXE), `1048832` (OS command injection), `3146240` (external DNS
-> interaction / JNDI). `smuggling.toml` adds three clean-room definitions
-> `9000200`–`9000202` for CL.TE, TE.CL, and client-side desync (high,
-> CWE-444, A5). All prose is our own — clean-room. The `detection:` field
+> `TomlCatalog` (`crates/vane-checks/src/catalog.rs`). The active-file defs
+> use real Burp typeIndexes where known (`2097920` XSS reflected, `2097936` XSS
+> stored, `1049088` SQLi, `1049344` traversal, `5243136` redirect, `2099457`
+> JWT-none, `2099459` JWT weak HMAC, `1052800` SSTI, `1052448` EL injection,
+> and the five A3 code-injection ids in `06-oast.md`; `9000001`
+> `dsl-generated` is the generic definition for declarative YAML checks). The
+> blind defs use `3146256` (external HTTP interaction), `1049600` (XXE),
+> `1048832` (OS command injection), `3146240` (external DNS interaction /
+> JNDI), and `9000312` (SSI injection). `smuggling.toml` adds `9000200`–
+> `9000202` for CL.TE, TE.CL, and client-side desync (high, CWE-444, A5), and
+> `9000300`–`9000311` add the Phase 5e passive/active issue definitions
+> (nosniff, clickjacking, SameSite, cookie prefixes, JWT unverified, CORS
+> subdomains/null, HTTP PUT, backup/source disclosure, GraphQL introspection/
+> suggestions). All prose is our own — clean-room. The `detection:` field
 > below remains a plan item (the declarative DSL landed in Phase 5b and uses
 > this catalog via `issue_def_id`).
 

@@ -109,3 +109,23 @@ cwe = ["CWE-326"]
 phase = "P1"
 summary = "The site is reachable over plain HTTP. Content and credentials traveling on this channel are observable and modifiable by a network attacker."
 references = ["https://developer.mozilla.org/en-US/docs/Web/Security"]
+
+[[def]]
+id = 9000300
+slug = "x-content-type-options-missing"
+name = "X-Content-Type-Options header missing"
+typical_severity = "low"
+cwe = ["CWE-16"]
+phase = "P1"
+summary = "The response omits X-Content-Type-Options: nosniff for a content type that browsers can sniff. Without it, a browser may interpret content (HTML, script, styles, JSON) as a different type than declared and execute attacker-controlled response bodies."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Content-Type-Options"]
+
+[[def]]
+id = 9000301
+slug = "clickjacking-frameable-response"
+name = "Frameable response (potential Clickjacking)"
+typical_severity = "medium"
+cwe = ["CWE-1021"]
+phase = "P1"
+summary = "An HTML response can be embedded in a frame because it carries neither X-Frame-Options nor a CSP frame-ancestors directive. A hostile page can overlay it and trick a victim into clicking controls or entering data in the framed interface."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Frame-Options", "https://owasp.org/www-community/attacks/Clickjacking"]

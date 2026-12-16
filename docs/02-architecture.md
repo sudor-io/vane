@@ -34,7 +34,7 @@ va-engine/
 │   ├── vane-store/         # SQLite persistence, blob store, checkpoints (P1)
 │   ├── vane-mcp/           # MCP stdio server adapter over the engine (P2)
 │   └── vane-cli/           # clap CLI: scan/mcp/send/phases subcommands
-├── issue-defs/           # DATA: catalog TOML (42 defs shipped; 190 catalogued)
+├── issue-defs/           # DATA: catalog TOML (55 defs shipped; 190 catalogued)
 ├── presets/              # DATA: registry.toml named-preset metadata + tier/end-to-end diffs (TOML)
 ├── docs/                 # this documentation
 └── tests/                # integration: mock-target test suite (see §8)

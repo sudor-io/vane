@@ -162,9 +162,9 @@ The Host-scope raw probe path is built from the first crawled page URL by
 | `9000201` | `http-request-smuggling-tecl` | HTTP request smuggling (TE.CL) | high | CWE-444 | A5 |
 | `9000202` | `client-side-desync` | Client-side desync | high | CWE-444 | A5 |
 
-The catalog now ships 42 definitions (`issue-defs/{headers,cookies,creds,cors,
-active,oast,smuggling}.toml`): 38 referenced by built-in checks, 1 generic
-`dsl.generated`, and 3 catalog-only placeholders.
+The catalog now ships 55 definitions (`issue-defs/{headers,cookies,creds,cors,
+active,oast,smuggling}.toml`): 54 referenced by built-in checks and 1 generic
+`dsl.generated` (no catalog-only placeholders remain after Phase 5e).
 
 ## 5. Gating and configuration
 

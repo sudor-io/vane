@@ -29,3 +29,23 @@ cwe = ["CWE-16"]
 phase = "P1"
 summary = "The cookie's Domain attribute widens its scope beyond the issuing host, exposing it to every sibling subdomain and broadening the impact of any compromise on those hosts."
 references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie"]
+
+[[def]]
+id = 9000302
+slug = "cookie-no-samesite"
+name = "Cookie without SameSite attribute"
+typical_severity = "low"
+cwe = ["CWE-1275"]
+phase = "P1"
+summary = "A session-like cookie is set without an explicit SameSite attribute. Browser defaults vary by version, so relying on implicit cross-site behaviour weakens the cookie's CSRF resistance and makes intent ambiguous."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie/SameSite"]
+
+[[def]]
+id = 9000303
+slug = "cookie-prefix-violation"
+name = "Cookie prefix constraints not met"
+typical_severity = "medium"
+cwe = ["CWE-614"]
+phase = "P1"
+summary = "A cookie uses the __Secure- or __Host- prefix but violates the prefix's invariants: __Secure- requires Secure, and __Host- requires Secure, Path=/ and no Domain attribute. Browsers reject such cookies, and servers relying on the prefix for integrity get no protection."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Cookies"]

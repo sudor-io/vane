@@ -672,7 +672,7 @@ fn absolute_uri_from_target(base: &url::Url, target: &str) -> Result<String, Sen
         None => host.to_string(),
     };
     // URI-safe bytes: unreserved, reserved (gen+sub delims), and `'`.
-    const URI_SAFE: &[u8] = b"%()*-._~!$&+,;=:@/?#[]'";
+    const URI_SAFE: &[u8] = b"%()*-._~!$&+,;=:@/?[]'";
     let encoded: String = target
         .bytes()
         .map(|b| {
@@ -1164,6 +1164,17 @@ mod tests {
         assert_eq!(info.login_status, Some(401));
         assert!(!stack.cookie_names().contains(&"sid".to_string()));
     }
+    #[test]
+    fn absolute_uri_encodes_fragment_delimiter_in_target() {
+        let base: url::Url = "http://t.test/".parse().unwrap();
+        let uri = absolute_uri_from_target(&base, "/ssi?expr=<!--#exec-->").unwrap();
+        assert!(
+            uri.contains("%23"),
+            "fragment delimiter must be encoded: {uri}"
+        );
+        assert!(!uri.contains('#'), "{uri}");
+    }
+
     #[test]
     fn raw_status_parser_handles_content_length_chunked_and_partial() {
         let first = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";

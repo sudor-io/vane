@@ -5,11 +5,13 @@
 //! exchange (Phase 1: passive, `CheckScope::Request`).
 
 pub mod active_checks;
+pub mod active_extra;
 pub mod blind_checks;
 pub mod catalog;
 pub mod checks;
 pub mod helpers;
 pub mod injection;
+pub mod passive_extra;
 pub mod reflection;
 pub mod smuggling;
 

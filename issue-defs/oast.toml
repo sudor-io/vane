@@ -39,3 +39,13 @@ cwe = ["CWE-917"]
 phase = "A3"
 summary = "User input caused the server to resolve an attacker-controlled hostname. A JNDI lookup expression is the classic case; the DNS callback proves the expression was evaluated even when no visible response changes."
 references = ["https://owasp.org/www-community/attacks/Log_Injection"]
+
+[[def]]
+id = 9000312
+slug = "server-side-includes-injection"
+name = "Server-side includes injection"
+typical_severity = "high"
+cwe = ["CWE-94"]
+phase = "A3"
+summary = "User input is embedded into content processed by a server-side includes engine, allowing attacker-supplied directives such as exec or include to run commands or include arbitrary resources. A callback to an attacker-controlled host proves the directive was interpreted."
+references = ["https://owasp.org/www-community/attacks/Server-Side_Includes_(SSI)_Injection"]

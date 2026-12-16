@@ -19,6 +19,7 @@ pub fn all_active_checks() -> Vec<Box<dyn ActiveCheck>> {
     checks.extend(crate::injection::injection_checks());
     checks.extend(crate::blind_checks::all_blind_checks());
     checks.extend(crate::smuggling::smuggling_checks());
+    checks.extend(crate::active_extra::extra_active_checks());
     checks
 }
 
@@ -427,7 +428,7 @@ pub fn jwt_parts(token: &str) -> Option<(serde_json::Value, serde_json::Value)> 
     Some((header, payload))
 }
 
-fn b64_decode_json(s: &str) -> Option<serde_json::Value> {
+pub(crate) fn b64_decode_json(s: &str) -> Option<serde_json::Value> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(s)
@@ -435,7 +436,7 @@ fn b64_decode_json(s: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn b64_encode_json(v: &serde_json::Value) -> String {
+pub(crate) fn b64_encode_json(v: &serde_json::Value) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string().as_bytes())
 }
