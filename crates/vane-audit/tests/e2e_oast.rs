@@ -286,7 +286,7 @@ async fn blind_xxe_check_proves_entity_resolution() {
     let base = vuln_server(oast.http_addr(), oast.dns_addr()).await;
 
     let cfg = scan_cfg();
-    let stack = vane_http::HttpStack::new(&cfg);
+    let stack = vane_http::HttpStack::new(&cfg).unwrap();
     let policy = vane_http::SendPolicy::from_config(&cfg);
 
     let body = "<user>ada</user>";

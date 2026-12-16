@@ -27,6 +27,51 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args, Clone, Debug, Default)]
+struct TlsArgs {
+    /// Skip TLS certificate and hostname verification (dangerous; lab targets only).
+    #[arg(long)]
+    insecure: bool,
+    /// Additional PEM root CA bundle trusted alongside the Mozilla roots.
+    #[arg(long, value_name = "PATH")]
+    ca_file: Option<String>,
+    /// PEM client certificate chain for mutual TLS.
+    #[arg(long, value_name = "PATH")]
+    client_cert: Option<String>,
+    /// PEM client private key for mutual TLS (used with --client-cert).
+    #[arg(long, value_name = "PATH")]
+    client_key: Option<String>,
+    /// Minimum TLS protocol version: 1.2 or 1.3.
+    #[arg(long, value_name = "VERSION")]
+    tls_min: Option<String>,
+    /// Maximum TLS protocol version: 1.2 or 1.3.
+    #[arg(long, value_name = "VERSION")]
+    tls_max: Option<String>,
+}
+
+impl TlsArgs {
+    fn apply(&self, cfg: &mut ScanConfig) {
+        if self.insecure {
+            cfg.tls.insecure = true;
+        }
+        if let Some(path) = &self.ca_file {
+            cfg.tls.ca_file = Some(path.clone());
+        }
+        if let Some(path) = &self.client_cert {
+            cfg.tls.client_cert = Some(path.clone());
+        }
+        if let Some(path) = &self.client_key {
+            cfg.tls.client_key = Some(path.clone());
+        }
+        if let Some(version) = &self.tls_min {
+            cfg.tls.min_version = Some(version.clone());
+        }
+        if let Some(version) = &self.tls_max {
+            cfg.tls.max_version = Some(version.clone());
+        }
+    }
+}
+
 #[derive(Args)]
 struct FuzzArgs {
     /// Path to a raw HTTP request file (Burp Repeater/Intruder-style input).
@@ -92,6 +137,9 @@ struct FuzzArgs {
     /// Emit machine-readable JSON instead of the table (also works with --list-positions).
     #[arg(long)]
     json: bool,
+    /// TLS client options for HTTPS targets.
+    #[command(flatten)]
+    tls: TlsArgs,
 }
 
 #[derive(Subcommand)]
@@ -107,6 +155,9 @@ enum Commands {
         /// Disable redirect following for this send.
         #[arg(long)]
         no_redirect: bool,
+        /// TLS client options for HTTPS targets.
+        #[command(flatten)]
+        tls: TlsArgs,
     },
     /// Show which audit phases a preset activates (tier-ladder introspection).
     Phases {
@@ -153,6 +204,9 @@ enum Commands {
         /// (default: template x-vane-phase or A2).
         #[arg(long = "nuclei-phase", value_name = "PHASE")]
         nuclei_phase: Option<String>,
+        /// TLS client options for HTTPS targets.
+        #[command(flatten)]
+        tls: TlsArgs,
     },
     /// Fuzz decoded insertion points with payload sets, attacks, and matchers.
     Fuzz(Box<FuzzArgs>),
@@ -405,6 +459,7 @@ async fn run_fuzz(args: FuzzArgs) -> Result<()> {
     if !args.follow_redirects {
         cfg.execution.redirect = RedirectPolicy::Never;
     }
+    args.tls.apply(&mut cfg);
 
     let points = vane_fuzz::discover_positions(&base, &cfg);
     if args.list_positions {
@@ -550,6 +605,7 @@ async fn main() -> Result<()> {
             file,
             url,
             no_redirect,
+            tls,
         } => {
             let raw = std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?;
             let request = parse_raw_request(&raw, url.as_deref())?;
@@ -559,7 +615,8 @@ async fn main() -> Result<()> {
             if no_redirect {
                 cfg.execution.redirect = RedirectPolicy::Never;
             }
-            let stack = HttpStack::new(&cfg);
+            tls.apply(&mut cfg);
+            let stack = HttpStack::new(&cfg)?;
             let policy = SendPolicy::from_config(&cfg);
             let started = Instant::now();
             let resp = stack.send(request, &policy).await?;
@@ -656,6 +713,7 @@ async fn main() -> Result<()> {
             checks,
             nuclei_templates,
             nuclei_phase,
+            tls,
         } => {
             let fail_threshold = match fail_on.as_deref() {
                 Some(raw) => Some(Severity::parse(raw).ok_or_else(|| {
@@ -722,6 +780,7 @@ async fn main() -> Result<()> {
                 cfg.oast.enabled = true;
                 eprintln!("· OAST listener enabled for Nuclei interactsh placeholders");
             }
+            tls.apply(&mut cfg);
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_signal = cancel.clone();
             let signal_task = tokio::spawn(async move {

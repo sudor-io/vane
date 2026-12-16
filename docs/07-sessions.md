@@ -135,5 +135,7 @@ login_status, cookie_count, message }`) and the CLI prints it.
 - **JSON login bodies and multi-step flows (MFA/TOTP)**: form encoding only.
 - **Secret hygiene in the report**: credentials are never written to findings,
   but there is no separate redaction pass over the traffic log yet.
-- **HTTPS**: supported since Phase 5g via rustls + Mozilla roots; `Secure`
-  cookies are sent on `https://` requests and withheld on plain `http://`.
+- **HTTPS**: supported since Phase 5g (and configurable CAs, mTLS, version
+  bounds, and insecure lab mode since Phase 5h via `[tls]`/CLI TLS flags);
+  `Secure` cookies are sent on `https://` requests and withheld on plain
+  `http://`.

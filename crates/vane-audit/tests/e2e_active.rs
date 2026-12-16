@@ -181,7 +181,7 @@ async fn active_scan_finds_planted_vulnerabilities() {
     assert_eq!(xss.parameter.as_deref(), Some("name"));
 
     // JWT check (Request scope) — verify the fixture accepts alg=none directly.
-    let stack = vane_http::HttpStack::new(&ScanConfig::default());
+    let stack = vane_http::HttpStack::new(&ScanConfig::default()).unwrap();
     // forged: header {"alg":"none"} . payload {} . empty-ish sig → path expects ".x"
     use base64::Engine;
     let b64 = |v: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);

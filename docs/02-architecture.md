@@ -51,10 +51,12 @@ vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
    └─► vane-fuzz ─► vane-core / vane-http
 ```
 
-**As-built status (Phase 5g):** `vane-http` speaks HTTP/1.1 over `http://`
-and `https://` via `hyper-rustls` + rustls (`ring` provider, bundled Mozilla
-`webpki-roots`); all scans use this one stack, while raw framing probes remain
-plain HTTP/1.1 — see [`18-https.md`](18-https.md).
+**As-built status (Phases 5g–5h):** `vane-http` speaks HTTP/1.1 over
+`http://` and `https://` via `hyper-rustls` + rustls (`ring` provider,
+bundled Mozilla `webpki-roots`), with `[tls]` controls for custom PEM CA
+bundles, mTLS client certs, TLS 1.2/1.3 bounds, and an explicit insecure lab
+mode; raw framing probes also run over HTTPS with the same TLS config — see
+[`18-https.md`](18-https.md).
 
 **As-built status (Phase 5f):** `vane-dsl::nuclei` adds a ProjectDiscovery
 Nuclei HTTP template compatibility layer beside the native YAML DSL; templates
@@ -300,7 +302,7 @@ fail_item_after = 2
 |---|---|---|
 | async runtime | tokio (+ util) | cancellation tokens, semaphores |
 | HTTP client | hyper (thin wrapper) | full control over h1/h2, proxies, TLS timing |
-| TLS | rustls + webpki roots | sane defaults, custom CA support |
+| TLS | rustls + webpki roots | Mozilla roots by default; custom CA bundle, mTLS client certs, TLS 1.2/1.3 bounds, explicit insecure mode |
 | parsing | `html5ever`, `serde_json`, `quick-xml`, `url` | spec-grade |
 | config | serde + figment (layered TOML/env) | preset diffing |
 | persistence | sqlx (SQLite) + sha2 blob store | resume + delta scans |

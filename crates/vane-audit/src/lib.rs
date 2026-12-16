@@ -179,7 +179,7 @@ async fn run_scan_inner(
     extra_active: Vec<Box<dyn ActiveCheck>>,
 ) -> anyhow::Result<InnerOutput> {
     let catalog = TomlCatalog::embedded();
-    let stack = HttpStack::new(&config);
+    let stack = HttpStack::new(&config)?;
     let policy = SendPolicy::from_config(&config);
     let limits = CrawlLimits::from_config(&config);
 

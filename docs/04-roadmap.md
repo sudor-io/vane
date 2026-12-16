@@ -636,6 +636,39 @@ with the HTTP OAST interaction attached); `--fail-on high` exits 2.
 pages over TLS with 0 errors; local TLS test proves trusted-root success and
 untrusted-CA rejection. 228 tests green, fmt+clippy clean, release build ok.
 
+### Phase 5h — TLS controls (custom CA, mTLS, versions, insecure) — ✅ DONE
+
+- [x] `TlsConfig` in `ScanConfig` / `[tls]` TOML (overlay-aware) with
+      `insecure`, `ca_file`, `client_cert`, `client_key`, `min_version`, and
+      `max_version`; defaults stay verification-on with Mozilla roots so
+      existing presets need no changes
+- [x] `vane-http` builds the rustls `ClientConfig` from `TlsConfig`:
+      custom PEM CA bundles are added to the bundled Mozilla roots; optional
+      PEM client certificate chain + private key (PKCS#8/PKCS#1/SEC1) enable
+      mTLS; `min_version`/`max_version` pin TLS 1.2/1.3 bounds; `insecure`
+      installs an accept-any-server verifier (still checks handshake
+      signatures) behind a warning; `HttpStack::new` now returns
+      `Result<Self, StackInitError>` with clear config/PEM errors before any
+      network work
+- [x] `send_raw` now wraps `https://` probes in `tokio-rustls` with the same
+      `ClientConfig`, so smuggling/desync raw probes work over HTTPS with the
+      same politeness slots, timeouts, and 64 KiB cap as plain HTTP probes
+- [x] CLI `--insecure`, `--ca-file`, `--client-cert`, `--client-key`,
+      `--tls-min`, `--tls-max` flattened onto `scan`, `send`, and `fuzz`;
+      MCP/preset scans inherit `[tls]` through `ScanConfig`
+- [x] Tests: `vane-http` mTLS/custom-CA success + rejection paths, insecure
+      mode + raw HTTPS probe, TLS 1.3-only version-bound enforcement, config
+      validation errors; `vane-core` `[tls]` overlay test; CLI `tls_cli.rs`
+      (4 tests) for flag plumbing and pre-network validation; docs
+      [`18-https.md`](18-https.md) extended
+
+**Exit demo (verified):** local rcgen CA + mTLS fixture: `ca_file` +
+`client_cert` + `client_key` completes the handshake and returns `200
+secure-ok`; CA-only is rejected by the mTLS server; TLS 1.3-only server
+rejects a `max_version = "1.2"` client and accepts `min_version = "1.3"`;
+insecure mode accepts a private CA and raw HTTPS probe returns parsed `200`.
+236 tests green, fmt+clippy clean, release build ok.
+
 ### Phase 5 — remaining
 
 - [ ] Docs site; first external users

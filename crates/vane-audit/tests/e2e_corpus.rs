@@ -527,7 +527,7 @@ async fn run_ip_check(
 async fn sqli_boolean_and_time_checks_work_against_live_fixture() {
     let base = active_fixture().await;
     let cfg = fast_config();
-    let stack = HttpStack::new(&cfg);
+    let stack = HttpStack::new(&cfg).unwrap();
     let policy = SendPolicy::from_config(&cfg);
     let audit_http = StackAuditHttp::new(&stack, policy.clone());
 
@@ -565,7 +565,7 @@ async fn sqli_boolean_and_time_checks_work_against_live_fixture() {
 async fn jwt_checks_detect_weak_hmac_and_unverified_signature() {
     let base = active_fixture().await;
     let cfg = fast_config();
-    let stack = HttpStack::new(&cfg);
+    let stack = HttpStack::new(&cfg).unwrap();
     let policy = SendPolicy::from_config(&cfg);
     let audit_http = StackAuditHttp::new(&stack, policy.clone());
 
@@ -625,7 +625,7 @@ impl AuditHttp for FakeCorsHttp {
 async fn cors_probes_http_put_and_subdomain_check() {
     let base = active_fixture().await;
     let cfg = fast_config();
-    let stack = HttpStack::new(&cfg);
+    let stack = HttpStack::new(&cfg).unwrap();
     let policy = SendPolicy::from_config(&cfg);
     let audit_http = StackAuditHttp::new(&stack, policy.clone());
 
@@ -705,7 +705,7 @@ async fn cors_probes_http_put_and_subdomain_check() {
 async fn disclosure_and_graphql_checks_find_planted_files_and_schema() {
     let base = active_fixture().await;
     let cfg = fast_config();
-    let stack = HttpStack::new(&cfg);
+    let stack = HttpStack::new(&cfg).unwrap();
     let policy = SendPolicy::from_config(&cfg);
     let audit_http = StackAuditHttp::new(&stack, policy.clone());
 
@@ -742,7 +742,7 @@ async fn ssti_and_ssi_oast_checks_confirm_template_execution() {
     let oast = OastServer::start(&oast_cfg).await.unwrap();
     let base = active_fixture().await;
     let cfg = fast_config();
-    let stack = HttpStack::new(&cfg);
+    let stack = HttpStack::new(&cfg).unwrap();
     let policy = SendPolicy::from_config(&cfg);
     let audit_http = StackAuditHttp::new(&stack, policy.clone());
 

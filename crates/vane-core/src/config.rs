@@ -22,6 +22,30 @@ pub struct ScanConfig {
     pub failure_budget: FailureBudgetConfig,
     pub oast: OastConfig,
     pub session: SessionConfig,
+    pub tls: TlsConfig,
+}
+
+/// TLS client settings for HTTPS targets.
+///
+/// The default trusts the bundled Mozilla roots and verifies certificates and
+/// hostnames. `ca_file` adds private roots on top (PEM bundle); `client_cert`
+/// plus `client_key` enable mutual TLS. `insecure` disables verification for
+/// lab/self-signed targets and should never be used against production.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TlsConfig {
+    /// Disable certificate and hostname verification (dangerous; lab only).
+    pub insecure: bool,
+    /// Additional PEM root CA bundle trusted alongside the Mozilla roots.
+    pub ca_file: Option<String>,
+    /// PEM client certificate chain for mutual TLS.
+    pub client_cert: Option<String>,
+    /// PEM client private key (PKCS#8, PKCS#1, or SEC1).
+    pub client_key: Option<String>,
+    /// Minimum protocol version: `"1.2"` (default) or `"1.3"`.
+    pub min_version: Option<String>,
+    /// Maximum protocol version: `"1.2"` or `"1.3"` (default).
+    pub max_version: Option<String>,
 }
 
 /// Authenticated-session settings.
@@ -421,6 +445,25 @@ impl ScanConfig {
             out.session.success_indicator = sess.success_indicator.clone();
         }
         pick!(out.session.reauth, sess.reauth, sd_sess.reauth);
+
+        let t = &overlay.tls;
+        let td = &od.tls;
+        pick!(out.tls.insecure, t.insecure, td.insecure);
+        if t.ca_file != td.ca_file {
+            out.tls.ca_file = t.ca_file.clone();
+        }
+        if t.client_cert != td.client_cert {
+            out.tls.client_cert = t.client_cert.clone();
+        }
+        if t.client_key != td.client_key {
+            out.tls.client_key = t.client_key.clone();
+        }
+        if t.min_version != td.min_version {
+            out.tls.min_version = t.min_version.clone();
+        }
+        if t.max_version != td.max_version {
+            out.tls.max_version = t.max_version.clone();
+        }
         out
     }
 
@@ -546,6 +589,36 @@ csrf = "tok"
         );
         assert_eq!(merged.session.username_field, "username");
         assert!(!merged.session.reauth);
+    }
+
+    #[test]
+    fn tls_preset_overlays() {
+        let preset = ScanConfig::from_toml_str(
+            r#"
+[tls]
+insecure = true
+ca_file = "corp-root.pem"
+client_cert = "client.pem"
+client_key = "client-key.pem"
+min_version = "1.2"
+max_version = "1.3"
+"#,
+        )
+        .unwrap();
+        let merged = ScanConfig::default().overlay(&preset);
+        assert!(merged.tls.insecure);
+        assert_eq!(merged.tls.ca_file.as_deref(), Some("corp-root.pem"));
+        assert_eq!(merged.tls.client_cert.as_deref(), Some("client.pem"));
+        assert_eq!(merged.tls.client_key.as_deref(), Some("client-key.pem"));
+        assert_eq!(merged.tls.min_version.as_deref(), Some("1.2"));
+        assert_eq!(merged.tls.max_version.as_deref(), Some("1.3"));
+
+        // Defaults never opt into insecure TLS or client certs.
+        let defaults = ScanConfig::default();
+        assert!(!defaults.tls.insecure);
+        assert!(defaults.tls.ca_file.is_none());
+        assert!(defaults.tls.client_cert.is_none());
+        assert!(defaults.tls.client_key.is_none());
     }
 
     #[test]

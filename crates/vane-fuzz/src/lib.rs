@@ -879,7 +879,7 @@ pub async fn fuzz(
     let target = base.url.to_string();
     let position_infos = describe_positions(&positions);
 
-    let stack = Arc::new(HttpStack::new(&config));
+    let stack = Arc::new(HttpStack::new(&config)?);
     let session = if config.session.enabled {
         Some(match stack.login().await {
             Ok(info) => FuzzSession {

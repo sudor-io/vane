@@ -13,11 +13,16 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper_rustls::{ConfigBuilderExt, HttpsConnector, HttpsConnectorBuilder};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use vane_core::active::RawProbeOutcome;
+use vane_core::config::TlsConfig;
 use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
 use vane_core::SessionConfig;
 use vane_core::{RedirectPolicy, ScanConfig};
@@ -25,6 +30,18 @@ use vane_core::{RedirectPolicy, ScanConfig};
 pub mod cookie;
 
 use cookie::CookieJar;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StackInitError {
+    #[error("invalid TLS configuration: {0}")]
+    TlsConfig(String),
+    #[error("{role} PEM file '{path}': {detail}")]
+    TlsPem {
+        role: &'static str,
+        path: String,
+        detail: String,
+    },
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
@@ -90,6 +107,8 @@ struct SessionRuntime {
 /// The scoped HTTP stack.
 pub struct HttpStack {
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    /// TLS client configuration shared with raw (non-hyper) HTTPS probes.
+    tls_config: Arc<rustls::ClientConfig>,
     /// Global rate limiter: minimum interval between sends.
     min_interval: Option<Duration>,
     last_send: Mutex<Option<Instant>>,
@@ -111,10 +130,12 @@ pub struct HttpStack {
 }
 
 impl HttpStack {
-    pub fn new(cfg: &ScanConfig) -> Self {
-        let mut stack = Self::from_limits(
+    pub fn new(cfg: &ScanConfig) -> Result<Self, StackInitError> {
+        let tls_config = build_tls_config(&cfg.tls)?;
+        let mut stack = Self::with_tls_config(
             cfg.execution.max_requests_per_second,
             cfg.execution.per_host_concurrency,
+            tls_config,
         );
         if !cfg.session.cookies.is_empty() {
             stack
@@ -136,14 +157,14 @@ impl HttpStack {
                 });
             }
         }
-        stack
+        Ok(stack)
     }
 
     pub fn from_limits(max_rps: Option<f64>, per_host_concurrency: usize) -> Self {
-        Self::from_limits_with_tls_config(max_rps, per_host_concurrency, default_tls_config())
+        Self::with_tls_config(max_rps, per_host_concurrency, default_tls_config())
     }
 
-    fn from_limits_with_tls_config(
+    fn with_tls_config(
         max_rps: Option<f64>,
         per_host_concurrency: usize,
         tls_config: rustls::ClientConfig,
@@ -152,7 +173,7 @@ impl HttpStack {
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         connector.enforce_http(false);
         let https = HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config)
+            .with_tls_config(tls_config.clone())
             .https_or_http()
             .enable_http1()
             .wrap_connector(connector);
@@ -162,6 +183,7 @@ impl HttpStack {
             .map(|r| Duration::from_secs_f64(1.0 / r));
         Self {
             client,
+            tls_config: Arc::new(tls_config),
             min_interval,
             last_send: Mutex::new(None),
             host_permits: Mutex::new(HashMap::new()),
@@ -175,7 +197,8 @@ impl HttpStack {
         }
     }
 
-    /// HTTP/1.1 over `http://` and `https://` (TLS via rustls + Mozilla roots).
+    /// HTTP/1.1 over `http://` and `https://` (TLS via rustls; trust roots
+    /// and protocol bounds come from [`TlsConfig`]).
     pub fn supports(&self, url: &url::Url) -> Result<(), SendError> {
         match url.scheme() {
             "http" | "https" => Ok(()),
@@ -498,19 +521,17 @@ impl HttpStack {
         read_timeout: Duration,
     ) -> Result<RawProbeOutcome, SendError> {
         self.supports(url)?;
-        if url.scheme() == "https" {
-            return Err(SendError::UnsupportedScheme(
-                "raw HTTP probes over HTTPS are not supported".into(),
-            ));
-        }
+        let secure = url.scheme() == "https";
         let host = url
             .host_str()
             .ok_or_else(|| SendError::Transport("URL has no host".into()))?
             .to_string();
-        let port = url.port_or_known_default().unwrap_or(80);
+        let port = url
+            .port_or_known_default()
+            .unwrap_or(if secure { 443 } else { 80 });
         self.politeness_wait(&host).await;
         let outcome = self
-            .send_raw_inner(&host, port, payload, read_timeout)
+            .send_raw_inner(&host, port, secure, payload, read_timeout)
             .await;
         self.release_host(&host);
         outcome
@@ -520,15 +541,28 @@ impl HttpStack {
         &self,
         host: &str,
         port: u16,
+        secure: bool,
         payload: &[u8],
         read_timeout: Duration,
     ) -> Result<RawProbeOutcome, SendError> {
-        let stream =
-            tokio::time::timeout(read_timeout, tokio::net::TcpStream::connect((host, port)))
+        let tcp = tokio::time::timeout(read_timeout, tokio::net::TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| SendError::Timeout(read_timeout))?
+            .map_err(|e| SendError::Transport(e.to_string()))?;
+        let mut stream: Box<dyn RawStream> = if secure {
+            let name = host.trim_start_matches('[').trim_end_matches(']');
+            let server_name = ServerName::try_from(name.to_string()).map_err(|e| {
+                SendError::Transport(format!("invalid TLS server name '{host}': {e}"))
+            })?;
+            let connector = tokio_rustls::TlsConnector::from(Arc::clone(&self.tls_config));
+            let tls = tokio::time::timeout(read_timeout, connector.connect(server_name, tcp))
                 .await
                 .map_err(|_| SendError::Timeout(read_timeout))?
-                .map_err(|e| SendError::Transport(e.to_string()))?;
-        let mut stream = stream;
+                .map_err(|e| SendError::Transport(format!("TLS handshake failed: {e}")))?;
+            Box::new(tls)
+        } else {
+            Box::new(tcp)
+        };
         tokio::time::timeout(read_timeout, stream.write_all(payload))
             .await
             .map_err(|_| SendError::Timeout(read_timeout))?
@@ -593,18 +627,242 @@ impl HttpStack {
     }
 }
 
+trait RawStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> RawStream for T {}
+
 #[allow(deprecated)] // ring avoids a C/cmake toolchain build; PQ KEX is not required here
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
 fn default_tls_config() -> rustls::ClientConfig {
+    build_tls_config(&TlsConfig::default()).expect("default TLS configuration is valid")
+}
+
+fn build_tls_config(tls: &TlsConfig) -> Result<rustls::ClientConfig, StackInitError> {
     let provider = Arc::new(crypto_provider());
-    rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring supports rustls safe default protocol versions")
-        .with_webpki_roots()
-        .with_no_client_auth()
+    let versions = protocol_versions(tls.min_version.as_deref(), tls.max_version.as_deref())?;
+    let client_auth = load_client_auth(tls)?;
+
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone());
+    let builder = match versions {
+        Some(versions) => builder.with_protocol_versions(versions),
+        None => builder.with_safe_default_protocol_versions(),
+    }
+    .map_err(|e| StackInitError::TlsConfig(format!("protocol versions: {e}")))?;
+
+    if tls.insecure {
+        tracing::warn!("TLS certificate verification is disabled (tls.insecure = true)");
+        let verifier = AcceptAnyServerCert { provider };
+        let builder = builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier));
+        finish_client_auth(builder, client_auth)
+    } else {
+        let roots = build_root_store(tls.ca_file.as_deref())?;
+        let builder = builder.with_root_certificates(roots);
+        finish_client_auth(builder, client_auth)
+    }
+}
+
+type ClientAuthBuilder =
+    rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>;
+
+fn finish_client_auth(
+    builder: ClientAuthBuilder,
+    auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+) -> Result<rustls::ClientConfig, StackInitError> {
+    match auth {
+        Some((certs, key)) => builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| StackInitError::TlsConfig(format!("client certificate/key: {e}"))),
+        None => Ok(builder.with_no_client_auth()),
+    }
+}
+
+fn load_client_auth(
+    tls: &TlsConfig,
+) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>, StackInitError> {
+    match (&tls.client_cert, &tls.client_key) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(StackInitError::TlsConfig(
+            "tls.client_cert requires tls.client_key".into(),
+        )),
+        (None, Some(_)) => Err(StackInitError::TlsConfig(
+            "tls.client_key requires tls.client_cert".into(),
+        )),
+        (Some(cert_path), Some(key_path)) => {
+            let certs = load_certs("client certificate", cert_path)?;
+            if certs.is_empty() {
+                return Err(StackInitError::TlsPem {
+                    role: "client certificate",
+                    path: cert_path.clone(),
+                    detail: "no certificates found".into(),
+                });
+            }
+            let key =
+                PrivateKeyDer::from_pem_file(key_path).map_err(|e| StackInitError::TlsPem {
+                    role: "client key",
+                    path: key_path.clone(),
+                    detail: e.to_string(),
+                })?;
+            Ok(Some((certs, key)))
+        }
+    }
+}
+
+fn load_certs(
+    role: &'static str,
+    path: &str,
+) -> Result<Vec<CertificateDer<'static>>, StackInitError> {
+    let iter = CertificateDer::pem_file_iter(path).map_err(|e| StackInitError::TlsPem {
+        role,
+        path: path.to_string(),
+        detail: e.to_string(),
+    })?;
+    iter.map(|item| {
+        item.map_err(|e| StackInitError::TlsPem {
+            role,
+            path: path.to_string(),
+            detail: e.to_string(),
+        })
+    })
+    .collect()
+}
+
+fn build_root_store(ca_file: Option<&str>) -> Result<RootCertStore, StackInitError> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_file {
+        let certs = load_certs("CA bundle", path)?;
+        if certs.is_empty() {
+            return Err(StackInitError::TlsPem {
+                role: "CA bundle",
+                path: path.to_string(),
+                detail: "no certificates found".into(),
+            });
+        }
+        for cert in certs {
+            roots.add(cert).map_err(|e| StackInitError::TlsPem {
+                role: "CA bundle",
+                path: path.to_string(),
+                detail: format!("invalid CA certificate: {e}"),
+            })?;
+        }
+    }
+    Ok(roots)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum TlsVersion {
+    V12,
+    V13,
+}
+
+fn version_label(version: TlsVersion) -> &'static str {
+    match version {
+        TlsVersion::V12 => "1.2",
+        TlsVersion::V13 => "1.3",
+    }
+}
+
+fn parse_tls_version(raw: &str) -> Option<TlsVersion> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1.2" | "tls1.2" | "tlsv1.2" | "tls12" => Some(TlsVersion::V12),
+        "1.3" | "tls1.3" | "tlsv1.3" | "tls13" => Some(TlsVersion::V13),
+        _ => None,
+    }
+}
+
+static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+static TLS12_AND_13: &[&rustls::SupportedProtocolVersion] =
+    &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+fn protocol_versions(
+    min: Option<&str>,
+    max: Option<&str>,
+) -> Result<Option<&'static [&'static rustls::SupportedProtocolVersion]>, StackInitError> {
+    let parse = |label: &str, raw: &str| {
+        parse_tls_version(raw).ok_or_else(|| {
+            StackInitError::TlsConfig(format!(
+                "unsupported TLS {label} '{raw}' (expected \"1.2\" or \"1.3\")"
+            ))
+        })
+    };
+    let min = min.map(|raw| parse("min_version", raw)).transpose()?;
+    let max = max.map(|raw| parse("max_version", raw)).transpose()?;
+    if let (Some(lo), Some(hi)) = (min, max) {
+        if lo > hi {
+            return Err(StackInitError::TlsConfig(format!(
+                "tls.min_version {} is above tls.max_version {}",
+                version_label(lo),
+                version_label(hi)
+            )));
+        }
+    }
+    let effective_min = min.unwrap_or(TlsVersion::V12);
+    let effective_max = max.unwrap_or(TlsVersion::V13);
+    Ok(match (effective_min, effective_max) {
+        (TlsVersion::V12, TlsVersion::V12) => Some(TLS12_ONLY),
+        (TlsVersion::V13, TlsVersion::V13) => Some(TLS13_ONLY),
+        _ if min.is_none() && max.is_none() => None,
+        _ => Some(TLS12_AND_13),
+    })
+}
+
+/// Verifier used only when `tls.insecure = true`: accepts any server
+/// certificate while still checking the handshake signature.
+#[derive(Debug)]
+struct AcceptAnyServerCert {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 fn redirect_location(response: &Response, base: &url::Url) -> Option<url::Url> {
@@ -930,7 +1188,7 @@ mod tests {
     async fn sends_and_records_traffic() {
         let (url, server) = serve_once(200, None).await;
         let cfg = cfg_no_throttle();
-        let stack = HttpStack::new(&cfg);
+        let stack = HttpStack::new(&cfg).unwrap();
         let policy = SendPolicy::from_config(&cfg);
         let resp = stack
             .send(Request::get(url::Url::parse(&url).unwrap()), &policy)
@@ -949,7 +1207,7 @@ mod tests {
         let (redirect_url, redirect_server) = serve_once(302, Some(final_url.clone())).await;
         let mut cfg = cfg_no_throttle();
         cfg.execution.redirect = RedirectPolicy::Follow;
-        let stack = HttpStack::new(&cfg);
+        let stack = HttpStack::new(&cfg).unwrap();
         let policy = SendPolicy::from_config(&cfg);
         let resp = stack
             .send(
@@ -971,7 +1229,7 @@ mod tests {
         let (redirect_url, redirect_server) = serve_once(302, Some(final_url.clone())).await;
         let mut cfg = cfg_no_throttle();
         cfg.execution.redirect = RedirectPolicy::AuditOnlyFirst;
-        let stack = HttpStack::new(&cfg);
+        let stack = HttpStack::new(&cfg).unwrap();
         let policy = SendPolicy::from_config(&cfg);
         let resp = stack
             .send(
@@ -1138,7 +1396,7 @@ mod tests {
     async fn login_stores_cookies_and_unlocks_protected_route() {
         let (base, state) = auth_server().await;
         let cfg = session_cfg(&base);
-        let stack = HttpStack::new(&cfg);
+        let stack = HttpStack::new(&cfg).unwrap();
         let info = stack.login().await.unwrap();
         assert!(info.authenticated, "{info:?}");
         assert_eq!(info.login_status, Some(200));
@@ -1161,7 +1419,7 @@ mod tests {
     async fn expired_session_reauthenticates_and_retries_once() {
         let (base, state) = auth_server().await;
         let cfg = session_cfg(&base);
-        let stack = HttpStack::new(&cfg);
+        let stack = HttpStack::new(&cfg).unwrap();
         assert!(stack.login().await.unwrap().authenticated);
 
         let policy = SendPolicy::from_config(&cfg);
@@ -1188,7 +1446,7 @@ mod tests {
         let (base, _state) = auth_server().await;
         let mut cfg = session_cfg(&base);
         cfg.session.password = Some("wrong".into());
-        let stack = HttpStack::new(&cfg);
+        let stack = HttpStack::new(&cfg).unwrap();
         let info = stack.login().await.unwrap();
         assert!(!info.authenticated);
         assert_eq!(info.login_status, Some(401));
@@ -1205,131 +1463,375 @@ mod tests {
         assert!(format!("{err}").contains("ws"));
     }
 
-    #[tokio::test]
-    async fn https_client_trusts_configured_root_and_rejects_unknown() {
+    struct TestPki {
+        ca_pem: String,
+        ca_der: CertificateDer<'static>,
+        server_cert_der: CertificateDer<'static>,
+        server_key_der: PrivateKeyDer<'static>,
+        client_cert_pem: String,
+        client_key_pem: String,
+    }
+
+    fn test_pki() -> TestPki {
         use rcgen::{
             BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
             KeyPair, KeyUsagePurpose,
         };
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "vane test CA");
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+        let ca_der = ca_cert.der().clone();
+        let ca_issuer = Issuer::new(ca_params, ca_key);
+
+        let mut server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        server_params
+            .distinguished_name
+            .push(DnType::CommonName, "127.0.0.1");
+        server_params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        server_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let server_key = KeyPair::generate().unwrap();
+        let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
+        let server_key_der = PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            server_key.serialize_der(),
+        ));
+
+        let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        client_params
+            .distinguished_name
+            .push(DnType::CommonName, "vane test client");
+        client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        client_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ClientAuth);
+        let client_key = KeyPair::generate().unwrap();
+        let client_cert = client_params.signed_by(&client_key, &ca_issuer).unwrap();
+
+        TestPki {
+            ca_pem,
+            ca_der,
+            server_cert_der: server_cert.der().clone(),
+            server_key_der,
+            client_cert_pem: client_cert.pem(),
+            client_key_pem: client_key.serialize_pem(),
+        }
+    }
+
+    fn tls_server_config(
+        pki: &TestPki,
+        require_client_cert: bool,
+        tls13_only: bool,
+    ) -> rustls::ServerConfig {
+        let provider = Arc::new(crypto_provider());
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone());
+        let builder = if tls13_only {
+            builder
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+        } else {
+            builder.with_safe_default_protocol_versions().unwrap()
+        };
+        let key = pki.server_key_der.clone_key();
+        let chain = vec![pki.server_cert_der.clone()];
+        if require_client_cert {
+            let mut roots = RootCertStore::empty();
+            roots.add(pki.ca_der.clone()).unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .build()
+            .unwrap();
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(chain, key)
+                .unwrap()
+        } else {
+            builder
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .unwrap()
+        }
+    }
+
+    fn serve_tls_once(
+        config: rustls::ServerConfig,
+        status_line: &'static str,
+        body: &'static [u8],
+    ) -> (u16, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio_rustls::TlsAcceptor;
 
-        fn local_tls() -> (String, rustls::RootCertStore, tokio::task::JoinHandle<()>) {
-            let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-            ca_params
-                .distinguished_name
-                .push(DnType::CommonName, "vane test CA");
-            ca_params.key_usages = vec![
-                KeyUsagePurpose::KeyCertSign,
-                KeyUsagePurpose::DigitalSignature,
-            ];
-            let ca_key = KeyPair::generate().unwrap();
-            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-            let ca_issuer = Issuer::new(ca_params, ca_key);
-
-            let mut server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
-            server_params
-                .distinguished_name
-                .push(DnType::CommonName, "127.0.0.1");
-            server_params.key_usages = vec![
-                KeyUsagePurpose::DigitalSignature,
-                KeyUsagePurpose::KeyEncipherment,
-            ];
-            server_params
-                .extended_key_usages
-                .push(ExtendedKeyUsagePurpose::ServerAuth);
-            let server_key = KeyPair::generate().unwrap();
-            let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
-
-            let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-                rustls::pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der()),
-            );
-            let tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![server_cert.der().clone()], key_der)
-                .unwrap();
-            let acceptor = TlsAcceptor::from(Arc::new(tls));
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(ca_cert.der().clone()).unwrap();
-
-            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            std_listener.set_nonblocking(true).unwrap();
-            let addr = std_listener.local_addr().unwrap();
-            let handle = tokio::spawn(async move {
-                let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
-                let Ok((tcp, _)) = listener.accept().await else {
-                    return;
-                };
-                let Ok(mut stream) = acceptor.accept(tcp).await else {
-                    return;
-                };
-                let mut buf = vec![0u8; 4096];
-                let mut total = 0;
-                loop {
-                    let Ok(n) = stream.read(&mut buf[total..]).await else {
-                        return;
-                    };
-                    total += n;
-                    if n == 0 || buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut stream) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let mut total = 0;
+            loop {
+                if total >= buf.len() {
+                    break;
                 }
-                let body = b"secure-ok";
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.write_all(body).await;
-                let _ = stream.shutdown().await;
-            });
-            (format!("https://127.0.0.1:{}/", addr.port()), roots, handle)
-        }
+                let Ok(n) = stream.read(&mut buf[total..]).await else {
+                    return;
+                };
+                total += n;
+                if n == 0 || buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+            let _ = stream.shutdown().await;
+        });
+        (addr.port(), handle)
+    }
 
-        // Trusted custom root: HTTPS request succeeds end-to-end.
-        let (url, roots, handle) = local_tls();
-        let client_config =
-            rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        let stack = HttpStack::from_limits_with_tls_config(None, 1, client_config);
-        let policy = SendPolicy::from_config(&cfg_no_throttle());
+    fn write_pem(dir: &tempfile::TempDir, name: &str, contents: &str) -> String {
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn https_trusts_custom_ca_and_presents_client_cert() {
+        let pki = test_pki();
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = write_pem(&dir, "ca.pem", &pki.ca_pem);
+        let cert_path = write_pem(&dir, "client.pem", &pki.client_cert_pem);
+        let key_path = write_pem(&dir, "client-key.pem", &pki.client_key_pem);
+
+        // Custom CA + client cert against an mTLS endpoint: succeeds.
+        let (port, handle) =
+            serve_tls_once(tls_server_config(&pki, true, false), "200 OK", b"secure-ok");
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.ca_file = Some(ca_path.clone());
+        cfg.tls.client_cert = Some(cert_path.clone());
+        cfg.tls.client_key = Some(key_path);
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
         let resp = stack
-            .send(Request::get(url.parse().unwrap()), &policy)
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
             .await
             .unwrap();
         handle.await.unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.body(), b"secure-ok");
 
-        // Default Mozilla roots must reject the self-signed test CA.
-        let (untrusted_url, _roots, handle) = local_tls();
+        // Default Mozilla roots must reject the private test CA.
+        let (port, handle) = serve_tls_once(
+            tls_server_config(&pki, false, false),
+            "200 OK",
+            b"secure-ok",
+        );
         let default_stack = HttpStack::from_limits(None, 1);
         let err = default_stack
-            .send(Request::get(untrusted_url.parse().unwrap()), &policy)
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
             .await
             .unwrap_err();
         handle.await.unwrap();
         assert!(
             matches!(err, SendError::Transport(_)),
-            "self-signed cert must fail TLS verification: {err:?}"
+            "private CA must fail Mozilla-root verification: {err:?}"
         );
 
-        // Raw TCP probes explicitly reject HTTPS instead of sending plaintext.
-        let raw_err = default_stack
-            .send_raw(
-                &"https://127.0.0.1:443/".parse().unwrap(),
-                b"GET / HTTP/1.1\r\n\r\n",
-                Duration::from_millis(1),
+        // Custom CA alone is rejected by the mTLS server.
+        let (port, handle) =
+            serve_tls_once(tls_server_config(&pki, true, false), "200 OK", b"secure-ok");
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.ca_file = Some(ca_path);
+        let ca_only_stack = HttpStack::new(&cfg).unwrap();
+        let err = ca_only_stack
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
             )
             .await
             .unwrap_err();
-        assert!(format!("{raw_err}").contains("HTTPS"));
+        handle.await.unwrap();
+        assert!(
+            matches!(err, SendError::Transport(_)),
+            "mTLS endpoint must reject a client without a certificate: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn insecure_tls_accepts_untrusted_and_raw_https_probe_works() {
+        let pki = test_pki();
+
+        let (port, handle) = serve_tls_once(
+            tls_server_config(&pki, false, false),
+            "200 OK",
+            b"insecure-ok",
+        );
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.insecure = true;
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"insecure-ok");
+
+        // Raw framing probes now run over TLS with the same TLS settings.
+        let (port, handle) =
+            serve_tls_once(tls_server_config(&pki, false, false), "200 OK", b"raw-ok");
+        let url: url::Url = format!("https://127.0.0.1:{port}/").parse().unwrap();
+        let outcome = stack
+            .send_raw(
+                &url,
+                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(outcome.statuses, vec![200]);
+        assert!(outcome.raw.windows(6).any(|w| w == b"raw-ok"));
+        assert!(!outcome.timed_out);
+    }
+
+    #[tokio::test]
+    async fn tls_version_bounds_are_enforced() {
+        let pki = test_pki();
+
+        // Server speaks TLS 1.3 only; a client capped at 1.2 must fail.
+        let (port, handle) =
+            serve_tls_once(tls_server_config(&pki, false, true), "200 OK", b"tls13");
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.insecure = true;
+        cfg.tls.max_version = Some("1.2".into());
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let err = stack
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap_err();
+        handle.await.unwrap();
+        assert!(
+            matches!(err, SendError::Transport(_)),
+            "TLS 1.2-only client must fail against a TLS 1.3-only server: {err:?}"
+        );
+
+        // Pinning min_version to 1.3 succeeds against the same server.
+        let (port, handle) =
+            serve_tls_once(tls_server_config(&pki, false, true), "200 OK", b"tls13");
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.insecure = true;
+        cfg.tls.min_version = Some("1.3".into());
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("https://127.0.0.1:{port}/").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"tls13");
+    }
+
+    fn expect_init_err(cfg: &ScanConfig) -> StackInitError {
+        match HttpStack::new(cfg) {
+            Ok(_) => panic!("expected TLS configuration error"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn tls_config_validation_reports_clear_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir
+            .path()
+            .join("missing.pem")
+            .to_string_lossy()
+            .into_owned();
+
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.ca_file = Some(missing.clone());
+        let err = expect_init_err(&cfg);
+        assert!(
+            matches!(
+                err,
+                StackInitError::TlsPem {
+                    role: "CA bundle",
+                    ..
+                }
+            ),
+            "expected CA PEM error: {err}"
+        );
+        assert!(err.to_string().contains(&missing));
+
+        let empty = write_pem(&dir, "empty.pem", "");
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.ca_file = Some(empty);
+        let err = expect_init_err(&cfg);
+        assert!(err.to_string().contains("no certificates found"));
+
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.client_cert = Some("client.pem".into());
+        let err = expect_init_err(&cfg);
+        assert!(err.to_string().contains("requires tls.client_key"));
+
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.client_key = Some("client-key.pem".into());
+        let err = expect_init_err(&cfg);
+        assert!(err.to_string().contains("requires tls.client_cert"));
+
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.min_version = Some("1.3".into());
+        cfg.tls.max_version = Some("1.2".into());
+        let err = expect_init_err(&cfg);
+        assert!(err.to_string().contains("above"));
+
+        let mut cfg = cfg_no_throttle();
+        cfg.tls.min_version = Some("1.0".into());
+        let err = expect_init_err(&cfg);
+        assert!(err.to_string().contains("unsupported TLS min_version"));
     }
 
     #[test]
@@ -1386,7 +1888,7 @@ mod tests {
                 .unwrap();
         });
         let cfg = cfg_no_throttle();
-        let stack = HttpStack::new(&cfg);
+        let stack = HttpStack::new(&cfg).unwrap();
         let url: url::Url = format!("http://{}:{}/", addr.ip(), addr.port())
             .parse()
             .unwrap();
