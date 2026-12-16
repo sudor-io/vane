@@ -40,7 +40,9 @@ pub trait AuditHttp: Send + Sync {
 
 `vane-http` implements this on `HttpStack::send_raw`:
 
-- Plain HTTP only (`supports` rejects unsupported schemes).
+- Plain HTTP only: the shared `HttpStack` supports HTTPS since Phase 5g, but
+  `send_raw` takes a raw TCP stream and explicitly rejects `https://` URLs
+  (unsupported schemes are rejected too).
 - Acquires the same global rate-limit interval and per-host concurrency slot as
   normal sends via `politeness_wait` / `release_host`; the slot is always
   released, including on errors. Raw probes are not recorded in the hyper
@@ -211,9 +213,10 @@ reports none of these.
 - Probes only target the first observed page's path per host and do not test
   every endpoint or HTTP method; a host with path-specific desync may require
   manual follow-up with `vane send`/`vane fuzz`.
-- The raw primitive is plain HTTP/1.1 only (the shared stack has no TLS/HTTP2
-  yet), does not send session cookies, and is not part of the hyper traffic
-  log.
+- The raw primitive is plain HTTP/1.1 only: the shared stack supports HTTPS
+  over TLS since Phase 5g, but raw framing probes reject `https://` targets
+  (no TLS-wrapped raw stream or HTTP/2 yet), do not send session cookies, and
+  are not part of the hyper traffic log.
 - No exploitation mode (no cross-user smuggling confirmation); detection stops
   at observing parser disagreement/desync responses.
 - Docs site and first external users remain the Phase 5 remainder.

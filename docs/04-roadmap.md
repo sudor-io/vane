@@ -605,6 +605,37 @@ chain), and high **Proxy fetched interactsh URL (Nuclei demo)** (`CWE-918`,
 with the HTTP OAST interaction attached); `--fail-on high` exits 2.
 226 tests green, fmt+clippy clean, release build ok.
 
+### Phase 5g — HTTPS / TLS transport — ✅ DONE
+
+- [x] `vane-http` now builds its hyper client over
+      `hyper_rustls::HttpsConnector<HttpConnector>` (HTTP/1.1, rustls `ring`
+      provider, TLS 1.2/1.3, bundled Mozilla `webpki-roots`, normal
+      certificate/hostname verification, 10s TCP connect timeout); `supports`
+      accepts `http` and `https`
+- [x] All existing transport features apply to HTTPS with no config schema
+      changes: redirects, rate limiting, per-host concurrency, traffic log,
+      session cookie jar (`Secure` cookies now send), crawler, passive/active
+      checks, OAST, CLI/MCP scans, and `vane send`
+- [x] `send_raw` explicitly rejects `https://` instead of writing plaintext to
+      port 443; raw smuggling/desync probes remain plain HTTP/1.1
+- [x] `vane-http` tests: scheme support test plus a local rcgen CA + TLS 1.3
+      server test verifying that the configured root completes an HTTPS GET
+      (`200 secure-ok`), default Mozilla roots reject the self-signed CA as a
+      transport error, and `send_raw` rejects `https://`; added rcgen and
+      tokio-rustls dev-dependencies
+- [x] Docs: [`18-https.md`](18-https.md); updated sessions/smuggling notes and
+      README status
+- [x] Live passive baseline: `vane scan https://www.nasa.gov/` with a
+      conservative passive-only preset (15-page depth-2 cap, 1 req/s, single
+      host slot) crawled 15 HTTPS pages with 0 crawl errors and wrote
+      HTML/JSON/SARIF reports (33 info/low hygiene findings, no active probes).
+      Tesla returned an Akamai 403 from the test environment and was not
+      bypassed.
+
+**Exit demo (verified):** `https://www.nasa.gov/` passive scan fetched 15
+pages over TLS with 0 errors; local TLS test proves trusted-root success and
+untrusted-CA rejection. 228 tests green, fmt+clippy clean, release build ok.
+
 ### Phase 5 — remaining
 
 - [ ] Docs site; first external users

@@ -51,6 +51,11 @@ vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
    └─► vane-fuzz ─► vane-core / vane-http
 ```
 
+**As-built status (Phase 5g):** `vane-http` speaks HTTP/1.1 over `http://`
+and `https://` via `hyper-rustls` + rustls (`ring` provider, bundled Mozilla
+`webpki-roots`); all scans use this one stack, while raw framing probes remain
+plain HTTP/1.1 — see [`18-https.md`](18-https.md).
+
 **As-built status (Phase 5f):** `vane-dsl::nuclei` adds a ProjectDiscovery
 Nuclei HTTP template compatibility layer beside the native YAML DSL; templates
 compile to Host-scope `ActiveCheck`s with deterministic synthetic issue ids —

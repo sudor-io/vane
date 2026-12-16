@@ -223,5 +223,5 @@ and `with_phase(...)`; it implements `ActiveCheck` (`id`, `phase`, `scope`,
   synthetic-id/metadata assertions in JSON + SARIF, `--checks` + Nuclei
   coexistence, and explicit invalid-template/invalid-phase errors.
 - Live demo: `examples/nuclei-demo/` (SQL signature template, multi-block token
-  extraction template, and OAST interactsh template). Full workspace: 226 tests
+  extraction template, and OAST interactsh template). Full workspace: 228 tests
   green, `cargo fmt --all`, clippy `-D warnings`, release build ok.

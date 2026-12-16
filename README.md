@@ -4,16 +4,17 @@ Independent web vulnerability-assessment engine in Rust.
 Architected from deep structural research of Burp Suite's audit technology —
 clean-room: concepts only, no vendor code, no vendor text.
 
-**Status:** Phase 5f complete — passive engine, active audit MVP, out-of-band
+**Status:** Phase 5g complete — passive engine, active audit MVP, out-of-band
 (OAST) blind detection, authenticated sessions, template/expression injection,
 JNDI/OGNL/SpEL gadget-chain confirmation, HTTP smuggling/client-side desync
 A5 checks, per-language code injection, stored/second-order XSS, nested
 insertion points with location swapping, SQLite persistence with delta scans,
 checkpointed scan resume, SARIF/CI mode with a Docker image, the declarative
-YAML check DSL, ProjectDiscovery Nuclei HTTP template compatibility, the MCP
-server control plane, the named preset registry, the fuzzer subcommand, and
-the 40→60 check corpus expansion work end-to-end
-(226 tests green, 60 built-in checks, 55 issue definitions, clippy clean,
+YAML check DSL, ProjectDiscovery Nuclei HTTP template compatibility, HTTPS/TLS
+transport via rustls with Mozilla roots, the MCP server control plane, the
+named preset registry, the fuzzer subcommand, and the 40→60 check corpus
+expansion work end-to-end
+(228 tests green, 60 built-in checks, 55 issue definitions, clippy clean,
 release build ok). See
 [docs/04-roadmap.md](docs/04-roadmap.md) for the phase history,
 [docs/05-active-audit.md](docs/05-active-audit.md) for the as-built active
@@ -24,12 +25,16 @@ engine, [docs/06-oast.md](docs/06-oast.md) for OAST,
 [docs/13-fuzz.md](docs/13-fuzz.md) for the fuzzer,
 [docs/14-gadgets.md](docs/14-gadgets.md) for JNDI/OGNL/SpEL gadget checks,
 [docs/15-smuggling.md](docs/15-smuggling.md) for HTTP smuggling/desync,
-[docs/16-check-corpus.md](docs/16-check-corpus.md) for the 60-check corpus, and
-[docs/17-nuclei.md](docs/17-nuclei.md) for Nuclei template compatibility.
+[docs/16-check-corpus.md](docs/16-check-corpus.md) for the 60-check corpus,
+[docs/17-nuclei.md](docs/17-nuclei.md) for Nuclei template compatibility, and
+[docs/18-https.md](docs/18-https.md) for HTTPS/TLS transport.
 
 ## What it does today
 
-- **Crawls** a site (robots/sitemap/HTML links, depth- and page-capped).
+- **Crawls** a site over HTTP or HTTPS (robots/sitemap/HTML links, depth- and
+  page-capped). HTTPS uses rustls with the bundled Mozilla root store and
+  normal certificate/hostname verification; redirects, sessions, active
+  probes, and reports share the same scoped stack.
 - **Passively audits** every exchange: 24 checks over headers, cookies,
   content-type, CSP (including malformed syntax), nosniff/clickjacking,
   SameSite/cookie prefixes, HSTS, CORS, credentials-in-URL, cache headers…
@@ -253,7 +258,7 @@ let findings = vane_audit::run_passive_scan(seed_url, config).await?;
 | Crate | Role |
 |---|---|
 | `vane-core` | Domain model: Request/Response byte algebra, insertion points, `Phase` gating, findings, failure budgets, active-check contracts |
-| `vane-http` | Throttled hyper stack: per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth, scoped raw probe primitive for framing checks |
+| `vane-http` | Throttled hyper stack over HTTP/HTTPS (rustls + Mozilla roots): per-host slots, rate spacing, redirect policy, traffic log, probe routing by spliced target line, session cookie jar + login/re-auth, scoped raw HTTP probe primitive for framing checks |
 | `vane-crawl` | Frontier + link extraction |
 | `vane-oast` | Self-hosted DNS/HTTP catch-alls, payload minting, poller, correlator |
 | `vane-checks` | Passive (24) + active/blind/A5 (36) = 60 built-in checks, reflection engine, 55-definition issue catalog |
@@ -292,6 +297,7 @@ medium/intrusive plus `ci`/`deep` config diffs).
 | [docs/15-smuggling.md](docs/15-smuggling.md) | **As-built** HTTP smuggling & client-side desync (Phase 4j): raw probe primitive, Host-scope runner support, CL.TE/TE.CL timing + control, desync two-response detection, gating, demo |
 | [docs/16-check-corpus.md](docs/16-check-corpus.md) | **As-built** 40→60 check corpus expansion (Phase 5e): 20 new passive/active/OAST checks, 55 issue definitions, `#` URI encoding fix, verification, demo |
 | [docs/17-nuclei.md](docs/17-nuclei.md) | **As-built** Nuclei HTTP template compatibility (Phase 5f): supported subset, matchers/extractors/variables/OAST, synthetic issue ids, loaders/CLI, limits, verification, demo |
+| [docs/18-https.md](docs/18-https.md) | **As-built** HTTPS/TLS transport (Phase 5g): rustls/hyper-rustls connector, Mozilla roots, verification, limits |
 | docs/references/ | Burp research exports (analysis notes, BCheck DSL ref, tier presets) |
 
 Full research artifacts live outside the repo:

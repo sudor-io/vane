@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
+use hyper_rustls::{ConfigBuilderExt, HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -88,7 +89,7 @@ struct SessionRuntime {
 
 /// The scoped HTTP stack.
 pub struct HttpStack {
-    client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     /// Global rate limiter: minimum interval between sends.
     min_interval: Option<Duration>,
     last_send: Mutex<Option<Instant>>,
@@ -139,10 +140,23 @@ impl HttpStack {
     }
 
     pub fn from_limits(max_rps: Option<f64>, per_host_concurrency: usize) -> Self {
+        Self::from_limits_with_tls_config(max_rps, per_host_concurrency, default_tls_config())
+    }
+
+    fn from_limits_with_tls_config(
+        max_rps: Option<f64>,
+        per_host_concurrency: usize,
+        tls_config: rustls::ClientConfig,
+    ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         connector.enforce_http(false);
-        let client = Client::builder(TokioExecutor::new()).build(connector);
+        let https = HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config)
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(connector);
+        let client = Client::builder(TokioExecutor::new()).build(https);
         let min_interval = max_rps
             .filter(|r| *r > 0.0)
             .map(|r| Duration::from_secs_f64(1.0 / r));
@@ -161,13 +175,10 @@ impl HttpStack {
         }
     }
 
-    /// HTTP/1.1 only for now (http/2 feature lands in Phase 4 per roadmap).
+    /// HTTP/1.1 over `http://` and `https://` (TLS via rustls + Mozilla roots).
     pub fn supports(&self, url: &url::Url) -> Result<(), SendError> {
         match url.scheme() {
-            "http" => Ok(()),
-            "https" => Err(SendError::UnsupportedScheme(
-                "https requires rustls integration (Phase 1)".into(),
-            )),
+            "http" | "https" => Ok(()),
             other => Err(SendError::UnsupportedScheme(other.to_string())),
         }
     }
@@ -487,6 +498,11 @@ impl HttpStack {
         read_timeout: Duration,
     ) -> Result<RawProbeOutcome, SendError> {
         self.supports(url)?;
+        if url.scheme() == "https" {
+            return Err(SendError::UnsupportedScheme(
+                "raw HTTP probes over HTTPS are not supported".into(),
+            ));
+        }
         let host = url
             .host_str()
             .ok_or_else(|| SendError::Transport("URL has no host".into()))?
@@ -575,6 +591,20 @@ impl HttpStack {
     pub fn traffic(&self) -> Vec<LoggedExchange> {
         self.log.lock().unwrap().entries.clone()
     }
+}
+
+#[allow(deprecated)] // ring avoids a C/cmake toolchain build; PQ KEX is not required here
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn default_tls_config() -> rustls::ClientConfig {
+    let provider = Arc::new(crypto_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports rustls safe default protocol versions")
+        .with_webpki_roots()
+        .with_no_client_auth()
 }
 
 fn redirect_location(response: &Response, base: &url::Url) -> Option<url::Url> {
@@ -1164,6 +1194,144 @@ mod tests {
         assert_eq!(info.login_status, Some(401));
         assert!(!stack.cookie_names().contains(&"sid".to_string()));
     }
+    #[test]
+    fn supports_http_and_https_but_rejects_other_schemes() {
+        let stack = HttpStack::from_limits(None, 1);
+        assert!(stack.supports(&"http://t.test/".parse().unwrap()).is_ok());
+        assert!(stack.supports(&"https://t.test/".parse().unwrap()).is_ok());
+        let err = stack
+            .supports(&"ws://t.test/".parse().unwrap())
+            .unwrap_err();
+        assert!(format!("{err}").contains("ws"));
+    }
+
+    #[tokio::test]
+    async fn https_client_trusts_configured_root_and_rejects_unknown() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, KeyUsagePurpose,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+
+        fn local_tls() -> (String, rustls::RootCertStore, tokio::task::JoinHandle<()>) {
+            let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_params
+                .distinguished_name
+                .push(DnType::CommonName, "vane test CA");
+            ca_params.key_usages = vec![
+                KeyUsagePurpose::KeyCertSign,
+                KeyUsagePurpose::DigitalSignature,
+            ];
+            let ca_key = KeyPair::generate().unwrap();
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+            let ca_issuer = Issuer::new(ca_params, ca_key);
+
+            let mut server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+            server_params
+                .distinguished_name
+                .push(DnType::CommonName, "127.0.0.1");
+            server_params.key_usages = vec![
+                KeyUsagePurpose::DigitalSignature,
+                KeyUsagePurpose::KeyEncipherment,
+            ];
+            server_params
+                .extended_key_usages
+                .push(ExtendedKeyUsagePurpose::ServerAuth);
+            let server_key = KeyPair::generate().unwrap();
+            let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
+
+            let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der()),
+            );
+            let tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![server_cert.der().clone()], key_der)
+                .unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(tls));
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca_cert.der().clone()).unwrap();
+
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            std_listener.set_nonblocking(true).unwrap();
+            let addr = std_listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let mut total = 0;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    total += n;
+                    if n == 0 || buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = b"secure-ok";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.shutdown().await;
+            });
+            (format!("https://127.0.0.1:{}/", addr.port()), roots, handle)
+        }
+
+        // Trusted custom root: HTTPS request succeeds end-to-end.
+        let (url, roots, handle) = local_tls();
+        let client_config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let stack = HttpStack::from_limits_with_tls_config(None, 1, client_config);
+        let policy = SendPolicy::from_config(&cfg_no_throttle());
+        let resp = stack
+            .send(Request::get(url.parse().unwrap()), &policy)
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), b"secure-ok");
+
+        // Default Mozilla roots must reject the self-signed test CA.
+        let (untrusted_url, _roots, handle) = local_tls();
+        let default_stack = HttpStack::from_limits(None, 1);
+        let err = default_stack
+            .send(Request::get(untrusted_url.parse().unwrap()), &policy)
+            .await
+            .unwrap_err();
+        handle.await.unwrap();
+        assert!(
+            matches!(err, SendError::Transport(_)),
+            "self-signed cert must fail TLS verification: {err:?}"
+        );
+
+        // Raw TCP probes explicitly reject HTTPS instead of sending plaintext.
+        let raw_err = default_stack
+            .send_raw(
+                &"https://127.0.0.1:443/".parse().unwrap(),
+                b"GET / HTTP/1.1\r\n\r\n",
+                Duration::from_millis(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{raw_err}").contains("HTTPS"));
+    }
+
     #[test]
     fn absolute_uri_encodes_fragment_delimiter_in_target() {
         let base: url::Url = "http://t.test/".parse().unwrap();

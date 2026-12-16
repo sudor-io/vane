@@ -169,8 +169,8 @@ fn parse_raw_request(raw: &str, url_override: Option<&str>) -> Result<Request> {
     let url = match url_override {
         Some(u) => u.parse()?,
         None => {
-            // Derive from the Host header + request target; plain http for now
-            // (TLS arrives with rustls in Phase 1).
+            // Derive from the Host header + request target; default scheme is
+            // http unless --url supplies an explicit https URL.
             let first_line = raw.lines().next().context("empty request file")?;
             let target = first_line
                 .split(' ')

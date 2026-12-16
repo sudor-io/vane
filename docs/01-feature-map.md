@@ -92,7 +92,7 @@ Legend: [B] = how Burp does it (observed), [W] = what we build.
 |---|---|---|---|
 | Request build/mutate | byte-level splice via insertion points | `Request` as bytes + parsed views; `splice(range, payload)` | P0 |
 | HTTP/2 | supported | hyper HTTP/2 (h2c + ALPN) | P1 |
-| TLS control | custom CA, client certs, TLS versions | rustls with configurable providers | P1 |
+| TLS control | custom CA, client certs, TLS versions | HTTPS/TLS transport shipped (Phase 5g): rustls `ring` + Mozilla webpki roots over HTTP/1.1; custom CA/client certs/version controls remain roadmap | P1 |
 | Proxy chaining | upstream proxies | reqwest/hyper proxy config | P1 |
 | Match/replace | rule-based request/response rewriting | Rewrite rule set applied at send/receive | P2 |
 | Cookie jar | per-scan cookie handling | Jar keyed by task; session profile owns it | P1 |
