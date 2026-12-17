@@ -1,9 +1,8 @@
 //! Check contract and audit context.
 //!
-//! Phase 1 checks are synchronous pure analysis over an observed exchange.
-//! The contract is deliberately shaped so the Phase 2 active extension
-//! (async, insertion-point scope, scoped HTTP access) is an additive change,
-//! not a rewrite.
+//! Passive checks are synchronous pure analysis over an observed exchange.
+//! The active-check contract (async, insertion-point scope, scoped HTTP
+//! access) lives beside this contract in `active.rs`.
 
 use crate::http::HttpExchange;
 use crate::issue::{Confidence, Finding, Severity};
@@ -64,8 +63,8 @@ pub trait Catalog: Send + Sync {
     fn all(&self) -> Vec<IssueDef>;
 }
 
-/// The check contract. `run` performs no I/O in Phase 1; it observes an
-/// exchange and returns evidence-backed findings.
+/// The check contract. `run` performs no I/O; it observes an exchange and
+/// returns evidence-backed findings.
 pub trait Check: Send + Sync {
     /// Stable check identifier, e.g. "cookies.httponly".
     fn id(&self) -> &'static str;

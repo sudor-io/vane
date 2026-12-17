@@ -5,7 +5,7 @@
 reflected-XSS fixture over HTTPS that **requires mutual TLS** (the client
 certificate must be signed by the private CA).
 
-It exercises the Phase 5h TLS options end to end:
+It exercises the TLS options end to end:
 
 - `--ca-file` trusts the private CA alongside the bundled Mozilla roots
 - `--client-cert` + `--client-key` present the client certificate (mTLS)

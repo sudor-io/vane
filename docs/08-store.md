@@ -1,4 +1,4 @@
-# Persistence, Resume & Delta Scans — As-Built (Phases 4f–4g)
+# Persistence, Resume & Delta Scans
 
 `vane-store` is an embedded SQLite database (via `rusqlite`, bundled SQLite)
 that records scan runs, their findings and evidence, and computes deltas
@@ -83,7 +83,7 @@ helpers using keys `phase:crawl`, `phase:passive`, `phase:active` with value
 `vane_audit::run_resumable_scan(target, config, store, resume, cancel, progress)`
 returns `ResumableScanOutput { scan, recorded, resumed }`.
 
-Phase flow and checkpoints:
+Resume flow and checkpoints:
 
 1. Run selection: on `resume = true`, `store.unfinished_run(target)` returns
    the target's newest run only if it is unfinished (a newer finished run

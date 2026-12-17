@@ -471,7 +471,7 @@ fn derive_nested_json(text: &str, cx: &NestedCtx<'_>, out: &mut Vec<InsertionPoi
 
 // --------------------------------------------------------- location swapping
 //
-// Burp-style "swap locations": take a parameter discovered in one location and
+// Location swapping: take a parameter discovered in one location and
 // also deliver it through each other location the request can carry (query,
 // form body, cookie). The appended point inserts `<sep><name>=<payload>` at the
 // end of the target location; when the request has no body, a form body and

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Demo target for the Phase 5e check-corpus expansion.
+"""Demo target for the expanded built-in check corpus.
 
 Planted issues:
 - / (HTML) malformed CSP, missing nosniff/frame protection, cookies without

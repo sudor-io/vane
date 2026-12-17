@@ -1,15 +1,12 @@
-# OAST & Blind Detection — As-Built (Phase 3)
+# OAST & Blind Detection
 
-This documents the out-of-band engine **as it exists in code today**. Blind
-bugs (SSRF, blind XXE, blind command injection, Log4Shell-style JNDI, language
-code injection) never change the response body. The only reliable proof is a
-callback to a listener we control. Phase 3 adds that listener, the payload
-algebra around it, the first four blind checks, and late correlation into the
-report; Phase 4c extends the corpus to five runtime code-injection checks,
-Phase 4i adds OGNL/SpEL gadget-chain probes plus expanded JNDI lookup
-variants (see [`14-gadgets.md`](14-gadgets.md)), and Phase 5e adds SSTI
-template-execution and SSI directive OAST checks (see
-[`16-check-corpus.md`](16-check-corpus.md)).
+This guide documents the out-of-band engine: how blind checks mint callbacks,
+wait for interactions, and attach evidence. Blind bugs (SSRF, blind XXE, blind
+command injection, Log4Shell-style JNDI, language code injection) often do not
+change the response body, so an interaction with a listener controlled by the
+tester is used as proof. The implementation includes the listener, payload
+algebra, correlation, JNDI/gadget probes, language code-injection checks, and
+SSTI/SSI checks.
 
 Data flow, one line:
 
@@ -93,7 +90,7 @@ still unreported is returned by `late_interactions()` after the active stage.
 All thirteen are `CheckScope::Request`: they iterate `ctx.insertion_points`, send
 their probes, and wait once per request (not once per parameter).
 
-| Check | `id()` | typeIndex | Phase | Sink | Payload |
+| Check | `id()` | Issue ID | Phase | Sink | Payload |
 |---|---|---|---|---|---|
 | SSRF | `ssrf.oast` | 3146256 | A2 | URL-ish params (`url`, `redirect_uri`, `callback`, values already starting `http://`…) | callback URL |
 | blind XXE | `xxe.oast` | 1049600 | A2 | whole XML body | DOCTYPE entity with `SYSTEM "<callback>"` referenced in the root element |
@@ -169,17 +166,16 @@ fixture target and the scanner share one set of ports.
   checks; medium-tier scans report all three families and a light-tier scan
   sends none. See [`14-gadgets.md`](14-gadgets.md).
 - `vane-audit/tests/e2e_corpus.rs` + `examples/corpus-demo/`: live fixture SSTI
-  and SSI endpoints trigger real HTTP callbacks for `ssti.oast`/`ssi.oast`
-  (Phase 5e), plus direct coverage of the other new corpus checks.
+  and SSI endpoints trigger real HTTP callbacks for `ssti.oast`/`ssi.oast`,
+  plus direct coverage of other corpus checks.
 
-The e2e suite caught a real routing bug: `parse_request_head` split the request
-line on every space, so a payload containing a space (`;curl http://…`) was
-truncated before the target was encoded. The parser now splits only at the
-first and last space; the stack percent-encodes spaces in the target line.
+Request-line parsing splits only at the first and last space so payloads
+containing spaces (for example `;curl http://…`) are not truncated; the HTTP
+stack percent-encodes spaces when building the target line.
 
 ## 7. Adding a new blind check
 
-1. Add the issue definition to `issue-defs/oast.toml` (own text).
+1. Add the issue definition to `issue-defs/oast.toml`.
 2. Implement `ActiveCheck` with `scope = Request`, `uses_oast = true`, and use
    `oast.mint(OastSpec { issue_def_id, url, parameter, detail })`.
 3. Splice the payload with the insertion point's syntax, send, collect probes,
@@ -194,7 +190,7 @@ No runner, config, or preset changes are needed.
 
 - Self-hosted LDAP/SMTP catch-alls (DNS + HTTP prove the same vulnerabilities
   today; LDAP would add JNDI class-loading depth).
-- Interactsh-client adapter (roadmap: run against a public OAST server in CI).
+- Interactsh-client adapter (not implemented; a self-hosted listener is used).
 - OAST-aware `Host`-scope checks (config probes that need callbacks).
 - Per-payload rate limiting / callback replay detection (not needed for
   single-scan correlation).

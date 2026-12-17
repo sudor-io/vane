@@ -1,4 +1,4 @@
-//! Blind / out-of-band checks (Phase 3).
+//! Blind / out-of-band checks.
 //!
 //! These probes cannot be confirmed from the response body. Each check mints
 //! unique OAST payloads, injects them into every plausible sink, then waits

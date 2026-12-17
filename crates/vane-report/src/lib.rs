@@ -140,7 +140,7 @@ details {{ margin-top: .4rem; }} summary {{ cursor: pointer; color: #1a73e8; }}
 <p><b>Target:</b> {}</p>
 <p>{summary}</p>
 {sections}
-<p class="generated">vane — independent VA engine</p>
+<p class="generated">vane — web application security assessment engine</p>
 </body></html>"#,
         esc(target),
     )

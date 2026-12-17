@@ -1,4 +1,4 @@
-# HTTP/2 Transport — As-Built (Phase 5i)
+# HTTP/2 Transport
 
 `vane-http` now speaks HTTP/2 alongside HTTP/1.1 through the same hyper client
 stack. HTTPS targets negotiate the protocol with ALPN (`h2`, `http/1.1`), and
@@ -91,7 +91,6 @@ HTTP/2 framing desync is not tested by those checks.
 - `crates/vane-cli/tests/http2_cli.rs` (3 tests) proves `--http1`/`--h2c`
   conflict rejection, `--h2c` rejection when a preset disables `http2`, and
   that `fuzz --list-positions` accepts both flags.
-- Full workspace test suite, `cargo fmt --all`, and clippy `-D warnings`.
 - Demo: `examples/http2-demo/` (Rust example server in
   `crates/vane-http/examples/http2_server.rs`) provides an HTTPS ALPN
   `h2`/`http/1.1` listener and a cleartext h2c-only listener. `vane send`
@@ -109,6 +108,5 @@ HTTP/2 framing desync is not tested by those checks.
   [`15-smuggling.md`](15-smuggling.md)).
 - Server push, extended CONNECT, and per-request protocol metadata in reports
   are not exposed yet; Vane records normalized response bytes/timings.
-- Proxy chaining ships in Phase 5j: HTTPS ALPN negotiation and h2c prior
-  knowledge both work through `CONNECT` tunnels; see
-  [`20-proxy.md`](20-proxy.md).
+- Proxy chaining supports HTTPS ALPN negotiation and h2c prior knowledge
+  through `CONNECT` tunnels; see [`20-proxy.md`](20-proxy.md).

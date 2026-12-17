@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "vane VA engine command-line interface"
+repository.workspace = true
+description = "Vane web application security assessment engine command-line interface"
 
 [[bin]]
 name = "vane"

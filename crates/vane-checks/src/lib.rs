@@ -2,7 +2,7 @@
 //!
 //! Catalog: `issue-defs/*.toml` at the repo root, embedded at compile time
 //! and parsed into the [`Catalog`]. Checks are pure observers over an
-//! exchange (Phase 1: passive, `CheckScope::Request`).
+//! exchange (passive checks, `CheckScope::Request`).
 
 pub mod active_checks;
 pub mod active_extra;

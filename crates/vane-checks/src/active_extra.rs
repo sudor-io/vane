@@ -1,4 +1,4 @@
-//! Additional active checks (Phase 5e corpus expansion).
+//! Additional active checks.
 //!
 //! Adds SQL injection boolean/time-based checks, JWT weak-HMAC and
 //! unverified-signature checks, active CORS origin probing, HTTP PUT method

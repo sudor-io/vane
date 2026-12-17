@@ -1,4 +1,4 @@
-//! HTTP request smuggling / client-side desync probes (Phase 4j, A5).
+//! HTTP request smuggling / client-side desync probes (A5).
 //!
 //! These are Host-scope checks: they run once per scheme/host/port on the
 //! first observed page and use the raw probe primitive on `AuditHttp` (whose

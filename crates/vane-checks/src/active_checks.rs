@@ -1,4 +1,4 @@
-//! Active check corpus (Phase 2): probes driven per insertion point.
+//! Active check corpus: probes driven per insertion point.
 
 use crate::reflection::{breakout_probe, executed, find_reflections, ReflectContext};
 use vane_core::active::{ActiveCheck, ActiveCheckContext};

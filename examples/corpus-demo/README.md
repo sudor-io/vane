@@ -1,6 +1,6 @@
 # Check-corpus expansion demo
 
-The Phase 5e fixture plants several issues from the 40→60 corpus expansion and
+The fixture plants several issues covered by the built-in check corpus and
 is scanned at the light tier (A1/A2):
 
 | Path | Planted findings |

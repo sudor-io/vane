@@ -1,12 +1,12 @@
-# JNDI / OGNL / SpEL Gadget Chains — As-Built (Phase 4i)
+# JNDI / OGNL / SpEL Gadget Chains
 
-Phase 4i moves expression-injection detection beyond arithmetic evaluation
-proof. The A2 `ssti.expression` / `el.expression` checks show that an engine
-evaluates expressions; the A3 checks here inject Java object-graph gadgets that
-resolve an attacker-controlled hostname or make an HTTP request. A callback to
-the OAST listener proves the evaluator reached Java classes
-(`Runtime`, `InetAddress`, `URL`, JNDI) — exploitation, not just reflection or
-arithmetic.
+The A3 gadget checks extend expression-injection detection beyond arithmetic
+evaluation proof. The A2 `ssti.expression` / `el.expression` checks show that an
+engine evaluates expressions; the A3 checks here inject Java object-graph
+gadgets that resolve an attacker-controlled hostname or make an HTTP request. A
+callback to the OAST listener indicates the evaluator reached Java classes
+(`Runtime`, `InetAddress`, `URL`, JNDI) rather than only reflecting or
+evaluating arithmetic.
 
 All probes reuse the existing blind-check machinery
 (`crates/vane-checks/src/blind_checks.rs`): Request scope, one minted payload
@@ -91,7 +91,7 @@ confirmations: Expression language injection on `/ognl` and `/spel` (issue
 - `docs/06-oast.md` lists the expanded blind-check corpus and
   `examples/gadget-demo/` is the live demo.
 
-## 5. Limits (roadmap)
+## 5. Limitations
 
 - The listener provides DNS + HTTP callbacks; JNDI templates resolve the host
   via DNS as proof, without hosting LDAP/RMI servers or delivering serialized
@@ -102,5 +102,4 @@ confirmations: Expression language injection on `/ognl` and `/spel` (issue
   intentionally not bundled in the default corpus.
 - No SSTI OAST gadget templates yet (arithmetic `ssti.expression` remains the
   A2 proof for template engines).
-- HTTP smuggling/desync (A5) shipped in Phase 4j; see
-  [`15-smuggling.md`](15-smuggling.md).
+- For related A5 framing checks, see [`15-smuggling.md`](15-smuggling.md).

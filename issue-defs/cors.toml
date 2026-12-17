@@ -1,4 +1,4 @@
-# CORS issue definitions (passive-observable group D).
+# CORS issue definitions.
 
 [[def]]
 id = 2098689
@@ -8,4 +8,4 @@ typical_severity = "high"
 cwe = ["CWE-942"]
 phase = "P1"
 summary = "The endpoint reflects any request Origin into Access-Control-Allow-Origin together with Access-Control-Allow-Credentials: true. Every origin may therefore read authenticated responses, defeating the same-origin policy for this resource."
-references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS", "https://portswigger.net/web-security/cors"]
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS"]

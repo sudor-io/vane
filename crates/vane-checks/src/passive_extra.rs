@@ -1,9 +1,8 @@
-//! Additional passive hygiene checks (Phase 5e corpus expansion).
+//! Additional passive hygiene checks.
 //!
-//! Six pure-observer checks complement the original Group D set: malformed
-//! CSP syntax, Content-Type/body mismatch, missing nosniff, missing frame
-//! protection, cookies without SameSite, and cookie prefix invariant
-//! violations. All are P1 / Request scope like the original passive corpus.
+//! Pure-observer checks for malformed CSP syntax, Content-Type/body mismatch,
+//! missing nosniff, missing frame protection, cookies without SameSite, and
+//! cookie prefix invariants. All are P1 / Request scope.
 
 use crate::checks::{looks_session_like, parse_cookie};
 use crate::helpers::*;

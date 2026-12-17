@@ -1,10 +1,10 @@
-# Fuzzer (`vane-fuzz`, `vane fuzz`) — As-Built (Phase 4h)
+# Fuzzer (`vane-fuzz`, `vane fuzz`)
 
-`vane-fuzz` is the reusable single-send-path fuzzer engine (Burp Intruder
-analog) and `vane fuzz` is its CLI adapter. It reuses the engine's
-insertion-point algebra for positions and the scoped `vane-http` stack for
-every request, so positions, payload sets, payload processors, four attack
-types, and Nuclei-inspired matchers all go through one library API.
+`vane-fuzz` is the reusable single-send-path fuzzer engine and `vane fuzz` is its
+CLI adapter. It reuses the engine's insertion-point algebra for positions and
+the scoped `vane-http` stack for every request, so positions, payload sets,
+payload processors, four attack types, and response matchers all go through one
+library API.
 
 ## 1. Library API
 
@@ -200,7 +200,7 @@ sending network traffic.
   request, redirect no-follow/follow behavior, and validation errors.
 - Live demo: `examples/fuzz-demo/`.
 
-## 6. Limits (roadmap)
+## 6. Limitations
 
 - Output records status/size/time/match/error; full response bodies are not
   persisted in results (re-send a candidate with `vane send` for inspection).
@@ -208,8 +208,8 @@ sending network traffic.
   paste a minted callback URL from `vane mcp` if needed).
 - No fuzzer state persistence/resume or content-discovery response-similarity
   filtering; TLS/proxy/HTTP-2/rewrite options come from the shared HTTP stack
-  (`--http1`/`--h2c`, `--proxy`/`--no-proxy`, `--rewrite`, Phases 5g–5k), so
-  `fuzz --rewrite` rules apply to every fuzzed request and response (see
+  (`--http1`/`--h2c`, `--proxy`/`--no-proxy`, `--rewrite`), so `fuzz --rewrite`
+  rules apply to every fuzzed request and response (see
   [`21-rewrite.md`](21-rewrite.md)).
 - `VaneMcp` does not expose a fuzz tool yet; the library and CLI are the
   supported surface.

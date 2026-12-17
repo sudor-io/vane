@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "SQLite persistence, blob store, and delta scans for the vane VA engine"
+repository.workspace = true
+description = "SQLite persistence, blob store, and delta scans for Vane"
 
 [dependencies]
 vane-core = { workspace = true }

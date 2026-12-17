@@ -1,7 +1,7 @@
 # Fuzzer demo
 
 `vane fuzz` reuses the engine's insertion-point derivation and scoped HTTP
-stack to run Burp-Intruder-style attacks over payload sets with Nuclei-inspired
+stack to run four attack types over payload sets with Nuclei-inspired
 response matchers. `request.txt` is a raw request; `payloads.txt` is one
 payload per line (blank lines skipped); `preset.toml` raises the local request
 rate.

@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Reusable fuzzing engine for the vane VA engine (positions, attacks, matchers)"
+repository.workspace = true
+description = "Reusable fuzzing engine for Vane (positions, attacks, matchers)"
 
 [dependencies]
 vane-core = { workspace = true }

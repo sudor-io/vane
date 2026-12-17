@@ -1,9 +1,9 @@
-# Authenticated Sessions — As-Built (Phase 4a)
+# Authenticated Sessions
 
-Most real targets hide the interesting surface behind a login. This documents
-the session layer as it exists in code: how a scan logs in once, keeps cookies
-in the HTTP stack, and recovers from session expiry without letting checks
-touch credentials.
+Most real targets hide the interesting surface behind a login. This guide
+documents the session layer: how a scan logs in once, keeps cookies in the HTTP
+stack, and recovers from session expiry without letting checks touch
+credentials.
 
 Data flow, one line:
 
@@ -41,8 +41,8 @@ Semantics:
 - Success = (`success_status` matches, when set) **and** (`success_indicator`
   appears in the body, when set). With neither set, any status `< 400` wins.
 - `reauth` defaults to true. It only applies when a login is configured.
-- `extra_fields` and `cookies` are static values; dynamic CSRF scraping is
-  roadmap (see §7).
+- `extra_fields` and `cookies` are static values; dynamic login-form scraping is
+  not implemented (see §7).
 
 `SessionConfig` overlays like every other config block: a preset is a diff,
 absent keys fall through.
@@ -127,15 +127,14 @@ login_status, cookie_count, message }`) and the CLI prints it.
 
 ## 7. Deliberately not built yet
 
-- **Dynamic CSRF token scraping**: today `extra_fields` is static. Next step
-  is a login page pre-fetch + form field extraction/selector.
+- **Dynamic CSRF token scraping**: `extra_fields` is static. A login page
+  pre-fetch and form field selector are not implemented.
 - **Logout detection by page shape**: only 401/403 and redirect-to-login are
   treated as expiry. A target that renders a "signed out" 200 page needs a
   configurable `logout_indicator`.
 - **JSON login bodies and multi-step flows (MFA/TOTP)**: form encoding only.
 - **Secret hygiene in the report**: credentials are never written to findings,
   but there is no separate redaction pass over the traffic log yet.
-- **HTTPS**: supported since Phase 5g (and configurable CAs, mTLS, version
-  bounds, and insecure lab mode since Phase 5h via `[tls]`/CLI TLS flags);
-  `Secure` cookies are sent on `https://` requests and withheld on plain
-  `http://`.
+- **HTTPS**: supported, including custom CAs, mTLS, TLS version bounds, and
+  explicit lab insecure mode via `[tls]`/CLI TLS flags; `Secure` cookies are
+  sent on `https://` requests and withheld on plain `http://`.

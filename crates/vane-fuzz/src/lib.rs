@@ -1,9 +1,9 @@
-//! vane-fuzz — reusable fuzzing engine for the vane VA engine.
+//! vane-fuzz — reusable fuzzing engine for Vane.
 //!
 //! Reuses the engine's insertion-point algebra and scoped HTTP stack: callers
 //! supply a base [`Request`], derive positions with [`discover_positions`]
 //! (using `ScanConfig`'s insertion-point config), select a subset with
-//! [`PositionFilter`], then drive one of four Burp-Intruder-style attacks over
+//! [`PositionFilter`], then drive one of four attack types over
 //! payload sets and match responses with Nuclei-inspired rules.
 //!
 //! The engine never opens sockets itself: every probe goes through
@@ -153,7 +153,7 @@ impl PositionFilter {
 
 // ------------------------------------------------------------------- attacks
 
-/// Burp-Intruder-style attack types.
+/// Standard fuzzer attack types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum AttackType {

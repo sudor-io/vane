@@ -1,9 +1,9 @@
-# Active Audit Engine — As-Built (Phase 2)
+# Active Audit Engine
 
-This documents the engine **as it exists in code today** (`commit 7e9119f`),
-not as planned. The planning docs (`02-architecture.md`) sketch the full
-design; where they diverge from reality, this file wins. Everything here was
-verified by tests: 63 green, fmt+clippy clean.
+This guide documents the active audit engine implemented in the current
+workspace: insertion-point derivation, check contracts, probe routing, and
+runner integration. See [`02-architecture.md`](02-architecture.md) for the
+workspace overview.
 
 Data flow, one line:
 
@@ -51,9 +51,9 @@ r.splice(ip.range, &ip.base_value).raw() == r.raw()   // for every derived IP
 If a derivation ever breaks that property, its test fails — this caught real
 bugs during development (off-by-ones in form-body and cookie ranges).
 
-`InsertionKind` mirrors Burp's full 16-kind vocabulary (param_url …
-extension_provided). Phase 2 **derives** 7 kinds; the rest are parsed but not
-yet auto-derived (XML, multipart, GraphQL → roadmap):
+`InsertionKind` covers parameter, header, body, path, and extension kinds. The
+current derivation pass **derives** 7 kinds; the rest are defined but not yet
+auto-derived (XML, multipart, GraphQL):
 
 | Derived kind | Source | Notes |
 |---|---|---|
@@ -113,7 +113,7 @@ pub trait ActiveCheck: Send + Sync {
 }
 ```
 
-As-built decisions that differ from the planning sketch:
+Implementation notes:
 
 - **`Pin<Box<dyn Future>>` instead of `#[async_trait]`** — no proc-macro
   dependency, the desugaring is explicit and identical, and object safety is
@@ -161,7 +161,7 @@ merely when it's reflected.
 
 ## 4. The shipped checks (`vane-checks/src/{active_checks,injection}.rs`)
 
-| Check | `id()` | typeIndex | Phase | Scope | Detection logic (short) |
+| Check | `id()` | Issue ID | Phase | Scope | Detection logic (short) |
 |---|---|---|---|---|---|
 | reflected XSS | `xss.reflected` | 2097920 | A2 | InsertionPoint | canary `vaneXss{n}` → classify every echo → per-context breakout probe → `executed()` ⇒ Firm/Certain; bare reflection ⇒ Tentative |
 | SQL injection (error) | `sqli.error` | 1049088 | A2 | InsertionPoint | classic apostrophe payloads; response matched against SQL_ERRORS signature table (MySQL/Postgres/MSSQL/Oracle/SQLite phrasings) |
@@ -185,25 +185,20 @@ Notes:
   Request-scope checks now also receive `insertion_points` (the full derived
   set) so blind probes can fan out and wait once; see `06-oast.md`.
 - Host-scope active checks run once per scheme/host/port authority on the first
-  observed page (Phase 4j); A5 `smuggling.*`/`desync.client` use this path.
+  observed page; A5 `smuggling.*`/`desync.client` use this path.
 
-## 5. Probe routing — the one real bug of Phase 2
+## 5. Probe routing
 
-`Request.url` is the *original* request URL; splicing bytes does not update
-it. First implementation routed probes by `request.url` ⇒ **every probe hit
-the original URL** and tests passed against the wrong behavior (paths/params
-never changed). Fix in `vane-http/src/lib.rs`:
+`Request.url` is the logical destination URL; splicing bytes updates the
+request target line without mutating the URL. `absolute_uri_from_target()` in
+`vane-http/src/lib.rs` parses the request's target line and builds the URI,
+percent-encoding bytes outside the URI-safe set. `StackAuditHttp` uses this for
+every probe send.
 
-- `absolute_uri_from_target()` parses the request's **target line** (which
-  *is* affected by splices) and builds the URI, percent-encoding bytes
-  outside `URI_SAFE` (`%()*-._~!$&+,;=:@/?#[]'`).
-- `StackAuditHttp` uses it for every probe send.
-- Probes run under `RedirectPolicy::AuditOnlyFirst` — a probe never follows
-  a redirect (following would silently change the target under test; open
-  redirects are asserted from the `Location` header instead).
-
-Lesson recorded for future phases: **the request's routing identity must be
-derived from its bytes, not a cached field.**
+Probes run under `RedirectPolicy::AuditOnlyFirst`: a probe does not follow a
+redirect (open redirects are asserted from the `Location` header instead).
+Request routing is always derived from the request bytes rather than a cached
+URL field.
 
 ## 6. Runner fan-out & failure budgets (`vane-audit/src/lib.rs`, `vane-core/src/task.rs`)
 
@@ -215,7 +210,7 @@ For each crawled page (beyond the passive stage):
 3. Fan-out per `CheckScope`:
    - `InsertionPoint` checks run once **per** IP (`ctx.insertion_point = Some`).
    - `Request` checks run once per request (`None`).
-   - `Host` checks run once per task (roadmap).
+   - `Host` checks run once per scheme/host/port authority.
 4. A `FailureBudget` (thread-local/RefCell) tracks consecutive check failures
    and abandoned insertion points; when an IP exceeds its budget the runner
    records the abandonment and skips it — the scan degrades loudly, never
@@ -231,7 +226,7 @@ all five checks run.
 
 A live fixture server (hyper, in-process) plants one vulnerability per path:
 
-| Path | Plant | Asserted finding (typeIndex) |
+| Path | Plant | Asserted finding (Issue ID) |
 |---|---|---|
 | `/xss` | echoes `name` into HTML text | 2097920, ≥2 evidence, param `name` |
 | `/sqli` | SQL error on `'` | 1049088 |
@@ -244,15 +239,15 @@ The fixture percent-decodes like a real server (a gap found by the E2E itself).
 presets and asserts the finding *sets* differ exactly as the tier ladder
 predicts.
 
-Phase 4b adds `e2e_injection.rs`: `/tpl` evaluates `{{a*b}}`, `${a*b}`,
+`e2e_injection.rs` covers template and expression checks: `/tpl` evaluates `{{a*b}}`, `${a*b}`,
 `*{a*b}`, `#{a*b}` and `[[${a*b}]]`; `/reflect` only echoes. The scan must
 report SSTI (1052800) and EL (1052448) on `/tpl` with probe evidence, and
 nothing on `/reflect` — the reflection negative control.
 
 ## 8. Adding a new active check (the extension path)
 
-1. Define the issue in `issue-defs/*.toml` (`[[def]]`, stable id — we keep
-   Burp's numeric typeIndexes for migration familiarity, text is our own).
+1. Define the issue in `issue-defs/*.toml` (`[[def]]` with a stable numeric
+   ID and Vane-authored summary and references).
 2. Implement `ActiveCheck` in `vane-checks/src/active_checks.rs`
    (`id`, `phase`, `scope`, `issue_def_id`, `run`).
 3. Add the struct to `all_active_checks()`.
@@ -261,19 +256,12 @@ nothing on `/reflect` — the reflection negative control.
 No runner changes, no config schema changes, no preset edits (gating is
 automatic via `phase()`). That is the whole point of the contract design.
 
-## 9. Deliberately not yet built (roadmap pointers)
+## 9. Current limitations
 
-- Boolean/time-based SQLi, baseline sampling → Phase 4 depth.
-- Stored/second-order XSS → shipped in Phase 4d (`xss.stored`, S2; a
-  registry plus a runner revisit pass, see [`04-roadmap.md`](04-roadmap.md)).
-- OGNL/SpEL gadget chain confirmation and expanded JNDI lookup variants →
-  shipped in Phase 4i (`ognl.gadget`, `spel.gadget`, expanded
-  `log4shell.jndi`; see [`14-gadgets.md`](14-gadgets.md)).
-- Language code-injection wrappers (PHP/JS/Perl/Ruby/Python) → shipped in
-  Phase 4c, see [`06-oast.md`](06-oast.md).
-- Blind/OAST checks (SSRF, XXE, cmdi, JNDI) → shipped in Phase 3, see
-  [`06-oast.md`](06-oast.md).
-- Boolean/time-based SQLi over OAST (delayed callbacks) → Phase 4 depth.
-- HTTP smuggling/desync (A5) → shipped in Phase 4j (`smuggling.clte`,
-  `smuggling.tecl`, `desync.client`; see [`15-smuggling.md`](15-smuggling.md)).
-- XML/multipart/GraphQL derivation → when the checks that need them land.
+- XML, multipart, and GraphQL insertion derivation are not yet implemented;
+  JSON, query/form, cookie, header, entire-body, and path-filename kinds are
+  derived.
+- Active checks rely on heuristics and locally authored fixtures; independent
+  validation is planned in [`04-roadmap.md`](04-roadmap.md).
+- See [`03-detection-catalog.md`](03-detection-catalog.md) for the current check
+  corpus and [`15-smuggling.md`](15-smuggling.md) for A5 framing checks.

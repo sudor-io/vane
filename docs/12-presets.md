@@ -1,4 +1,4 @@
-# Preset Registry — As-Built (Phase 5d)
+# Preset Registry
 
 `vane-core::preset` turns scan presets into a named, UUID'd registry embedded
 at compile time. `presets/registry.toml` is the single metadata source, the
@@ -151,7 +151,7 @@ specs fail before any network work or MCP handshake.
   calls `list_presets` over JSON-RPC.
 - Live demo: `examples/preset-demo/` (and `examples/mcp-demo/` prints presets).
 
-## 8. Limits (roadmap)
+## 8. Limitations
 
 - Only built-in presets are loaded into the registry at runtime; custom
   presets are standalone TOML paths (no user preset directory, registry file
@@ -159,4 +159,4 @@ specs fail before any network work or MCP handshake.
 - `Preset::overlay_on(base)` delegates to `ScanConfig::overlay`; resolution
   itself parses each TOML file as a config with serde defaults for absent keys.
 - No icon assets; metadata is text flags/tags/order/description.
-- Docs site and first external users remain the Phase 5 remainder.
+- A public documentation site and broader external user feedback are future work.
