@@ -83,6 +83,24 @@ live under [`examples/`](examples/), each with its own `README.md`.
 
 ## Installation
 
+### Prebuilt binaries
+
+Prebuilt archives and checksums are published on the
+[Releases](https://github.com/sudor-io/vane/releases) page. The current
+`v0.1.0` release provides a Linux x86_64 binary (glibc 2.34+):
+
+```sh
+# Download vane-v0.1.0-x86_64-unknown-linux-gnu.tar.gz and SHA256SUMS, then:
+sha256sum -c SHA256SUMS
+tar -xzf vane-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+./vane-v0.1.0-x86_64-unknown-linux-gnu/vane --version
+```
+
+Each archive contains the native release `vane` binary, `README.md`, `LICENSE`,
+and `USAGE.txt`.
+
+### Build from source
+
 ```sh
 # Build a release binary
 cargo build --release
