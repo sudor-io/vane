@@ -14,8 +14,9 @@ assume solo dev, part-time; treat as relative sizing, not dates.
       semaphore, global rate limit, traffic log (in-memory first)
 - [x] `vane-cli`: `vane send` (raw request → response with timings) and
       `vane phases` (tier-ladder introspection per preset) — 20 tests, fmt+clippy clean
-- [ ] CI pipeline file — deferred until the repo has a remote; local toolchain
-      (rustup stable 1.100) runs fmt/clippy/test green
+- [x] CI pipeline file — `.github/workflows/ci.yml` runs `cargo fmt --all --
+      --check`, clippy with `-D warnings`, `cargo test --workspace`, and release
+      build on GitHub pushes/PRs (added once the repo moved to `sudor-io/vane`)
 
 **Exit demo (verified):** `vane send /tmp/local-req.txt --url http://127.0.0.1:8472/`
 → `200 OK`, `— status 200 | server 3.3ms | total 3.4ms`; `vane phases presets/tiers/*.toml`
