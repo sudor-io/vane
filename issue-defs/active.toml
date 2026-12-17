@@ -58,7 +58,7 @@ typical_severity = "high"
 cwe = ["CWE-345"]
 phase = "A1"
 summary = "The service accepts tokens signed with the 'none' algorithm (or an unsigned token), so anyone can mint valid tokens for any claims."
-references = ["https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html"]
+references = ["https://portswigger.net/web-security/jwt"]
 
 [[def]]
 id = 1052800
@@ -88,7 +88,7 @@ typical_severity = "high"
 cwe = ["CWE-321"]
 phase = "A1"
 summary = "The token's HMAC signature verifies against a trivially guessable secret, allowing tokens to be forged for any identity the claims carry."
-references = ["https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html"]
+references = ["https://portswigger.net/web-security/jwt/algorithm-confusion"]
 
 [[def]]
 id = 1051648
@@ -158,7 +158,7 @@ typical_severity = "high"
 cwe = ["CWE-347"]
 phase = "A1"
 summary = "The service accepts a JWT whose payload has been altered while its signature is invalid. If token signatures are not verified, an attacker can rewrite claims such as subject or role and assume another identity."
-references = ["https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html"]
+references = ["https://portswigger.net/web-security/jwt"]
 
 [[def]]
 id = 9000305
@@ -168,7 +168,7 @@ typical_severity = "medium"
 cwe = ["CWE-942"]
 phase = "A1"
 summary = "The endpoint reflects an attacker-chosen sibling subdomain into Access-Control-Allow-Origin with credentials, implying every subdomain of the parent domain is trusted. A compromise or dangling record on any subdomain then allows reading authenticated responses across origins."
-references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS"]
+references = ["https://portswigger.net/web-security/cors"]
 
 [[def]]
 id = 9000306
@@ -178,7 +178,7 @@ typical_severity = "high"
 cwe = ["CWE-942"]
 phase = "A1"
 summary = "The endpoint reflects the literal Origin: null into Access-Control-Allow-Origin together with credentials. Sandboxed iframes and data: documents send a null origin and can therefore read authenticated responses from this resource."
-references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS"]
+references = ["https://portswigger.net/web-security/cors"]
 
 [[def]]
 id = 9000307

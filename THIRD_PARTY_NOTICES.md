@@ -333,6 +333,21 @@ Direct dependencies (normal build dependencies of workspace members; dev-only de
 
 </details>
 
+## Third-party references and trademarks
+
+External reference links in `issue-defs/*.toml` (including OWASP, MDN, W3C,
+GraphQL, Google Research, and PortSwigger Web Security Academy pages) are
+citations for further reading and do not imply endorsement or affiliation.
+These references are retained as legitimate third-party attributions; they are
+not vendor code or documentation redistributed in this repository.
+
+Burp Suite and PortSwigger are trademarks of PortSwigger Ltd. Vane is an
+independent project and is not affiliated with, sponsored by, or endorsed by
+PortSwigger. ProjectDiscovery and Nuclei are trademarks of their respective
+owners; Vane's optional template loader is a limited compatibility layer and
+does not include ProjectDiscovery code. All other product and company names
+are trademarks of their respective owners.
+
 ## Repository provenance and review status
 
 Vane is maintained as an independent project. Earlier repository drafts included third-party research notes, exported vendor documentation, and exported configuration files. Those artifacts are not part of the current tree and were removed during public-distribution documentation cleanup. Git commits and the existing v0.1.0 tag may still contain earlier files until maintainers decide whether to rewrite published history or issue replacement artifacts; no history rewrite has been performed. Maintainers should also confirm the provenance of internal numeric issue identifiers and related descriptive conventions before 1.0. No legal-compliance, complete-originality, or clean-room claim is made by this file.
