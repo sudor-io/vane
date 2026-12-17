@@ -1,6 +1,6 @@
-# HTTP Smuggling & Client-Side Desync — As-Built (Phase 4j)
+# HTTP Smuggling & Client-Side Desync
 
-Phase 4j adds the A5 framing-integrity checks — `smuggling.clte`,
+This guide documents the A5 framing-integrity checks — `smuggling.clte`,
 `smuggling.tecl`, and `desync.client` — plus the raw-probe socket primitive
 they require and Host-scope execution in the runner.
 
@@ -14,8 +14,8 @@ they require and Host-scope execution in the runner.
 ## 1. Raw probe primitive
 
 Audit checks normally speak through `AuditHttp::send(Request)`, where hyper
-owns all framing. Smuggling checks must control every request byte, so Phase 4j
-adds a scoped raw probe method to the same contract:
+owns all framing. Smuggling checks must control every request byte, so Vane
+provides a scoped raw probe method on the same contract:
 
 ```rust
 pub struct RawProbeOutcome {
@@ -64,8 +64,7 @@ never open sockets themselves.
 
 ## 2. Host-scope execution
 
-The runner previously had a `CheckScope::Host` arm that did nothing. Phase 4j
-implements it: for each page with an observed response, the runner builds a
+For each page with an observed response, the runner builds a
 `scheme://host:port` authority key and runs all selected Host-scope checks once
 on the first page seen for that authority (`ActiveCheckContext` receives
 `insertion_point: None` and an empty `insertion_points` slice). Coverage
@@ -156,7 +155,7 @@ The Host-scope raw probe path is built from the first crawled page URL by
 
 ## 4. Issue definitions
 
-`issue-defs/smuggling.toml` adds three clean-room definitions (embedded via
+`issue-defs/smuggling.toml` adds three definitions (embedded via
 `TomlCatalog`):
 
 | ID | Slug | Name | Severity | CWE | Phase |
@@ -167,7 +166,7 @@ The Host-scope raw probe path is built from the first crawled page URL by
 
 The catalog now ships 55 definitions (`issue-defs/{headers,cookies,creds,cors,
 active,oast,smuggling}.toml`): 54 referenced by built-in checks and 1 generic
-`dsl.generated` (no catalog-only placeholders remain after Phase 5e).
+`dsl.generated`.
 
 ## 5. Gating and configuration
 
@@ -205,7 +204,7 @@ reports none of these.
   findings.
 - Live demo: `examples/smuggling-demo/`.
 
-## 7. Limits (roadmap)
+## 7. Limitations
 
 - Timing detection is heuristic: a WAF/tarpit that silently drops malformed
   framing can stall probes even when no back-end desync exists. The successful
@@ -214,11 +213,11 @@ reports none of these.
 - Probes only target the first observed page's path per host and do not test
   every endpoint or HTTP method; a host with path-specific desync may require
   manual follow-up with `vane send`/`vane fuzz`.
-- The raw primitive is HTTP/1.1 only (the shared hyper stack supports HTTP/2
-  since Phase 5i, but raw framing probes bypass it), bypasses Phase 5k rewrite
-  rules so payload bytes stay exact, does not send session cookies, and is not
-  part of the hyper traffic log. HTTPS probes are supported through a
-  TLS-wrapped raw stream using the stack's TLS configuration.
+- The raw primitive is HTTP/1.1 only (the shared hyper stack supports HTTP/2,
+  but raw framing probes bypass it), bypasses match/replace rewrite rules so
+  payload bytes stay exact, does not send session cookies, and is not part of
+  the hyper traffic log. HTTPS probes are supported through a TLS-wrapped raw
+  stream using the stack's TLS configuration.
 - No exploitation mode (no cross-user smuggling confirmation); detection stops
   at observing parser disagreement/desync responses.
-- Docs site and first external users remain the Phase 5 remainder.
+- Expanded documentation and independent validation remain future work.

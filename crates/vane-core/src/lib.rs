@@ -1,4 +1,4 @@
-//! vane-core — pure domain types for the vane VA engine.
+//! vane-core — pure domain types for Vane.
 //!
 //! Everything here is I/O-free and deterministic: HTTP message views,
 //! scan configuration, the audit phase ladder, insertion points, findings,

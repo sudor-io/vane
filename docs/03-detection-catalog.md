@@ -1,182 +1,149 @@
-# VA Engine — Detection Catalog
+# Detection Catalog
 
-Derived from the 190 Burp KB issue definitions extracted from `burpsuite.jar`
-(60 HIGH / 22 MEDIUM / 36 LOW / 72 INFO). This is the coverage target for our
-check corpus, grouped by engine capability (which detection machinery each
-group needs). Full definitions with remediation text, references, and CWE
-mappings: `../../burp-va-research/resources/knowledge-base/Issues/`.
+Vane v0.1.0 ships **60 built-in checks** (24 passive and 36 active) backed by
+**55 issue definitions** stored in `issue-defs/*.toml` and embedded at build
+time. Counts are locked by repository tests.
 
-**This catalog is factual reference data** (issue names, severity conventions are
-not copyrightable expression; remediation TEXT must be rewritten in our own words).
+This catalog describes the implemented check corpus and the data model for
+issue definitions. It does not claim independent benchmark results; built-in
+checks are evaluated internally against local fixtures, with broader
+vulnerable-lab validation listed on the roadmap.
 
-> **As-built (Phase 5e):** shipped checks so far — passive: 24 (Group D core
-> plus malformed CSP, content-type mismatch, nosniff, frame protection,
-> SameSite and cookie prefixes);
-> active: `xss.reflected`, `xss.stored` (S2), `sqli.error`, `traversal.file`,
-> `redirect.open`, `jwt.none`, `ssti.expression`, `el.expression` (see
-> [`05-active-audit.md`](05-active-audit.md)); blind/OAST: `ssrf.oast`,
-> `xxe.oast`, `cmdi.oast`, `log4shell.jndi` (expanded to ldap/ldaps/rmi/dns
-> plus obfuscations), `ognl.gadget` and `spel.gadget` A3 Java object-graph
-> gadget checks reusing issue `1052448`, plus five `codeinjection.*` runtime
-> probes (see [`06-oast.md`](06-oast.md) §3 and
-> [`14-gadgets.md`](14-gadgets.md)); A5 Host-scope framing checks:
-> `smuggling.clte`, `smuggling.tecl`, and `desync.client` (see
-> [`15-smuggling.md`](15-smuggling.md)); Phase 5e additions: `ssti.oast`,
-> `ssi.oast`, `sqli.boolean`, `sqli.time`, `jwt.weak_hmac`,
-> `jwt.unverified`, active CORS probes (`cors.origin_probe`,
-> `cors.subdomain_origin`, `cors.null_origin`), `config.http_put`,
-> `disclosure.backup`, `disclosure.source`, `graphql.introspection`,
-> `graphql.suggestions`, and passive `headers.csp_malformed`,
-> `headers.content_type_incorrect`, `headers.nosniff_missing`,
-> `headers.frame_protection`, `cookies.samesite`, `cookies.prefix` (see
-> [`16-check-corpus.md`](16-check-corpus.md)). The `check id` column below is
-> the *target corpus*; unfilled ids are roadmap, marked per group. **60
-> built-in checks** ship (24 passive + 36 active) backed by 55 issue
-> definitions in `issue-defs/*.toml` (54 referenced by built-in checks plus 1
-> generic `dsl.generated` definition for declarative checks); the full 190
-> definitions remain the coverage target.
+## 1. Passive checks (24)
 
-## Group A — Injection family (reflection/context analysis + error signatures)
+Passive checks are `P1` (`Request` scope) observations over an exchange. They
+perform no active mutation of the target request.
 
-Detection machinery: payload canaries → context-aware reflection → sink classification; error-signature DB; OAST for blind cases.
-
-| Issue (Burp name) | Sev | Our check id |
+| Check ID | Issue ID | Focus |
 |---|---|---|
-| SQL injection / (second order) | HIGH | `sqli.error`, `sqli.blind_bool`, `sqli.blind_time`, `sqli.oast`, `sqli.second_order` |
-| SQL statement in request parameter | MEDIUM | `sqli.echo` |
-| OS command injection | HIGH | `cmdi.reflection`, `cmdi.oast`, `cmdi.time` |
-| LDAP injection / XPath injection | HIGH | `ldap.injection`, `xpath.injection` |
-| Expression Language injection | HIGH | `el.injection` |
-| Server-side template injection | HIGH | `ssti.detect` (engine-specific probes) |
-| PHP/Perl/Python/Ruby/JS code injection; "Unidentified code injection" | HIGH | `codeexec.{lang}` |
-| PHP RCE (PHP2Shell), React RSC RCE | HIGH | `rce.phpversion`, `rce.react-rsc` |
-| SSI injection | HIGH | `ssi.injection` |
-| XML external entity injection (XXE) | HIGH | `xxe.file`, `xxe.oast` |
-| XML injection / entity expansion | MEDIUM | `xml.injection`, `xml.billion-laughs` |
-| Serialized object in HTTP message | HIGH | `deser.detect` (lang fingerprints) |
-| HTTP request smuggling / client-side desync | HIGH | `smuggling.clte`, `smuggling.tecl`, `desync.client` |
-| SMTP header injection | MEDIUM | `smtpi.header` |
-| GraphQL content type not validated | LOW | `graphql.content_type` |
+| `headers.csp.missing` | `2098441` | Content-Security-Policy not enforced |
+| `headers.csp.unsafe_script` | `2098436` | CSP allows untrusted script execution |
+| `headers.csp.unsafe_style` | `2098437` | CSP allows untrusted style execution |
+| `headers.csp.allowlisted_scripts` | `2098435` | CSP uses allowlisted script sources |
+| `headers.csp_malformed` | `2098438` | CSP syntax cannot be parsed |
+| `headers.xss_filter_disabled` | `5245360` | Browser XSS filter disabled |
+| `headers.hsts_missing` | `16777984` | HSTS not enforced |
+| `headers.content_type_missing` | `8389888` | Content-Type missing |
+| `headers.content_type_incorrect` | `8389632` | Declared content type conflicts with body shape |
+| `headers.nosniff_missing` | `9000300` | Sniffable type lacks `X-Content-Type-Options: nosniff` |
+| `headers.frame_protection` | `9000301` | HTML response lacks frame protection |
+| `headers.cacheable` | `7340288` | Response has cacheable sensitive content |
+| `cookies.httponly` | `5244416` | Cookie lacks HttpOnly |
+| `cookies.secure` | `5243392` | Cookie lacks Secure |
+| `cookies.parent_domain` | `5243648` | Cookie scoped to parent domain |
+| `cookies.samesite` | `9000302` | Session-like cookie lacks SameSite |
+| `cookies.prefix` | `9000303` | `__Secure-`/`__Host-` prefix rules violated |
+| `session.token_in_url` | `5244672` | Session-like token appears in URL |
+| `creds.password_in_url` | `4195328` | Password-like value appears in URL |
+| `creds.password_autocomplete` | `5244928` | Password field allows autocomplete |
+| `info.b64_param` | `7340544` | Base64-like data in a parameter |
+| `csrf.missing_token` | `2098944` | State-changing form lacks anti-CSRF token |
+| `cors.arbitrary_origin` | `2098689` | Response trusts arbitrary origin with credentials |
+| `tls.cleartext` | `16777728` | Target reached over unencrypted HTTP |
 
-## Group B — XSS & client-side (DOM/JS analysis + reflection)
+## 2. Active checks (36)
 
-| Issue | Sev | Our check id |
-|---|---|---|
-| XSS reflected / stored / DOM-based / reflected-DOM / stored-DOM | HIGH | `xss.reflected`, `xss.stored`, `xss.dom` |
-| JavaScript injection (all 5 variants) | HIGH | `jsi.*` (same engine as XSS, JS context) |
-| Client-side SQL/XPath/JSON injection (DOM variants) | HIGH/LOW | `dom.{sqli,xpath,json}` |
-| Client-side template injection | HIGH | `dom.csti` |
-| CSS injection (reflected/stored) | MEDIUM | `css.injection` |
-| Link manipulation / cookie manipulation / Ajax header manipulation (DOM variants) | LOW | `dom.link`, `dom.cookie`, `dom.ajax_header` |
-| Document domain manipulation | MEDIUM | `dom.document_domain` |
-| WebSocket URL poisoning (3 variants) | HIGH | `dom.ws_url` |
-| Client-side HTTP parameter pollution | LOW | `cspp.detect` |
-| Client-side prototype pollution | INFO | `dom.proto_pollution` |
-| Denial of service (stored DOM) | LOW | `dom.dos` |
-| Local file path manipulation (3 DOM variants) | HIGH | `lfm.*` |
+Active checks are gated by phase and scope. `InsertionPoint` checks mutate
+derived insertion points; `Request` checks inspect or replay the page request;
+`Host` checks run once per observed scheme/host/port authority.
 
-## Group C — Path/file/server interaction
+### Injection and input validation
 
-| Issue | Sev | Our check id |
-|---|---|---|
-| File path traversal / manipulation | HIGH | `traversal.file` |
-| Open redirection (reflected/stored/DOM) | LOW–MEDIUM | `redirect.*` |
-| External service interaction — HTTP (SSRF) | HIGH | `ssrf.http` (+ oast) |
-| Out-of-band resource load (HTTP) | HIGH | `ssrf.oob` |
-| HTTP PUT enabled | HIGH | `config.http_put` |
-| Backup file / source code disclosure | LOW | `disclosure.backup`, `disclosure.source` |
-| Form action hijacking | MEDIUM | `hijack.form_action` |
+| Check ID | Issue ID | Phase / Scope | Detection approach |
+|---|---|---|---|
+| `xss.reflected` | `2097920` | A2 / InsertionPoint | Canary reflection plus context-aware breakout execution proof |
+| `xss.stored` | `2097936` | S2 / Request | Registers marker probes; runner revisit pass detects executable storage |
+| `sqli.error` | `1049088` | A2 / InsertionPoint | Error-signature matching on quote-bearing payloads |
+| `sqli.boolean` | `1049088` | A2 / InsertionPoint | Differential response comparisons for boolean pair payloads |
+| `sqli.time` | `1049088` | A4 / InsertionPoint | Timing threshold on database delay payloads |
+| `traversal.file` | `1049344` | A2 / InsertionPoint | Traversal payloads checked for `/etc/passwd` signatures |
+| `redirect.open` | `5243136` | A1 / InsertionPoint | External redirect target reflected into `Location` |
+| `ssti.expression` | `1052800` | A2 / InsertionPoint | Arithmetic evaluation proof across template families |
+| `el.expression` | `1052448` | A2 / InsertionPoint | Arithmetic evaluation proof across expression languages |
+| `cmdi.oast` | `1048832` | A3 / Request | Shell payloads with unique OAST callbacks |
+| `ssrf.oast` | `3146256` | A2 / Request | Callback URLs injected into parameter-bearing requests |
+| `xxe.oast` | `1049600` | A2 / Request | XML external entity payloads with OAST callbacks |
+| `log4shell.jndi` | `3146240` | A3 / Request | JNDI lookup expressions across headers/parameters with DNS callback confirmation |
+| `ognl.gadget` | `1052448` | A3 / Request | OGNL object-graph templates with callback confirmation |
+| `spel.gadget` | `1052448` | A3 / Request | SpEL object-graph templates with callback confirmation |
+| `ssti.oast` | `1052800` | A3 / Request | Template-engine command payloads with HTTP callback |
+| `ssi.oast` | `9000312` | A3 / Request | SSI directive payloads with HTTP callback |
+| `codeinjection.php` | `1051648` | A3 / Request | PHP runtime payloads with callback confirmation |
+| `codeinjection.node` | `1051904` | A3 / Request | Server-side JavaScript payloads with callback confirmation |
+| `codeinjection.perl` | `1052160` | A3 / Request | Perl payloads with callback confirmation |
+| `codeinjection.ruby` | `1052416` | A3 / Request | Ruby payloads with callback confirmation |
+| `codeinjection.python` | `1052432` | A3 / Request | Python payloads with callback confirmation |
 
-## Group D — Headers & transport hygiene (pure passive)
+Exact check IDs for language probes live in
+[`06-oast.md`](06-oast.md) and `crates/vane-checks/src/blind_checks.rs`.
 
-| Issue | Sev | Our check id |
-|---|---|---|
-| CSP: not enforced / malformed / allows untrusted script|style / clickjacking / form hijacking / allowlisted scripts | INFO | `headers.csp.*` |
-| Browser XSS filter disabled | INFO | `headers.xss_filter` |
-| HSTS not enforced; unencrypted communications | LOW | `headers.hsts`, `tls.cleartext` |
-| TLS certificate issue; TLS cookie without secure flag | MEDIUM | `tls.cert`, `cookies.secure` |
-| Cookie without HttpOnly / scoped to parent domain / password in cookie | LOW | `cookies.httponly`, `cookies.scope`, `cookies.password` |
-| Cleartext password submission / password autocomplete / password in GET / in URL / returned later | HIGH–LOW | `creds.*` |
-| Session token in URL | MEDIUM | `session.token_in_url` |
-| Content-type issues (missing/incorrect) | LOW–INFO | `headers.content_type` |
-| Cacheable HTTPS response | INFO | `headers.cacheable` |
-| CSRF | MEDIUM | `csrf.detect` (token presence × state-changing request) |
-| CORS: arbitrary origin / all subdomains / unencrypted origin | HIGH–LOW | `cors.*` |
-| Flash / Silverlight cross-domain policy | HIGH | `policy.flash`, `policy.silverlight` |
+### Authentication, access, and platform configuration
 
-## Group E — JWT & tokens
+| Check ID | Issue ID | Phase / Scope | Detection approach |
+|---|---|---|---|
+| `jwt.none` | `2099457` | A1 / Request | Replaces an observed token with an `alg=none` forged token |
+| `jwt.weak_hmac` | `2099459` | A1 / Request | Verifies HS256 signatures against weak-secret candidates |
+| `jwt.unverified` | `9000304` | A1 / Request | Mutates claim and signature, checks acceptance |
+| `cors.origin_probe` | `2098689` | A1 / Request | Sends attacker origin and checks credential-bearing reflection |
+| `cors.subdomain_origin` | `9000305` | A1 / Request | Probes sibling subdomain origin with credentials |
+| `cors.null_origin` | `9000306` | A1 / Request | Sends `Origin: null` and checks credential-bearing reflection |
+| `config.http_put` | `9000307` | A2 / Request | `OPTIONS` request checks advertised `PUT` support |
+| `disclosure.backup` | `9000308` | A2 / Request | Probes common backup suffixes and compares responses |
+| `disclosure.source` | `9000309` | A2 / Host | Probes common source-control/config paths once per host |
+| `graphql.introspection` | `9000310` | A2 / Request | Posts introspection query to GraphQL-looking endpoints |
+| `graphql.suggestions` | `9000311` | A2 / Request | Posts unknown-field query and checks suggestion leakage |
 
-| Issue | Sev | Our check id |
-|---|---|---|
-| JWT none algorithm / signature not verified | HIGH | `jwt.none`, `jwt.unverified` |
-| JWT arbitrary jku / x5u / self-signed JWK header | HIGH | `jwt.jku`, `jwt.x5u`, `jwt.jwk` |
-| JWT weak HMAC secret / private key disclosed | HIGH | `jwt.weak_hmac`, `jwt.key_disclosure` |
+### Framing integrity (intrusive)
 
-## Group F — Platform/config detection (passive + light probes)
+| Check ID | Issue ID | Phase / Scope | Detection approach |
+|---|---|---|---|
+| `smuggling.clte` | `9000200` | A5 / Host | CL.TE timing probe against a successful control |
+| `smuggling.tecl` | `9000201` | A5 / Host | TE.CL timing probe against a successful control |
+| `desync.client` | `9000202` | A5 / Host | Single POST body answered as a second response on same connection |
 
-| Issue | Sev | Our check id |
-|---|---|---|
-| ASP.NET ViewState without MAC / tracing / debugging enabled | HIGH–MEDIUM | `aspnet.*` |
-| GraphQL introspection / suggestions enabled | LOW | `graphql.introspection`, `graphql.suggestions` |
-| Vulnerable JavaScript dependency (RetireJS data) | LOW | `deps.retirejs` |
-| Vulnerable PHP version | HIGH | `php.version` |
-| Base64-encoded data in parameter | INFO | `info.b64_param` |
-| Broken access control | INFO | `access.broken` (manual/agent-assisted) |
-| BCheck/Bambda/Burp-AT generated issue | INFO | (ours: `dsl.generated`) |
+These probes send intentionally ambiguous framing and must only be used where
+authorized. See [`15-smuggling.md`](15-smuggling.md).
 
-## Severity × machinery heat-map
+## 3. Declarative and template checks
 
-| Machinery | HIGH | MED | LOW | INFO | Phase target |
-|---|---|---|---|---|---|
-| Reflection+context (A/B) | ~30 | 4 | 12 | 2 | A1–A4 + P1 |
-| OAST-dependent | ~10 | 0 | 0 | 0 | A3+ |
-| Pure passive headers/transport (D/E/F) | ~15 | 15 | 20 | ~60 | P1/P2 |
-| Error-signature | ~8 | 2 | 2 | 4 | A2 |
-| Time-based | ~4 | 1 | 0 | 0 | A4 |
-| DOM/JS analysis | ~18 | 3 | 10 | 2 | S1/P2 (static), P3 (dynamic) |
-| Cache/desync/smuggling (advanced) | ~6 | 3 | 0 | 0 | A5 |
+In addition to built-in checks, active scans can load:
 
-## Build order for the check corpus
+- Native Vane YAML checks via `--checks` (issue definition `9000001`
+  `dsl.generated` is used when metadata is not overridden).
+- A subset of Nuclei HTTP templates via `--nuclei-templates`; synthetic issue
+  IDs are assigned in the reserved `0x4E000000` namespace.
 
-1. **P0 (MVP, ~25 checks)**: Group D passive set (headers/CSP/cookies/TLS) +
-   reflected XSS + SQLi error/boolean + path traversal + open redirect + SSRF-basic +
-   JWT set (cheap, high signal).
-2. **P1 (~40 more)**: OAST-dependent set (SSRF-blind, blind XXE, blind cmdi, log4shell-style),
-   stored variants, CSRF, CORS family, GraphQL probes.
-3. **P2**: template/code-injection breadth, smuggling/desync, deserialization,
-   DOM static analysis, dependency scanning (RetireJS DB).
-4. **P3**: second-order, cache attacks, dynamic DOM (headless), sequencer-class stats.
+See [`10-dsl.md`](10-dsl.md) and [`17-nuclei.md`](17-nuclei.md).
 
-## Catalog data format (`issue-defs/*.toml`)
+## 4. Issue definition data format
 
-> **As-built (Phase 5e):** the shipped catalog is TOML — `issue-defs/
-> {headers,cookies,creds,cors,active,oast,smuggling}.toml`, 55 definitions
-> embedded into the binary via `include_str!` and loaded by `vane-checks`'
-> `TomlCatalog` (`crates/vane-checks/src/catalog.rs`). The active-file defs
-> use real Burp typeIndexes where known (`2097920` XSS reflected, `2097936` XSS
-> stored, `1049088` SQLi, `1049344` traversal, `5243136` redirect, `2099457`
-> JWT-none, `2099459` JWT weak HMAC, `1052800` SSTI, `1052448` EL injection,
-> and the five A3 code-injection ids in `06-oast.md`; `9000001`
-> `dsl-generated` is the generic definition for declarative YAML checks). The
-> blind defs use `3146256` (external HTTP interaction), `1049600` (XXE),
-> `1048832` (OS command injection), `3146240` (external DNS interaction /
-> JNDI), and `9000312` (SSI injection). `smuggling.toml` adds `9000200`–
-> `9000202` for CL.TE, TE.CL, and client-side desync (high, CWE-444, A5), and
-> `9000300`–`9000311` add the Phase 5e passive/active issue definitions
-> (nosniff, clickjacking, SameSite, cookie prefixes, JWT unverified, CORS
-> subdomains/null, HTTP PUT, backup/source disclosure, GraphQL introspection/
-> suggestions). All prose is our own — clean-room. The `detection:` field
-> below remains a plan item (the declarative DSL landed in Phase 5b and uses
-> this catalog via `issue_def_id`).
+Definitions live in `issue-defs/*.toml` and are loaded by
+`vane-checks::TomlCatalog`:
 
 ```toml
 [[def]]
-id = 1049344            # stable numeric (Burp typeIndex kept for migration familiarity)
+id = 1049344
 slug = "file-path-traversal"
 name = "File path traversal"
 typical_severity = "high"
 cwe = ["CWE-22"]
 phase = "A2"
-summary = "..."          # our own words — Burp's remediation text is copyrighted, write fresh
+summary = "A parameter is used in a file operation such that traversal sequences reach outside the intended directory..."
 references = ["https://owasp.org/www-community/attacks/Path_Traversal"]
 ```
+
+Required fields include a stable numeric `id`, `slug`, `name`,
+`typical_severity`, `cwe`, `phase`, `summary`, and `references`. Findings reference
+the definition ID; SARIF rules use it as the rule ID and the fingerprint
+partial property.
+
+## 5. Corpus limitations
+
+- Built-in detections rely on heuristics and locally authored fixtures; they do
+  not constitute independent validation or a guarantee of accuracy.
+- Some classes use conservative heuristics (for example signature- or
+  timing-based checks) and may require manual confirmation.
+- Unsupported classes and future check ideas are listed in
+  [`01-feature-map.md`](01-feature-map.md) and [`04-roadmap.md`](04-roadmap.md).
+- See [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for dependency and
+  provenance review notes.

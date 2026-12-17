@@ -1,4 +1,4 @@
-//! End-to-end tests for the Phase 5e corpus expansion: passive hygiene scans
+//! End-to-end tests for the expanded check corpus: passive hygiene scans
 //! plus direct check execution against a live HTTP fixture (SQLi boolean/time,
 //! JWT weak/unverified, CORS, HTTP PUT, disclosure, GraphQL, SSTI/SSI OAST).
 

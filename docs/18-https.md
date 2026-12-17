@@ -1,18 +1,17 @@
-# HTTPS / TLS Transport and Controls — As-Built (Phases 5g–5h)
+# HTTPS / TLS Transport and Controls
 
-`vane-http` speaks HTTP/1.1 and HTTP/2 over `https://` (HTTP/2 arrives in
-Phase 5i — see [`19-http2.md`](19-http2.md)) and HTTP/1.1 or opt-in h2c over
-`http://`. HTTPS uses
-`hyper-rustls` + `rustls` with the `ring` crypto provider and the bundled
+`vane-http` speaks HTTP/1.1 and HTTP/2 over `https://` (see
+[`19-http2.md`](19-http2.md)) and HTTP/1.1 or opt-in h2c over `http://`. HTTPS
+uses `hyper-rustls` + `rustls` with the `ring` crypto provider and the bundled
 Mozilla root store (`webpki-roots`), so public TLS targets work without
 external CA files or a native TLS library. Certificate hostname and chain
-verification stay enabled by default. Phase 5h adds configurable trust roots,
-mutual TLS, TLS version bounds, an explicit insecure mode for lab targets, and
-TLS support in the raw framing probes.
+verification stay enabled by default. Vane also supports configurable trust
+roots, mutual TLS, TLS version bounds, an explicit insecure mode for lab
+targets, and TLS in the raw framing probes.
 
 ```sh
-vane scan https://www.nasa.gov/ --preset passive
-vane send request.txt --url https://www.nasa.gov/
+vane scan https://example.test/ --preset passive
+vane send request.txt --url https://example.test/
 
 # Private CA + mutual TLS
 vane scan https://internal.example/ --ca-file corp-root.pem \
@@ -22,11 +21,11 @@ vane scan https://internal.example/ --ca-file corp-root.pem \
 vane scan https://self-signed.lab/ --insecure --tls-max 1.2
 ```
 
-## 1. Transport (Phase 5g)
+## 1. Transport
 
 - `HttpStack` builds a `hyper_util::client::legacy::Client` over
-  `hyper_rustls::HttpsConnector<HttpConnector>` with HTTP/1.1 enabled (HTTP/2
-  added in Phase 5i) and a 10-second TCP connect timeout. `supports()` accepts `http` and `https`;
+  `hyper_rustls::HttpsConnector<HttpConnector>` with HTTP/1.1 and HTTP/2
+  support enabled and a 10-second TCP connect timeout. `supports()` accepts `http` and `https`;
   other schemes still return `SendError::UnsupportedScheme`.
 - Default TLS client configuration: rustls safe default protocol versions
   (TLS 1.2 + TLS 1.3), ring provider, webpki-embedded Mozilla roots, no client
@@ -37,7 +36,7 @@ vane scan https://self-signed.lab/ --insecure --tls-max 1.2
   checks, active probes, OAST, and CLI/MCP scans all use the same `HttpStack`
   and therefore gain HTTPS transparently.
 
-## 2. TLS controls (Phase 5h)
+## 2. TLS controls
 
 `ScanConfig.tls` (`[tls]` in TOML presets/configs) carries the client TLS
 settings. The CLI exposes the same options on `scan`, `send`, and `fuzz`
@@ -89,13 +88,8 @@ settings. The CLI exposes the same options on `scan`, `send`, and `fuzz`
 - `crates/vane-cli/tests/tls_cli.rs` (4 tests) proves `scan`/`send`/`fuzz`
   accept the TLS flags and fail before network work with clear messages for a
   missing CA bundle and invalid version bounds.
-- Full workspace test suite, `cargo fmt --all`, and clippy `-D warnings`.
-- Live smoke test (conservative passive-only config, 15-page depth-2 cap,
-  1 req/s, single host slot): `vane scan https://www.nasa.gov/ --preset
-  /tmp/nasa-passive.toml` crawled 15 HTTPS pages with 0 crawl errors and wrote
-  HTML/JSON/SARIF reports. A direct `https://www.tesla.com/` probe from the
-  same environment received an Akamai `403` (not bypassed), so NASA was used
-  for the baseline scan.
+- Workspace tests, formatting, and clippy checks cover the TLS unit,
+  integration, and CLI validation paths.
 
 ## 4. Limits / next steps
 
@@ -103,9 +97,8 @@ settings. The CLI exposes the same options on `scan`, `send`, and `fuzz`
   `insecure` skips verification. CRL/OCSP policy controls, encrypted client
   keys, and cipher-suite selection are not configurable yet.
 - HTTP/2 over TLS (ALPN h2 with HTTP/1.1 fallback) and opt-in cleartext h2c
-  shipped in Phase 5i; HTTP/3 is not implemented. See
-  [`19-http2.md`](19-http2.md).
-- Upstream HTTP proxy chaining shipped in Phase 5j: `https://` targets open a
+  are supported; HTTP/3 is not implemented. See [`19-http2.md`](19-http2.md).
+- Upstream HTTP proxy chaining is supported: `https://` targets open a
   `CONNECT` tunnel and then apply the same TLS configuration inside it. See
   [`20-proxy.md`](20-proxy.md).
 - Raw framing probes remain HTTP/1.1 over TLS (no h2 framing); an HTTPS raw

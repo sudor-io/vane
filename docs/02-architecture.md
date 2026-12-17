@@ -1,349 +1,234 @@
-# VA Engine — Rust Architecture
+# Vane Architecture
 
-Workspace layout, data model, trait contracts, and the audit pipeline design.
-Maps every subsystem from the feature map to concrete Rust structure.
-
-> **Read alongside [`05-active-audit.md`](05-active-audit.md)** — that file
-> documents the engine *as built* (Phase 2). This file keeps the full design;
-> sections marked with an "As-built status" note state what exists today vs.
-> what is still planned.
+Vane is a Rust workspace organized around a pure domain crate, a single scoped
+HTTP I/O stack, an audit runner, and adapters for CLI, reporting, storage,
+extensions, and MCP. This document describes the architecture as implemented in
+v0.1.0 and separates it from future plans.
 
 ## 1. Workspace layout
 
-```
-va-engine/
+```text
+vane/
 ├── crates/
-│   ├── vane-core/          # pure domain: types, phases, insertion points, config, findings
-│   │   ├── src/
-│   │   │   ├── lib.rs
-│   │   │   ├── http/     #   Request/Response (bytes + parsed views), splice
-│   │   │   ├── config/   #   layered ScanConfig, presets, validation
-│   │   │   ├── phase/    #   Phase enum + gating
-│   │   │   ├── insertion/#   kinds, derivation (PURE fn), nesting, swapping
-│   │   │   ├── issue/    #   Finding, severity/confidence, consolidation, issue-defs
-│   │   │   └── task/     #   AuditTask, AuditItem, work units, queue types
-│   ├── vane-api/           # OpenAPI 3.x/Swagger 2.0 import: spec -> seed Requests
-│   ├── vane-http/          # async HTTP stack: scoped clients, throttles, redirects,
-│   │   └── src/          #   session profiles, traffic log, proxy chaining, rewrite rules
-│   ├── vane-crawl/         # frontier, parsers (HTML/robots/sitemap/JS URLs), site map store
-│   ├── vane-audit/         # the runner: pipeline, failure budgets, progress, cancellation
-│   ├── vane-checks/        # check implementations (per category modules)
-│   ├── vane-oast/          # payload minting, DNS/HTTP catch-alls, poller, correlator
-│   ├── vane-report/        # HTML/JSON/SARIF renderers
-│   ├── vane-fuzz/          # fuzzer engine: positions, attacks, processors, matchers
-│   ├── vane-dsl/           # declarative YAML check DSL + Nuclei HTTP template compatibility (P2)
-│   ├── vane-store/         # SQLite persistence, blob store, checkpoints (P1)
-│   ├── vane-mcp/           # MCP stdio server adapter over the engine (P2)
-│   └── vane-cli/           # clap CLI: scan/mcp/send/phases subcommands
-├── issue-defs/           # DATA: catalog TOML (55 defs shipped; 190 catalogued)
-├── presets/              # DATA: registry.toml named-preset metadata + tier/end-to-end diffs (TOML)
-├── docs/                 # this documentation
-└── tests/                # integration: mock-target test suite (see §8)
+│   ├── vane-core/      # pure domain: requests/responses, config, phases,
+│   │                   #   insertion points, findings, issue catalog contracts
+│   ├── vane-api/       # OpenAPI 3.x / Swagger 2.0 import -> seed Requests
+│   ├── vane-http/      # scoped hyper HTTP stack, TLS/HTTP2, proxy, rewrite,
+│   │                   #   sessions/cookies, traffic log, raw framing probes
+│   ├── vane-crawl/     # URL frontier, HTML/robots/sitemap parsing, seed crawling
+│   ├── vane-audit/     # scan runner: crawl -> passive -> active -> revisit ->
+│   │                   #   late OAST -> consolidation, persistence integration
+│   ├── vane-checks/    # built-in passive/active/blind/gadget/smuggling checks,
+│   │                   #   reflection engine, embedded TOML issue catalog
+│   ├── vane-oast/      # self-hosted DNS/HTTP catch-alls, payloads, correlator
+│   ├── vane-report/    # HTML, JSON, and SARIF 2.1.0 renderers
+│   ├── vane-store/     # SQLite store, evidence blob store, crawl archive,
+│   │                   #   checkpoints, delta computation
+│   ├── vane-dsl/       # native YAML check DSL + Nuclei HTTP template subset
+│   ├── vane-fuzz/      # fuzzer engine and matchers
+│   ├── vane-mcp/       # MCP stdio server adapter (rmcp 3.x)
+│   └── vane-cli/       # `vane` binary: scan/send/fuzz/mcp/presets/phases
+├── issue-defs/         # embedded TOML issue definitions (55 definitions)
+├── presets/            # registry.toml, tier presets, end-to-end presets
+├── examples/           # runnable local targets and demos
+├── docs/               # user and developer documentation
+└── .github/workflows/  # CI workflow
 ```
 
-Dependency direction (strictly one-way, mirrors Burp's "dependencies flow inward"):
+### Dependency direction
 
+```text
+vane-cli ──► vane-audit ──► vane-checks ──► vane-core
+   │             │
+   │             ├──► vane-api
+   │             ├──► vane-crawl ──► vane-http ──► vane-core
+   │             ├──► vane-oast
+   │             └──► vane-store
+   ├──► vane-report / vane-dsl / vane-fuzz
+   └──► vane-mcp ──► vane-audit / vane-dsl / vane-oast
 ```
-vane-cli ─► vane-audit ─► vane-checks ─► vane-core ◄─ vane-oast
-   │           │                        ▲
-   │           └─► vane-crawl ─► vane-http ─┘
-   ├─► vane-report / vane-store / vane-dsl
-   ├─► vane-mcp ─► vane-audit / vane-dsl / vane-oast
-   └─► vane-fuzz ─► vane-core / vane-http
-```
 
-**As-built status (Phases 5g–5l):** `vane-http` speaks HTTP/1.1 and HTTP/2
-over `http://` and `https://` via `hyper-rustls` + rustls (`ring` provider,
-bundled Mozilla `webpki-roots`): HTTPS negotiates `h2`/`http/1.1` via ALPN, and
-cleartext h2c prior knowledge is opt-in via `[http]`/`--h2c` (see
-[`19-http2.md`](19-http2.md)). `[tls]` controls custom PEM CA bundles, mTLS
-client certs, TLS 1.2/1.3 bounds, and an explicit insecure lab mode; raw
-framing probes remain HTTP/1.1 and run over HTTPS with the same TLS config —
-see [`18-https.md`](18-https.md). `[proxy]` routes destinations through one
-upstream HTTP proxy (absolute-form forward requests for `http://`, `CONNECT`
-tunnels for `https://`/h2c/raw probes, Basic auth from URL userinfo,
-`no_proxy` host matching) while keeping every request on the same scoped
-`HttpStack` — see [`20-proxy.md`](20-proxy.md). `[rewrite]` applies ordered
-request/response match-replace rules inside the shared stack (request rules
-before hyper builds the outbound message, response rules before redirects,
-cookies, checks, and traffic logging; body rewrites keep framing consistent)
-while raw framing probes bypass rewriting — see
-[`21-rewrite.md`](21-rewrite.md). `vane-api` imports OpenAPI 3.x/Swagger 2.0
-JSON/YAML operations as concrete seed requests (server/basePath, local `$ref`
-resolution, path/query/header/cookie params, JSON/form bodies) that
-`vane-crawl` fetches at depth 0 through the same stack so API endpoints enter
-passive/active checks, evidence, store archives, and reports — see
-[`22-openapi.md`](22-openapi.md).
+`vane-core` contains no network or persistence I/O. All scanner traffic flows
+through `vane-http` and the `AuditHttp` contract so checks cannot bypass
+throttling, redirect policy, session handling, or the traffic log.
 
-**As-built status (Phase 5f):** `vane-dsl::nuclei` adds a ProjectDiscovery
-Nuclei HTTP template compatibility layer beside the native YAML DSL; templates
-compile to Host-scope `ActiveCheck`s with deterministic synthetic issue ids —
-see [`17-nuclei.md`](17-nuclei.md).
+## 2. Core data model
 
-**As-built status (Phase 5c):** `vane-mcp` is a thin rmcp 3.x server adapter
-over the engine library (stdio only; see [`11-mcp.md`](11-mcp.md)). It owns task
-lifecycle state and a session-shared OAST listener; scans run on dedicated
-current-thread runtimes because the runner future carries an optional
-`&Store` and is not `Send`.
+### HTTP messages
 
-**As-built status (Phase 4h):** `vane-fuzz` is the reusable single-send-path
-fuzzer engine (positions from insertion-point derivation, four Intruder-style
-attacks, payload processors, Nuclei-inspired matchers) behind `vane fuzz` — see
-[`13-fuzz.md`](13-fuzz.md).
+`vane-core::http` stores requests and responses as immutable `Bytes` with lazily
+parsed views (`OnceLock`). Requests carry their destination `Url` separately
+from the raw request bytes; parsing exposes method, target, headers, and body
+range. This byte-range model lets insertion points and rewrite rules operate
+without reserializing the whole message.
 
-## 2. Core data model (`vane-core`)
+### Phases and presets
+
+`Phase` contains passive phases (`P1`, `P2`, `S1`) and active phases (`A1`–`A5`,
+`S2`, `S3`). Each phase has an `enabled(&ScanConfig)` gate derived from the
+selection flags. Presets are TOML diffs merged over defaults; built-in preset
+metadata is embedded from `presets/registry.toml`.
+
+### Insertion points
 
 ```rust
-// ---- HTTP (immutable, bytes-backed, cheap clones) ----
-// (as-built: std::sync::OnceLock, not OnceCell — parsed views must be
-//  Send+Sync for the boxed active-check futures)
-pub struct Request  { raw: Bytes, parsed: OnceLock<ParsedRequest> }   // headers, path, query, body
-pub struct Response { raw: Bytes, parsed: OnceLock<ParsedResponse>, meta: ResponseMeta /* timings, peer */ }
-pub struct HttpExchange { pub request: Request, pub response: Option<Response>, pub annotations: Annotations }
-
-// ---- Phases (the tier ladder) ----
-pub enum Phase {
-    // passive
-    P1, P2, S1,
-    // active, escalating intrusiveness
-    A1, A2, A3, A4, A5, S2, S3,
-}
-impl Phase {
-    pub fn enabled(&self, cfg: &ScanConfig) -> bool { /* reads selection flags */ }
-    pub fn is_passive(&self) -> bool { matches!(self, Phase::P1 | Phase::P2 | Phase::S1) }
-    pub fn order(&self) -> u8 { /* pipeline ordering */ }
-}
-
-// ---- Insertion points ----
-pub enum InsertionKind { ParamUrl, ParamBody, ParamCookie, ParamJson, ParamXml, ParamXmlAttribute,
-    ParamMultipart, ParamNameUrl, ParamNameBody, Header, EntireBody, UrlPathFilename,
-    UrlPathFolder, UserProvided, ExtensionProvided, GraphQl }
 pub struct InsertionPoint {
     pub kind: InsertionKind,
     pub name: String,
     pub base_value: Vec<u8>,
-    pub range: Range<usize>,          // byte offsets into the base request
-}
-pub trait Insertable {
-    fn splice(&self, base: &Request, payload: &[u8]) -> Request;
-    fn highlights(&self, payload: &[u8]) -> Vec<Range<usize>>;   // evidence ranges
-}
-pub fn derive_insertion_points(req: &Request, cfg: &IpConfig) -> Vec<InsertionPoint>; // PURE
-
-// ---- Findings ----
-pub struct Finding {
-    pub issue_def_id: u32,            // stable numeric id (Burp: typeIndex analog)
-    pub name: String,
-    pub severity: Severity,           // High | Medium | Low | Info | FalsePositive
-    pub confidence: Confidence,       // Certain | Firm | Tentative
-    pub detail: String, pub remediation: String,
-    pub url: Url,
-    pub evidence: Vec<HttpExchange>,
-    pub oast: Vec<OastInteraction>,
-    pub cwe: Option<String>,
-    pub fingerprint: FindingFingerprint, // dedup key
-}
-
-// ---- Tasks ----
-pub struct AuditTask { pub id: TaskId, pub scope: Scope, pub config: ScanConfig, /* … */ }
-pub struct AuditItem  { pub base: HttpExchange, pub insertion_points: Vec<InsertionPoint> }
-pub enum WorkUnit { Host(TaskId, HostId), Request(TaskId, ItemId),
-                    InsertionPoint(TaskId, ItemId, IpId) }   // ← CheckScope fan-out
-```
-
-## 3. Trait contracts
-
-> **As-built status (Phase 2, commit 7e9119f):** the passive/active check and
-> scoped-HTTP contracts are *implemented*, with two deviations from the sketch
-> below — no `#[async_trait]` (plain `Pin<Box<dyn Future>>`), and `AuditHttp`
-> takes no policy argument: the `StackAuditHttp` impl binds throttle/redirect/
-> traffic policy at construction, so checks *cannot* bypass it. Exact
-> signatures: [`05-active-audit.md`](05-active-audit.md) §2 and
-> `crates/vane-core/src/active.rs`. **Phase 3 (as-built):** the `Oast` trait
-> ships in `vane-core/src/oast.rs` with a self-hosted listener in `vane-oast`;
-> `ActiveCheckContext` carries `insertion_points` and `oast: Option<&dyn Oast>`
-> ([`06-oast.md`](06-oast.md)). Consolidation still uses
-> `default_consolidation` on finding fingerprints.
-
-```rust
-// A check: pure decision logic + I/O through the context
-#[async_trait]
-pub trait Check: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn phase(&self) -> Phase;
-    fn scope(&self) -> CheckScope;                       // Host | Request | InsertionPoint
-    fn issue_def(&self) -> &'static IssueDef;
-    async fn run(&self, ctx: &mut AuditCtx) -> Vec<Finding>;
-}
-
-// Scoped HTTP: checks CANNOT bypass politeness/session/redirect policy
-#[async_trait]
-pub trait HttpStack: Send + Sync {
-    async fn send(&self, req: Request, policy: &SendPolicy) -> Result<Response>;
-}
-
-// OAST (as-built — see 06-oast.md)
-pub trait Oast: Send + Sync {
-    fn mint(&self, spec: OastSpec) -> OastPayload;      // binds issue/url/parameter
-    fn timeout(&self) -> Duration;
-    fn wait_any<'a>(&'a self, ids: &'a [String], timeout: Duration) -> OastWaitFuture<'a>;
-    fn late_interactions(&self) -> Vec<(OastSpec, Vec<OastInteraction>)>;
-}
-
-// Consolidation
-pub trait Consolidator { fn merge(&self, new: &Finding, existing: &Finding) -> ConsolidationAction; }
-pub enum ConsolidationAction { KeepBoth, KeepNew, KeepExisting, MergeDetails(String) }
-```
-
-## 4. The audit pipeline (`vane-audit`)
-
-> **As-built status:** `run_scan_with_oast` (and `run_passive_scan`, which
-> delegates to it) implements crawl → passive → active fan-out → late OAST
-> correlation → consolidation today (sequential per phase, `CheckScope`-based
-> fan-out, RefCell failure budgets). The streaming / `for_each_concurrent` /
-> cancellation-token shape below is the Phase 4+ target. **Phase 4j:**
-> Host-scope active checks execute once per scheme/host/port authority on the
-> first observed page (A5 smuggling/desync probes use this path and the
-> stack's raw-probe primitive); OAST is per-request and its callbacks are
-> flushed after the active stage (see `crates/vane-audit/src/lib.rs`).
-> **Phase 4a:**
-> when `[session] enabled`, the runner logs in through the stack before
-> crawling; the stack owns the cookie jar and a one-shot re-auth on
-> 401/403/redirect-to-login ([`07-sessions.md`](07-sessions.md)).
-
-```rust
-pub async fn run_audit(task: AuditTask, deps: Deps) -> ScanReport {
-    let phases: Vec<Phase> = Phase::ALL.iter().filter(|p| p.enabled(&task.config)).collect();
-    let cancel = CancellationToken::new();               // pause/resume/stop
-    crawl_stream(&task, &deps)                           // Stream<AuditItem>
-        .map(|item| attach_insertion_points(item, &task.config))
-        .for_each_concurrent(task.config.execution.parallelism, |item| async move {
-            for phase in &phases {
-                for check in deps.checks.for_phase(*phase) {
-                    let budget = deps.budgets.for(&item);        // consecutive-failure counters
-                    if budget.exhausted() { record_skip(&item, phase, check); continue; }
-                    let mut ctx = AuditCtx::new(&item, check.scope(), &deps);
-                    match check.run(&mut ctx).await {
-                        Ok(findings) => { deps.store.add(findings).await; budget.reset(); }
-                        Err(e) => { budget.count_failure(e); record_error(&item, phase, check, e); }
-                    }
-                    if cancel.is_cancelled() { record_pause_point(&item, phase); return; }
-                }
-            }
-        })
-        .await;
-    deps.oast.flush_correlations().await;                // late OAST findings
-    consolidate_all(&deps.store).await                   // dedup pass
+    pub range: Range<usize>,
+    pub prefix: Vec<u8>,
+    pub create_form_body: bool,
 }
 ```
 
-Key properties inherited from the research:
-- **Pause/resume** = token + recorded (item, phase, check) cursor → checkpoint to store.
-- **Failure budgets**: per-item counters; `skip_insertion_point_at` / `fail_item_at` from config.
-- **Coverage accounting**: every skip/error/not-applicable is a first-class record, not a lost log line.
-- **Politeness**: per-host `Semaphore` + global rate limiter live inside the `HttpStack`, invisible to checks.
+`derive_insertion_points` is a pure function over the request and
+`InsertionPointConfig`. Supported kinds include query, form body, JSON, cookie,
+header, entire-body, and path-filename points. Nested extraction and location
+swapping are implemented as transform stages; all points preserve a byte range
+whose splice round-trips to the original request.
 
-## 5. Check implementation skeleton (`vane-checks`)
+### Findings and issue definitions
 
-```rust
-// example: reflected XSS probe (simplified)
-pub struct ReflectedXss;
-#[async_trait]
-impl Check for ReflectedXss {
-    fn id(&self) -> &'static str { "xss.reflected" }
-    fn phase(&self) -> Phase { Phase::A2 }
-    fn scope(&self) -> CheckScope { CheckScope::InsertionPoint }
-    fn issue_def(&self) -> &'static IssueDef { &defs::XSS_REFLECTED }
-    async fn run(&self, ctx: &mut AuditCtx) -> Vec<Finding> {
-        let mut findings = vec![];
-        for probe in PROBES {                            // e.g. unique-marker canaries
-            let req = ctx.insertion_point().splice(&ctx.base_request(), probe.bytes());
-            let resp = ctx.http().send(req, &ctx.policy()).await.ok()?;
-            if let Some(sink) = find_reflection(&resp, probe.marker()) {  // context-aware
-                if sink.allows_execution(probe.context_breaks()) {
-                    findings.push(ctx.finding(confidence_from_sink(&sink)).with_evidence(/*…*/));
-                }
-            }
-        }
-        findings
-    }
-}
-```
+Findings include an internal numeric issue definition ID, issue name, severity
+(`High`, `Medium`, `Low`, `Info`, `FalsePositive`), confidence (`Certain`,
+`Firm`, `Tentative`), URL, optional parameter, detail/remediation text, evidence
+exchanges, OAST interactions, CWE tags, and a fingerprint used for
+consolidation and cross-run deltas.
 
-Check categories (modules): `injection/` (SQL, LDAP, XPath, command, template),
-`xss/`, `traversal/`, `ssrf_oast/`, `headers/` (CSP, cookies, HSTS, CORS),
-`jwt/`, `deserialization/`, `graphql/`, `ws/`, `config/` (debug endpoints, PUT),
-`dom/` (P2), `cache/` (P3).
+Issue metadata is stored in `issue-defs/*.toml` and embedded into the binary.
+Each definition provides a stable ID, slug, name, typical severity, CWE list,
+phase, summary, and reference links.
 
-## 6. Configuration shape
+## 3. Runtime pipeline (`vane-audit`)
 
-```
-presets/
-├── registry.toml                        # named metadata: id/name/uuid/description/flags/order/tags/file
-├── tiers/passive.toml, light.toml, medium.toml, intrusive.toml   # selection axis (+ deep insertion knobs)
-└── end-to-end/ci.toml, deep.toml        # product presets (execution + crawl caps + OAST)
-```
+1. **Configuration and stack setup** — `HttpStack::new(&ScanConfig)` validates
+   TLS, HTTP, proxy, and rewrite configuration before network work. If
+   `[api] openapi` is set, `vane-api` parses and validates the spec before store
+   or network activity.
+2. **Store setup** — store-backed scans open or resume the run and allocate an
+   ID; non-store scans keep state in memory.
+3. **Session login** — when `[session] enabled`, the runner performs the login
+   macro through the stack and records session outcome.
+4. **Discovery** — `vane-crawl` fetches the start URL, queued seed requests
+   (for example OpenAPI operations), robots-declared sitemaps, and discovered
+   same-origin links. Pagination/limits apply, and pages are archived when a
+   store is attached. API seed requests preserve method, headers, and body.
+5. **Passive stage** — request-scope passive checks evaluate each observed
+   exchange; findings are collected and persisted to the store snapshot.
+6. **Active stage** — active checks are selected by enabled phases. Host-scope
+   checks run once per scheme/host/port authority; Request-scope checks run once
+   per page; InsertionPoint-scope checks fan out over derived insertion points
+   with per-item `FailureBudget` accounting. Every probe uses `AuditHttp`.
+7. **Second-order revisit** — if the S2 phase is enabled, registered stored
+   probes are checked by re-fetching discovered pages and inspecting executable
+   response contexts.
+8. **Late OAST correlation** — callbacks arriving after check wait windows are
+   converted into findings when they carry valid metadata.
+9. **Consolidation and reporting** — findings are consolidated by fingerprint;
+   the runner returns sitemap, findings, crawl errors, coverage, and session
+   info. The CLI writes HTML, JSON, and SARIF reports.
 
-**Phase 5d as-built:** `presets/registry.toml` and the config diffs are
-embedded in `vane-core::preset` behind a validated `PresetRegistry` and shared
-`resolve_preset` (built-in id or TOML path), used by `vane presets`,
-`vane phases`, `vane scan --preset`, and MCP `list_presets` / `preset`
-arguments — see [`12-presets.md`](12-presets.md). Separate coverage/crawl
-overlay files remain roadmap.
-```toml
-# tiers/light.toml — thin diff, Burp-style
-[selection]
-passive = true
-light_active = true
-medium_active = false
-intrusive_active = false
+### Audit contracts
 
-[execution]
-speed = "normal"            # fast | normal | thorough
-accuracy = "balanced"       # minimise_false_positives | balanced | minimise_false_negatives
-follow_redirects = true
-skip_ineffective = true
+Active checks implement `ActiveCheck` and receive `ActiveCheckContext` with the
+base exchange, insertion point(s), issue catalog, `AuditHttp`, optional `Oast`,
+and optional stored-probe registry. `AuditHttp` exposes `send` and `send_raw`
+for framing probes; checks do not own HTTP clients or sockets.
 
-[insertion_points]
-max_per_request = 120
-kinds = ["param_url", "param_body", "param_cookie", "param_json"]
+## 4. HTTP stack (`vane-http`)
 
-[failure_budget]
-skip_insertion_point_after = 2
-fail_item_after = 2
-```
+- **Client:** `hyper` + `hyper-util` legacy client over `hyper-rustls` and
+  `rustls` (`ring` provider), with `webpki-roots` Mozilla roots.
+- **Protocols:** HTTP/1.1 by default; HTTPS offers ALPN `h2` + `http/1.1`;
+  opt-in `h2c = true` adds a cleartext HTTP/2 prior-knowledge client.
+- **TLS configuration:** custom PEM CA bundles, client certificate/key (mTLS),
+  TLS 1.2/1.3 bounds, explicit `insecure` lab verifier.
+- **Proxy routing:** per-request routing via `hyper-util` `Matcher` semantics;
+  plain HTTP uses forward absolute-form requests; HTTPS, h2c, and raw probes use
+  HTTP/1.1 `CONNECT` tunnels; Basic auth derives from URL userinfo; `no_proxy`
+  matches domains, subdomains, IPs, CIDRs, and `*`.
+- **Rewrite rules:** ordered request/response rules compiled at stack init;
+  request rules run before hyper builds the outbound request; response rules run
+  before redirects, cookies, traffic logging, and checks; raw probes bypass
+  rules.
+- **Sessions:** cookie jar with domain/path/secure/expiry support; login and
+  one-shot re-auth coordinated through an epoch guard.
+- **Politeness:** global minimum send interval and per-host concurrency slots
+  acquired around sends; redirect walking and timeout handling happen in the
+  stack.
+- **Raw framing probes:** `send_raw` sends exact payload bytes over a fresh TCP
+  (or TLS) stream and parses HTTP/1.x response statuses; used by smuggling and
+  desync checks.
 
-## 7. Crate choices (current thinking)
+## 5. Checks, OAST, and extensions
 
-| Concern | Crate | Why |
-|---|---|---|
-| async runtime | tokio (+ util) | cancellation tokens, semaphores |
-| HTTP client | hyper + hyper-util (thin wrapper) | full control over h1/h2, forward/CONNECT proxy routing (`Matcher` for `no_proxy`), TLS timing |
-| TLS | rustls + webpki roots | Mozilla roots by default; custom CA bundle, mTLS client certs, TLS 1.2/1.3 bounds, explicit insecure mode |
-| parsing | `html5ever`, `serde_json`, `quick-xml`, `url` | spec-grade |
-| config | serde + figment (layered TOML/env) | preset diffing |
-| persistence | sqlx (SQLite) + sha2 blob store | resume + delta scans |
-| CLI | clap + indicatif + tracing-subscriber | UX |
-| rate limiting | governor | per-host + global |
-| DNS (OAST) | hickory-dns (trust-dns successor) | self-hosted canary |
-| DSL (P2) | serde_yaml + hand-rolled interp over typed AST | BCheck-inspired |
-| MCP surface (P2) | rmcp 3.x (official Rust SDK; as-built in `vane-mcp`) | agent control plane |
+- **Built-in corpus:** `vane-checks` implements passive, active, blind OAST,
+  gadget-chain, and smuggling/desync checks (see
+  [`03-detection-catalog.md`](03-detection-catalog.md)).
+- **OAST:** `vane-oast` runs a UDP DNS catch-all and TCP HTTP catch-all, mints
+  payload IDs bound to finding metadata, stores interactions, and offers
+  wait/late-interaction correlation used by blind checks.
+- **DSL:** `vane-dsl` loads YAML checks into `ActiveCheck` implementations; the
+  `nuclei` module provides a subset-compatible Nuclei HTTP template compiler.
+- **Fuzzer:** `vane-fuzz` reuses insertion-point derivation and the HTTP stack
+  to execute sniper, battering-ram, pitchfork, and cluster-bomb attacks with
+  payload processors and matchers.
+- **MCP:** `vane-mcp` exposes preset lookup, background scan tasks, finding
+  queries, DSL validation/run, and shared OAST payload/interaction tools over
+  newline-delimited JSON-RPC on stdio.
 
-## 8. Testing strategy (critical for a scanner)
+## 6. Configuration surface
 
-1. **Mock-target test suite**: local axum servers per vulnerability fixture —
-   deterministic, CI-runnable (scanner's unit of truth is behavior against a vuln).
-2. **Golden traffic logs**: recorded exchanges → replay into check logic (pure tests).
-3. **Property tests** (proptest): insertion-point derivation round-trips
-   (splice(original) == original), config merge associativity, fingerprint stability.
-4. **Coverage assertions**: each preset must produce an expected phase×check activation matrix.
-5. **Fuzz the parsers** (cargo-fuzz on HTML/JSON/XML request parsing) — we parse hostile input.
+`ScanConfig` is TOML with section-level `#[serde(default)]` defaults and overlay
+merging. Implemented sections:
 
-## 9. Non-goals / explicit decisions
+| Section | Purpose |
+|---|---|
+| `selection` | Passive/light/medium/intrusive tier flags and optional selected issues |
+| `execution` | Parallelism, rate limit, per-host concurrency, request timeout, redirects, crawl limits |
+| `insertion_points` | Kinds, caps, nested derivation, location swapping, skip list |
+| `failure_budget` | Consecutive-failure thresholds |
+| `oast` | Listener enablement, zone, advertised host, wait window, bind addresses |
+| `session` | Login macro, fields, cookies, success checks, re-auth |
+| `tls` | Insecure mode, CA file, client cert/key, min/max versions |
+| `http` | `http2`, `h2c` |
+| `proxy` | Proxy URL and `no_proxy` entries |
+| `rewrite` | Ordered request/response rewrite rules |
+| `api` | OpenAPI/Swagger spec path |
 
-- No in-process untrusted-code extensions at v1 (DSL + WASM later).
-- No GUI before v1.0; CLI + JSON stream is the interface.
-- No distributed mode until the single-node model is proven (but the task/store
-  boundaries are designed so a Redis/NATS queue can replace the in-process one).
-- Severity confidence axes and evidence-rich findings are mandatory from day one —
-  retrofitting evidence into findings is the classic scanner mistake.
+Presets in `presets/tiers/` and `presets/end-to-end/` supply thin TOML diffs;
+custom TOML paths are accepted wherever a preset argument is supported.
+
+## 7. Persistence and reporting
+
+- `vane-store` uses SQLite (via `rusqlite`, bundled SQLite) with tables for
+  runs, findings, finding evidence, crawl pages, content-addressed blobs, and
+  checkpoints. Schema migration from v1 to v2 is supported.
+- `vane-report` renders self-contained HTML, structured JSON, and SARIF 2.1.0
+  logs. SARIF maps severity to levels, carries CWE tags as tags/properties, and
+  emits partial fingerprints per finding.
+
+## 8. Testing and verification approach
+
+The repository contains unit tests, inline fixture tests, and end-to-end tests
+that run local HTTP/TLS/TCP fixtures, including proxy, HTTP/2, session, OAST,
+store/resume, fuzz, MCP, DSL, Nuclei, smuggling, rewrite, and OpenAPI paths.
+CI runs `cargo fmt --all -- --check`, clippy with warnings denied,
+`cargo test --workspace`, and `cargo build --release`.
+
+Internal fixture tests verify expected behavior against locally authored
+targets; they are not independent evidence of real-world detection accuracy or
+production readiness. Independent vulnerable-lab testing and benchmarking are
+planned in [`04-roadmap.md`](04-roadmap.md).
+
+## 9. Current non-goals and planned areas
+
+- No GUI, distributed queue, headless DOM execution, or exploit generation.
+- No arbitrary untrusted in-process extensions; declarative checks and a future
+  sandbox are preferred.
+- API import currently supports one OpenAPI/Swagger spec per scan with local
+  `$ref`s and JSON/form bodies; other schema formats and request collections are
+  future work.
+- Planned work is tracked in [`04-roadmap.md`](04-roadmap.md) and
+  [`01-feature-map.md`](01-feature-map.md).

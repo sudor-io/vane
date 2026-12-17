@@ -1,4 +1,4 @@
-# Nuclei HTTP Template Compatibility — As-Built (Phase 5f)
+# Nuclei HTTP Template Compatibility
 
 Vane keeps its native declarative YAML format (`vane-dsl`, `--checks`, see
 [`10-dsl.md`](10-dsl.md)) and adds a compatibility layer for common
@@ -223,5 +223,4 @@ and `with_phase(...)`; it implements `ActiveCheck` (`id`, `phase`, `scope`,
   synthetic-id/metadata assertions in JSON + SARIF, `--checks` + Nuclei
   coexistence, and explicit invalid-template/invalid-phase errors.
 - Live demo: `examples/nuclei-demo/` (SQL signature template, multi-block token
-  extraction template, and OAST interactsh template). Full workspace: 236 tests
-  green, `cargo fmt --all`, clippy `-D warnings`, release build ok.
+  extraction template, and OAST interactsh template).

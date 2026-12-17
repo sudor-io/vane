@@ -1,6 +1,6 @@
 //! vane-audit — the scan runner.
 //!
-//! Phase 1 pipeline: crawl → passive checks per exchange → consolidation →
+//! Scan pipeline: crawl → passive checks per exchange → consolidation →
 //! findings. Phase gating decides which checks run; every skip is recorded
 //! (coverage accounting), and the whole run honors a cancellation token.
 //! With a [`vane_store::Store`], crawl pages, phase checkpoints, and

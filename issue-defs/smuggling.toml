@@ -1,6 +1,5 @@
-# HTTP request smuggling / client-side desync issue definitions (Phase 4j).
-# Clean-room numeric ids (9000200-9000202) for checks outside the shipped
-# Burp KB extracts; prose is ours.
+# HTTP request smuggling / client-side desync issue definitions.
+# Numeric ids 9000200-9000202 are stable internal identifiers.
 
 [[def]]
 id = 9000200

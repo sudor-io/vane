@@ -1,4 +1,4 @@
-//! Template and expression-language injection (Phase 4b).
+//! Template and expression-language injection checks.
 //!
 //! Both checks prove *evaluation*, not reflection. The injected payload is an
 //! arithmetic expression whose product is derived from the parameter itself,

@@ -1,4 +1,4 @@
-//! Passive check corpus (Phase 1, group D).
+//! Passive check corpus.
 //!
 //! Every check is a pure observer over the exchange; findings carry the
 //! exchange as evidence. Ids are stable (`headers.csp.missing` style).

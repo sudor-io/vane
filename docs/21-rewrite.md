@@ -1,4 +1,4 @@
-# Match/Replace Rewrite Rules — As-Built (Phase 5k)
+# Match/Replace Rewrite Rules
 
 `vane-http` applies ordered, configurable request/response match-replace rules
 inside the same scoped `HttpStack` that owns redirects, cookies, throttling,
@@ -162,21 +162,13 @@ regex = false
   rejects invalid rewrite regex before crawling or writing reports, and
   `fuzz --list-positions` accepts `--rewrite` while rejecting empty rule
   files.
-- Full workspace test suite, `cargo fmt --all`, and clippy `-D warnings`.
+- Workspace tests, formatting, and clippy checks cover the rewrite unit,
+  integration, CLI validation, and demo paths.
 - Demo: `examples/rewrite-demo/` + `rules.toml` + `target.py` — a request
   header injected by a rewrite rule unlocks a gated `/portal` page linking to a
   planted reflected-XSS `/vuln?q=hello`; response rules rewrite a response
-  header and a body marker, with updated `Content-Length`.
-
-**Exit demo (verified):** `python3 examples/rewrite-demo/target.py 18300`:
-without `--rewrite`, `vane send` shows `x-demo-response: raw`, `gate: closed`,
-and `RAW_BODY_MARKER`; with `--rewrite examples/rewrite-demo/rules.toml` it
-shows `x-demo-response: rewritten`, `gate: open`, `REWRITTEN_BODY_MARKER`, and
-a matching updated `content-length`; `vane scan http://127.0.0.1:18300/
---rewrite examples/rewrite-demo/rules.toml --out /tmp/rewrite-demo --fail-on
-high` crawls 3 pages with 0 errors, finds the high reflected-XSS finding on
-`/vuln?q=hello`, and exits 2. 272 tests green, fmt+clippy clean, release build
-ok.
+  header and a body marker, with updated `Content-Length`. With `--rewrite`,
+  `vane scan` crawls the gated pages and reports the reflected-XSS finding.
 
 ## 4. Limits / next steps
 

@@ -1,4 +1,4 @@
-# MCP Server — As-Built (Phase 5c)
+# MCP Server
 
 `vane-mcp` exposes the engine library to agents as a Model Context Protocol
 server: built-in preset discovery, background scan tasks, finding queries,
@@ -160,7 +160,7 @@ resulting findings (`FindingRow.oast`) rather than the shared minting listener.
 - Live demo: `examples/mcp-demo/` (prints the built-in presets and scans with
   the `ci` preset).
 
-## 4. Limits (roadmap)
+## 4. Limitations
 
 - Session-scoped in-memory state only; no persistence across `vane mcp`
   restarts and no task pause/resume.
@@ -168,6 +168,5 @@ resulting findings (`FindingRow.oast`) rather than the shared minting listener.
   their own listeners.
 - Stdio transport only (no HTTP/SSE transport); trust boundary is the local
   client process that spawns `vane mcp`.
-- MCP resources/prompts and the wider ~60-tool surface from the feature map
-  beyond the control-plane subset remain future work; the task-spawn API for
-  subtask agents is still roadmap.
+- MCP resources/prompts and a broader task/fuzzing tool surface beyond the
+  current control-plane tools are not implemented yet.

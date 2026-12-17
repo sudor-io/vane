@@ -1,8 +1,7 @@
-//! vane — VA engine CLI.
+//! vane — Vane web application security assessment engine CLI.
 //!
-//! Phase 0 surface: `vane send` (one request through the scoped stack,
-//! printed with timings) and scaffolds for `scan`/`phases` that document
-//! where Phase 1–2 land.
+//! Thin command-line adapters over the library crates (`scan`, `send`, `fuzz`,
+//! `mcp`, `presets`, `phases`).
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -155,7 +154,7 @@ impl RewriteArgs {
 
 #[derive(Args)]
 struct FuzzArgs {
-    /// Path to a raw HTTP request file (Burp Repeater/Intruder-style input).
+    /// Path to a raw HTTP request file.
     file: String,
     /// Override destination URL (scheme://host[:port]).
     #[arg(long)]
@@ -236,7 +235,7 @@ struct FuzzArgs {
 enum Commands {
     /// Send one raw HTTP request file through the scoped HTTP stack.
     Send {
-        /// Path to a raw HTTP request (like Burp's Repeater input).
+        /// Path to a raw HTTP request file.
         /// The destination is taken from the absolute URL, or --url.
         file: String,
         /// Override the destination URL (scheme://host[:port]).

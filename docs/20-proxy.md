@@ -1,4 +1,4 @@
-# HTTP Proxy Chaining — As-Built (Phase 5j)
+# HTTP Proxy Chaining
 
 `vane-http` can route all scanner traffic through one upstream HTTP proxy.
 Plain `http://` requests use forward-proxy absolute-form requests; `https://`
@@ -149,20 +149,13 @@ changes.
   --list-positions` accepts `--proxy`/`--no-proxy`, `send` routes
   absolute-form + Basic auth through a mock proxy, and `--no-proxy` bypasses a
   dead proxy.
-- Full workspace test suite, `cargo fmt --all`, and clippy `-D warnings`.
 - Demo: `examples/proxy-demo/` + `crates/vane-http/examples/proxy_server.rs`
   run a Basic-auth (`demo:demo`) forward/CONNECT proxy alongside HTTP and
-  HTTPS reflected-XSS origins. Exit demo below.
+  HTTPS reflected-XSS origins. `vane send` through the proxy returns `200 OK`
+  and logs `proxy-auth=ok`; wrong credentials report `proxy error: proxy
+  authentication required (407)`; `--no-proxy 127.0.0.1` bypasses a dead proxy;
+  `vane scan` through CONNECT logs the tunnel and audits the HTTPS fixture.
 
-**Exit demo (verified):** local `examples/proxy-demo/` fixture (`proxy_server.rs`): `vane send`
-through the Basic-auth (`demo:demo`) proxy returns `200 OK` and the proxy log
-shows `GET http://127.0.0.1:18200/ proxy-auth=ok`; wrong credentials fail with
-`proxy error: proxy authentication required (407)`; `--no-proxy 127.0.0.1`
-bypasses a dead proxy and still returns `200 OK`; `vane scan
-https://127.0.0.1:18201/ --ca-file <ca.pem> --proxy http://demo:demo@127.0.0.1:18202
---fail-on high` logs `CONNECT 127.0.0.1:18201 proxy-auth=ok`, crawls 2 pages
-with 0 errors, finds the high reflected-XSS finding on `/vuln?q=hello`, and
-exits 2. 259 tests green, fmt+clippy clean, release build ok.
 
 ## 4. Limits / next steps
 

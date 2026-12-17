@@ -2,8 +2,7 @@
 //!
 //! `Check` (passive) observes an exchange; `ActiveCheck` drives requests
 //! through [`AuditHttp`] — the same politeness/session/redirect envelope the
-//! crawler uses, so no check can bypass the scan's throttling. Phase 2 adds
-//! this beside the passive contract without touching it.
+//! crawler uses, so no check can bypass the scan's throttling.
 
 use crate::http::{HttpExchange, Request, Response};
 use crate::insertion::InsertionPoint;

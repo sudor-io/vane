@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "OpenAPI/Swagger API seed import for the vane VA engine"
+repository.workspace = true
+description = "OpenAPI/Swagger API seed import for Vane"
 
 [dependencies]
 vane-core = { workspace = true }

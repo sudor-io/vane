@@ -1,4 +1,4 @@
-# Declarative Check DSL — As-Built (Phase 5b)
+# Declarative Check DSL
 
 `vane-dsl` compiles YAML check definitions into `ActiveCheck` implementations
 so the active corpus can be extended without recompiling. CLI:
@@ -124,7 +124,7 @@ metadata overrides.
   duplicate-id, and catalog validation, and pass compiled checks to
   `run_scan_with_checks` (see [`11-mcp.md`](11-mcp.md)).
 
-## 6. Limits (roadmap)
+## 6. Limitations
 
 - Only `CheckScope::InsertionPoint`; request-scope (headers/JWT) DSL checks are
   future work. Host-scope and multi-request templates are available through the

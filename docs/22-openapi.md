@@ -1,4 +1,4 @@
-# OpenAPI / Swagger API Seeding — As-Built (Phase 5l)
+# OpenAPI / Swagger API Seeding
 
 `vane-api` turns OpenAPI 3.x and Swagger 2.0 descriptions (JSON or YAML) into
 concrete scan seed requests. During `vane scan`, each described operation is
@@ -159,19 +159,14 @@ are not contacted. The base path comes from the spec.
   - `scan_rejects_missing_and_invalid_openapi_before_network` proves missing,
     malformed, and operation-less specs fail with clear path errors before
     writing reports.
-- Full workspace test suite (282 tests), `cargo fmt --all`, clippy
-  `-D warnings`, and release build.
+- Workspace tests, formatting, and clippy checks cover the OpenAPI parser,
+  audit integration, CLI validation, and demo paths.
 - Demo: `examples/openapi-demo/` (`target.py` + YAML spec, unlinked GET query
-  and POST JSON operations).
-
-**Exit demo (verified):** `python3 examples/openapi-demo/target.py 18310`:
-baseline `vane scan http://127.0.0.1:18310/ --out /tmp/openapi-demo-baseline
---fail-on high` crawls 1 page, 4 passive findings, exit 0 (no high). With
-`--openapi examples/openapi-demo/openapi.yaml` the scan logs `api: imported 2
-operation(s)`, crawls 3 pages with 0 errors, reports **high SQL injection**
-(`1049088`) on `/api/v1/notes` (JSON body `title`) and
-`/api/v1/users?search=ada` (query `search`), and exits 2 under `--fail-on
-high`. 282 tests green, fmt+clippy clean, release build ok.
+  and POST JSON operations). Without `--openapi` the scan crawls the unlinked
+  front page only; with `--openapi examples/openapi-demo/openapi.yaml` it
+  crawls both seeded operations and reports high SQL injection on
+  `/api/v1/notes` (JSON body `title`) and `/api/v1/users?search=ada` (query
+  `search`).
 
 ## 5. Limits / next steps
 
@@ -179,7 +174,7 @@ high`. 282 tests green, fmt+clippy clean, release build ok.
   external refs, multiple server environments, Postman collections, HAR files,
   WSDL/SOAP, and GraphQL schemas are not imported yet.
 - Seed generation uses one sample value per parameter/property (examples/
-  defaults/enums/type samples), not Burp-style schema fuzzing, boundary values,
+  defaults/enums/type samples), not multi-example schema fuzzing, boundary values,
   or per-example matrix expansion; optional parameters/properties are included
   to maximize audit surface, capped by schema depth (8) and
   `crawl_max_pages`.

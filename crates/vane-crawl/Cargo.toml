@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Crawler and site-map for the vane VA engine"
+repository.workspace = true
+description = "Crawler and site map for Vane"
 
 [dependencies]
 vane-core = { workspace = true }
