@@ -3,11 +3,15 @@
 //! Thin command-line adapters over the library crates (`scan`, `send`, `fuzz`,
 //! `mcp`, `presets`, `phases`).
 
+mod style;
+
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::{Args, Parser, Subcommand};
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::time::Instant;
+use style::ColorWhen;
 use vane_core::active::ActiveCheck;
 use vane_core::config::ScanConfig;
 use vane_core::http::{Request, Response};
@@ -19,9 +23,22 @@ use vane_http::{HttpStack, SendPolicy};
 #[command(
     name = "vane",
     version,
-    about = "vane — vulnerability assessment engine"
+    about = "vane — vulnerability assessment engine",
+    before_help = style::LOGO_PLAIN
 )]
 struct Cli {
+    /// Control ANSI true-colour output in the terminal logo banner.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = ColorWhen::Auto,
+        value_name = "WHEN",
+        global = true
+    )]
+    color: ColorWhen,
+    /// Don't print the logo banner (it is only shown when stderr is a terminal).
+    #[arg(long, global = true)]
+    no_banner: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -713,6 +730,13 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    if !cli.no_banner && stderr_is_tty {
+        let _ = style::banner(
+            &mut std::io::stderr().lock(),
+            cli.color.colors_enabled(stderr_is_tty),
+        );
+    }
 
     match cli.command {
         Commands::Send {
