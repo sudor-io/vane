@@ -58,7 +58,7 @@ The second completed run includes a delta against the previous completed run:
 
 ```text
 store: run #2 in /path/to/vane-store.db (11 findings)
-delta vs run #1: 1 new, 10 persisting, 2 resolved
+delta vs run #1: 1 new, 10 persisting, 1 resolved
   [new] [high] Cross-site scripting (reflected) — https://staging.example.test/search?q=hello
   [resolved] [low] Backup file / source code disclosure — https://staging.example.test/app.js
 reports: reports/staging-run2.html, reports/staging-run2.json, reports/staging-run2.sarif
@@ -152,10 +152,10 @@ run for the same target.
 
 Important details:
 
-- **Target matching is exact.** Deltas compare runs whose target string matches
-  exactly—the start URL as provided to `vane scan`. A trailing slash difference,
-  scheme change, hostname alias, or query-string difference creates a separate
-  target history.
+- **Target matching uses the normalized URL.** Host case and a missing root
+  slash are normalized, so `https://Example.test` and `https://example.test/`
+  share one history. A different scheme, hostname alias, path, or query string
+  creates a separate target history.
 - **Only the latest completed run is used as the baseline.** Unfinished runs are
   ignored for comparison. If a scan process dies mid-run, the next completed
   scan compares against the last completed run, not the interrupted one.
@@ -217,7 +217,7 @@ already completed.
 
 | Interrupted during | Completed checkpoints retained | Behavior on `--resume` |
 |---|---|---|
-| **Crawl stage** | No crawl/passive checkpoints yet | Starts the unfinished run and performs crawl and later stages again. |
+| **Crawl stage** | Crawl is not interrupted by Ctrl-C; it finishes and its checkpoint is saved | Skips crawling and continues from the passive stage. |
 | **After crawl, during passive stage** | Crawl pages and crawl completion checkpoint | Skips crawling, restores archived crawl pages, runs passive checks, then continues active stages. |
 | **After passive, during active stage** | Crawl and passive completion checkpoints | Skips crawl and passive tests, loads saved passive findings, and runs active stages, OAST correlation, consolidation, finish, and reporting. |
 | **After completion** | Run is finished | Nothing to resume; a later `--resume` invocation starts a fresh run if no unfinished run exists. |
@@ -310,10 +310,10 @@ already completed.
 |---|---|---|
 | `--resume requires --store <path>` | `--resume` was used without a store path. | Supply both `--store <path>` and `--resume` on the scan command. |
 | Store cannot be opened or reports a database error | Missing parent directory, permission denied, path points to a directory, disk full, or file is not a valid store database. | Verify the path, directory permissions, and available disk space. Use a new file or restore a valid backup rather than editing the database manually. |
-| Every scan reports `delta: first recorded run for this target` | Different store path each run, target URL differs (trailing slash, scheme, hostname, query), or previous runs never completed. | Use the same store path and exact same start URL. Confirm prior runs completed successfully and wrote the store summary. |
+| Every scan reports `delta: first recorded run for this target` | Different store path each run, target URL differs (scheme, hostname, path, query), or previous runs never completed. | Use the same store path and start URL. Confirm prior runs completed successfully and wrote the store summary. |
 | Delta shows no `[new]` or `[resolved]` details | No findings were added or removed, or findings are persisting but only summary counts are shown when there are no changes. | Review the counts in `delta vs run #N` and compare report files if needed. |
 | Rescan says `resume: no unfinished run for this target; starting fresh` | No unfinished run exists for the exact target, or a newer completed run supersedes an older unfinished one, or the store path differs. | Confirm the store path and target URL. If you want to continue a specific interrupted run, ensure no completed run for the same target was written after it. |
-| `--resume` runs crawl again | The interrupted scan stopped before crawl completion, so no crawl checkpoint was saved. | Expected behavior. Allow the resumed or fresh run to complete crawl and later stages. |
+| `--resume` runs crawl again | The previous process was killed before crawling finished (for example, `kill -9` or a crash), so no crawl checkpoint was saved. | Expected behavior. Allow the resumed run to complete crawl and later stages. |
 | `--resume` runs active checks again even though active was in progress | Active testing is not partially checkpointed; only completed crawl and passive stages are skipped. | Expected behavior. Resume is designed to avoid repeating crawl and passive work; active stages run to completion. |
 | Interrupted scan exits with `scan cancelled: run #N left unfinished ...` | Cancellation is expected for a store-backed interrupted scan. | Re-run the same target with `--store <same-path> --resume`. |
 | Resume succeeds but reports differ from original attempt | Configuration (preset, custom checks, API spec, rewrite rules, or session) changed between attempts, or target state changed. | Use consistent configuration and target state when resuming. If configuration changed, run without `--resume` and compare deltas against the previous completed run. |

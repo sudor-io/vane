@@ -12,7 +12,8 @@ validation rules, working examples, and troubleshooting.
 > **Before you begin:** Confirm your `issue_def_id` selection. Custom checks
 > reference a built-in rule ID from the
 > [Detection Catalog](03-detection-catalog.md) for baseline metadata, or use
-> the generic declarative rule ID `9000001` and override metadata inline.
+> the generic declarative rule ID `9000001` (shared by every check that uses it)
+> and override metadata inline.
 > Unknown rule IDs are rejected during loading.
 
 ---
@@ -95,7 +96,7 @@ Vane rejects a check definition when it finds any of the following:
 | `phase` is a passive phase or an unsupported value | DSL checks are active checks; `phase` must be `A1`–`A5`, `S2`, or `S3`. |
 | `scope` is supplied with a value other than `insertion_point` | Only insertion-point-scoped declarative checks are supported. |
 | Invalid `severity` or `confidence` value | Values must match the documented enums. |
-| Invalid insertion kind name in `insertion_kinds` | Must use one of the supported kind names listed below. |
+| Unrecognised insertion kind name in `insertion_kinds` | Use one of the supported kind names listed below. |
 | `probes` is missing or empty | A check must contain at least one probe. |
 | A probe has an empty or missing `payload` | Every probe needs a payload value. |
 | A probe has missing or empty `match` conditions | A probe must define at least one matching condition. |
@@ -141,18 +142,18 @@ probes:
 | Field | Required | Type / allowed values | Default | Description |
 |---|---|---|---|---|
 | `id` | Yes | String starting with `dsl.` | — | Unique check identifier. Must start with `dsl.` and be unique across all loaded checks. |
-| `issue_def_id` | Yes | Non-zero integer rule ID present in the built-in catalog | — | Base rule metadata for finding name, typical severity, CWE list, remediation, and SARIF rule identity. Use a matching built-in rule ID or `9000001` for a generic custom check with inline overrides. |
+| `issue_def_id` | Yes | Non-zero integer rule ID present in the built-in catalog | — | Base rule metadata for finding name, typical severity, CWE list, remediation, and SARIF rule identity. Use a matching built-in rule ID, or `9000001` (a generic ID shared by all custom checks that use it) with inline overrides. Checks with the same ID share one SARIF rule and can merge findings; see [JSON, SARIF, and MCP output](#json-sarif-and-mcp-output). |
 | `phase` | Yes | `A1`, `A2`, `A3`, `A4`, `A5`, `S2`, `S3` | — | Active phase gate. The check runs only when the selected preset enables this phase. |
 | `scope` | No | `insertion_point` | `insertion_point` | Execution scope. Only insertion-point scope is supported for YAML DSL checks. |
 | `name` | No | String | Base rule name | Overrides the finding name. |
 | `severity` | No | `high`, `medium`, `low`, `info` | Base rule typical severity | Overrides finding severity. |
-| `confidence` | No | `tentative`, `firm`, `certain` | `firm` | Confidence for response-matched findings. OAST callback findings are reported as `certain`. |
+| `confidence` | No | `tentative`, `firm`, `certain` | `firm` (`certain` for OAST callback findings) | Confidence for the check's findings. When set, it is used as is for both response-matched and OAST callback findings. When omitted, response-matched findings are `firm` and OAST callback findings are `certain`. |
 | `remediation` | No | String | Base rule remediation | Overrides remediation guidance. |
 | `cwe` | No | Array of strings | Base rule CWE list | Replaces the finding CWE list. |
 | `uses_oast` | No | Boolean | Inferred `true` when any probe payload uses an OAST placeholder | Declares that the check uses OAST. If set to `true`, at least one probe must reference an OAST placeholder. |
 | `insertion_kinds` | No | Array of kind names | All configured kinds | Restricts which derived insertion point kinds this check targets. |
-| `skip_parameters` | No | Array of strings | Empty | Excludes parameter names from testing. Matching is case-insensitive and also applies to nested suffixes. |
-| `detail` | No | String template | Generated default | Default finding detail when a matching probe does not supply its own `detail`. |
+| `skip_parameters` | No | Array of strings | Empty | Excludes parameter names from testing. A name is skipped when it equals an entry (case-insensitive) or ends with `.` plus the entry (nested dot-path names). Unlike the preset-level `skip_parameters`, location-swapped points (`name@kind`) are not matched. |
+| `detail` | No | String template | Generated default | Default finding detail when a matching probe does not supply its own `detail`. For OAST callback findings, this is the only detail template used. |
 | `probes` | Yes | Array of one or more probe objects | — | Ordered list of payload tests. |
 
 ### Supported `insertion_kinds` values
@@ -162,7 +163,7 @@ probes:
 | `param_url` | URL query parameter values. |
 | `param_body` | Form-urlencoded body fields. |
 | `param_cookie` | Cookie values. |
-| `param_json` | Top-level JSON string values. |
+| `param_json` | Top-level JSON string and number values. The payload is always inserted as a quoted JSON string, so a number field becomes a string. |
 | `header` | Eligible request headers (`User-Agent`, `Referer`, `X-Forwarded-For` when present). |
 | `entire_body` | Complete request body. |
 | `url_path_filename` | Final segment of the request path. |
@@ -171,12 +172,16 @@ Location-swapped points and nested points inherit the underlying kind of the
 location they target. Their parameter names include the documented `@` suffix or
 dot-path notation.
 
+Only these seven kinds are derived from requests. Validation also accepts a few
+other kind names, but Vane never produces insertion points of those kinds, so
+they never match.
+
 ### Probe fields
 
 | Field | Required | Description |
 |---|---|---|
 | `payload` | Yes | Value inserted into the selected insertion point. Must be non-empty. May contain a placeholder such as `{marker}` or `{oast}`. |
-| `detail` | No | Per-probe detail template overriding both `detail` at the check level and the default generated detail. |
+| `detail` | No | Per-probe detail template for response-matched findings, overriding both `detail` at the check level and the default generated detail. Ignored for OAST callback findings, which use only the check-level `detail`. |
 | `match` | Yes | One or more matcher conditions. All configured condition categories are ANDed. |
 
 ### Match conditions
@@ -206,14 +211,16 @@ Substring and regex matching are case-sensitive. Use regex constructs such as
   succeeds reports one finding and stops further probes for that parameter.
 - **Filtering:** `insertion_kinds` restricts eligible positions; `skip_parameters`
   removes matching parameter names before probing.
-- **JSON handling:** For JSON string insertion points, Vane re-quotes and escapes
-  the inserted payload so the modified request remains valid JSON.
+- **JSON handling:** For JSON insertion points (string or number values), Vane
+  inserts the payload as a quoted, escaped JSON string so the modified request
+  remains valid JSON. A number field therefore becomes a string.
 - **Other positions:** URL, form, cookie, header, body, and path positions are
   spliced into the request appropriately for that location.
 - **OAST behavior:** All OAST probes for a parameter can share the callback wait
-  window. A callback produces a `certain` finding with callback interactions
-  attached. For custom OAST checks, ensure the active preset enables OAST (for
-  example `medium`, `intrusive`, or `deep`, or a custom TOML profile with
+  window. A callback produces a finding with callback interactions attached; its
+  confidence is `certain` unless the check sets `confidence`. For custom OAST
+  checks, ensure the active preset enables OAST (for example `medium`,
+  `intrusive`, or `deep`, or a custom TOML profile with
   `[oast] enabled = true`). A custom `--checks` YAML check does not automatically
   turn on the OAST listener for a preset such as `light` that has OAST disabled.
 
@@ -224,8 +231,8 @@ Substring and regex matching are case-sensitive. Use regex constructs such as
 | Placeholder | Expansion |
 |---|---|
 | `{marker}` | A fresh unique canary value generated for the probe send (for example a `vaneDsl...` identifier). |
-| `{original}` | The original value of the insertion point, as UTF-8 text. |
-| `{oast}` / `{oast_url}` | The minted OAST HTTP callback URL in the form `http://host:port/id`. |
+| `{original}` | The original value of the insertion point, as UTF-8 text. For `param_json` string values this includes the surrounding JSON quotes. |
+| `{oast}` / `{oast_url}` | The minted OAST HTTP callback URL. By default this is the listener form `http://host:port/<id>`; with `advertised_host` set it is `http://<id>.<zone>:<port>/`. |
 | `{oast_domain}` | The minted OAST DNS hostname in the form `<id>.<zone>`. |
 | `{oast_authority}` | The `host:port` authority for callback payloads, useful in shell or network expressions. |
 
@@ -243,15 +250,16 @@ Finding detail templates support:
 | `{param}` | The affected parameter name. |
 | `{payload}` | The payload value sent for the matching probe. |
 | `{marker}` | The probe's unique marker value. |
-| `{status}` | The matched response status code. |
+| `{status}` | The matched response status code (`0` for OAST callback findings). |
 
 When no custom detail is configured:
 
 - Response-matched findings use a generated description of the form:
   `Declarative check '<id>' matched on parameter '<param>' with payload '<payload>' (status N).`
 - OAST callback findings use a generated description naming the check ID,
-  parameter, and callback protocols. If a custom OAST detail template is
-  provided, the callback protocol list is appended to it.
+  parameter, and callback protocols. If the check-level `detail` is set, it is
+  used instead (a probe's own `detail` is ignored for callback findings) and the
+  callback protocol list is appended to it.
 
 ---
 
@@ -384,10 +392,13 @@ Each finding created by a declarative check is anchored to:
    catalog.
 2. Override `name`, `severity`, `remediation`, and `cwe` when those fields are
    provided in the YAML check.
-3. Use `confidence` for response-matched findings; OAST callback matches are
-   reported with `certain` confidence.
-4. Use per-probe `detail` if present, otherwise check-level `detail`, otherwise
-   the generated default detail.
+3. Use `confidence` when it is set, for both response-matched and OAST callback
+   findings. When it is omitted, response-matched findings are `firm` and OAST
+   callback findings are `certain`.
+4. For response-matched findings, use per-probe `detail` if present, otherwise
+   check-level `detail`, otherwise the generated default detail. For OAST
+   callback findings, use check-level `detail` (with the callback list appended)
+   or the generated default; per-probe `detail` is not used.
 
 ### JSON, SARIF, and MCP output
 
@@ -395,11 +406,13 @@ Each finding created by a declarative check is anchored to:
   parameter, detail, CWE list, evidence count, and OAST rows.
 - **HTML reports** include the effective metadata, remediation guidance,
   evidence exchanges, and callback details.
-- **SARIF** uses the rule identity and metadata for rules/results. Custom checks
-  that share a built-in `issue_def_id` share that rule's SARIF rule ID and rule
-  metadata unless the effective finding fields differ in the result itself. Use
-  `9000001` and inline overrides when you need a clearly distinct custom check
-  rather than a custom variant of a built-in rule.
+- **SARIF** creates one rule per `issue_def_id`. All findings with the same ID
+  share that SARIF rule, whose name and metadata come from the first such
+  finding. `9000001` is a generic ID shared by every custom check that uses it,
+  so those checks all appear under one SARIF rule. Findings are also
+  consolidated by ID, URL, and parameter, so two checks with the same ID that
+  hit the same parameter merge into one finding. Give each custom check its own
+  `issue_def_id` when its findings and SARIF rule must stay separate.
 - **MCP** findings expose the same fields; `validate_dsl_checks` reports each
   check's `id`, `issue_def_id`, base issue name, `phase`, and `uses_oast` flag.
 
@@ -444,7 +457,9 @@ profile when a custom check is not running.
   payloads or detail templates.
 - **Prefer one finding per issue type.** Reuse an appropriate built-in rule ID
   when the check represents that vulnerability class; use `9000001` with clear
-  overrides for organization-specific checks.
+  overrides for organization-specific checks. Checks that share an ID (including
+  `9000001`) share a SARIF rule and merge findings on the same parameter, so use
+  a distinct ID for each check you need reported separately.
 
 ---
 
@@ -486,9 +501,10 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
   probes beyond the documented marker and OAST correlation behavior.
 - **OAST enablement is separate:** Loading an OAST-using check does not by
   itself enable the OAST listener for a preset where OAST is disabled.
-- **SARIF rule sharing:** Declarative checks reuse built-in rule IDs for SARIF
-  rule metadata; use the generic declarative rule with inline metadata overrides
-  when you need a distinct custom rule identity.
+- **Rule ID sharing:** Declarative checks must use a rule ID from the built-in
+  catalog. Checks with the same `issue_def_id`, including the generic `9000001`,
+  share one SARIF rule and merge findings on the same URL and parameter. Give
+  each check its own `issue_def_id` when it needs a distinct rule identity.
 
 ---
 

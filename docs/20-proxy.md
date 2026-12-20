@@ -118,12 +118,15 @@ no_proxy = ["localhost", "127.0.0.1", ".internal.test", "10.0.0.0/8"]
 ca_file = "/etc/vane/certs/corporate-root.pem"
 ```
 
-Validate the profile before scanning:
+Check that the profile parses before scanning:
 
 ```sh
 vane phases ./proxied-profile.toml
 ```
 
+`vane phases` only checks that the preset TOML parses and shows the resolved
+phases; misspelled keys are ignored silently. The proxy URL scheme and TLS files
+are checked when a scan or fuzz run using the preset starts.
 ---
 
 ## Authentication
@@ -139,8 +142,11 @@ http://user:pass@proxy.example.test:8080
 - For usernames or passwords containing reserved URL characters (`@`, `:`, `/`,
   `?`, `#`, `%`, spaces), percent-encode them in the URL userinfo, for example
   `http://user:p%40ss@proxy.example.test:8080`.
-- If configured proxy credentials exist, they are used for the proxy hop and
-  replace any incoming `Proxy-Authorization` header from a raw request file.
+- If configured proxy credentials exist, they are used for the proxy hop. For
+  forward-proxied plain HTTP they replace any `Proxy-Authorization` header from
+  a raw request file. On `CONNECT` tunnels (HTTPS and h2c), a
+  `Proxy-Authorization` header in a request file is sent to the origin server
+  inside the tunnel; remove it from request files.
 - Proxy credentials are sent only on the proxy hop:
   - On plain HTTP forward requests, they are attached to the request sent to the
     proxy and are not sent by the origin server.
@@ -336,7 +342,7 @@ control transport routing.
 | HTTPS/TLS error through proxy | Certificate verification fails inside tunnel (private CA not trusted, wrong hostname, mTLS missing, TLS version mismatch). | Proxy tunnel succeeded, but destination TLS failed. Supply `--ca-file`, client cert/key, or TLS version settings as appropriate. See [HTTPS and TLS Configuration](18-https.md). |
 | `--no-proxy` destination still goes through proxy | Entry formatting mismatch or destination hostname doesn't match domain/subdomain/IP/CIDR rules; ports are not part of matching. | Use host-only patterns: exact IP/domain, leading-dot domain for subdomains, CIDR, or `*`. Confirm the actual destination hostname after redirects. |
 | Environment proxy variables are ignored | Expected: Vane does not infer proxies from `HTTP_PROXY`, `HTTPS_PROXY`, or `NO_PROXY`. | Pass explicit `--proxy`/`--no-proxy` flags or preset `[proxy]` values. |
-| Proxy credentials appear in logs or requests to the origin | Misconfiguration or shell history exposure; Vane sends proxy auth only on the proxy hop, never into destination requests inside a tunnel. | Keep credentials in protected preset files; check proxy and wrapper logs; avoid passing credentials directly on shared command lines. |
+| Proxy credentials appear in logs or requests to the origin | Misconfiguration or shell history exposure; Vane sends configured proxy auth only on the proxy hop, but a `Proxy-Authorization` header in a raw request file is forwarded to the origin inside `CONNECT` tunnels. | Remove `Proxy-Authorization` from request files and keep credentials in protected preset files; check proxy and wrapper logs; avoid passing credentials directly on shared command lines. |
 | h2c scan through proxy fails | Proxy does not permit `CONNECT` or destination does not support h2c prior knowledge. | Verify proxy `CONNECT` support and destination protocol; refer to [HTTP/2 and h2c Guide](19-http2.md). |
 | Raw framing probes fail or behave differently through proxy | Proxy blocks malformed HTTP/1.1 framing, times out tunnels, or requires auth; raw probes tunnel for both HTTP and HTTPS. | Confirm authorization for framing probes through the proxy and check proxy logs. Framing probes remain HTTP/1.1 and do not carry proxy auth into destination traffic. |
 | Proxy failure makes scan fail instead of connecting directly | Expected: Vane does not silently bypass a failed proxy. | If direct access for specific destinations is intended and authorized, add them to `no_proxy`. |

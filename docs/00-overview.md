@@ -227,7 +227,7 @@ The following guides cover every supported workflow and option.
 |---|---|
 | **Target** | The starting URL and same-origin web application or API being assessed. |
 | **Preset** | A named configuration profile that controls enabled phases, crawl bounds, rate limits, OAST, and related behavior. |
-| **Phase** | A logical stage of assessment, such as passive checks (`P1`, `P2`, `S1`), active checks (`A1`–`A5`), or second-order extension stages (`S2`, `S3`). |
+| **Phase** | A logical stage of assessment, such as passive checks (`P1`, `P2`) and JavaScript analysis (`S1`), active checks (`A1`–`A5`), or second-order extension stages (`S2`, `S3`). |
 | **Passive check** | Evaluates observed requests and responses without sending new attack traffic. |
 | **Active check** | Sends additional probes to validate a suspected issue. Active phases increase in depth and intrusiveness from `A1` to `A5`. |
 | **Insertion point** | A specific input location in a request—such as a query parameter, form field, cookie, JSON value, header, body, or path segment—that can be varied during active testing. |

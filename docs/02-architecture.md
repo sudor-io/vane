@@ -265,7 +265,7 @@ higher tier builds on the lower tiers.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `passive` | Boolean | `true` | Enables passive checks (`P1`, `P2`, and related passive stages). |
+| `passive` | Boolean | `true` | Enables the JavaScript analysis stage (`S1`). Passive checks (`P1`, `P2`) run whenever any tier is enabled. |
 | `light_active` | Boolean | `true` | Enables light active phases (`A1`, `A2`). |
 | `medium_active` | Boolean | `false` | Enables medium active phases (`A3`, `A4`) and second-order stages (`S2`, `S3`). Requires OAST for blind checks. |
 | `intrusive_active` | Boolean | `false` | Enables intrusive framing checks (`A5`). Only use with explicit authorization. |
@@ -299,12 +299,18 @@ handling.
 | `crawl_max_depth` | Integer | `5` | Maximum link-following depth from the start URL. API seed requests are depth `0`. |
 | `crawl_max_pages` | Integer | `100` | Maximum number of distinct pages or API operations fetched in one scan. |
 | `crawl_time_limit` | Duration table | `{ secs = 600, nanos = 0 }` | Maximum wall-clock time allowed for crawling before discovery stops. |
+| `javascript_analysis` | Boolean | `true` | Enables the JavaScript analysis stage (`S1`) when `selection.passive` is also `true`. |
 | `redirect` | String | `"follow"` | Scan redirect behavior: `"follow"`, `"never"`, or `"auditonlyfirst"`. Active probe traffic uses first-response auditing regardless of this setting. |
 
 > **Tip:** Built-in `ci` and `deep` presets override crawl bounds and pacing
 > for their intended use cases. For example, `ci` caps crawl depth at `2`,
 > pages at `25`, and rate at `50` requests per second, while `deep` allows depth
-> `10`, `500` pages, and thorough execution with OAST enabled.
+> `10` and `500` pages with OAST enabled.
+
+> **Note:** `execution.speed`, `execution.accuracy`,
+> `execution.skip_ineffective_checks`, and `insertion_points.quick_kinds` are
+> accepted in preset files but do not change scan behavior in the current
+> release. Use the keys in the tables above to tune a scan.
 
 ### `insertion_points`
 
@@ -366,8 +372,8 @@ Configures optional authenticated scanning.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | Boolean | `false` | Enables login before crawling. Requires `login_url` to be set to have an effect. |
-| `login_url` | String | Not set | URL of the login endpoint. Required when `enabled = true`. |
+| `enabled` | Boolean | `false` | Enables login before crawling. Has no effect unless `login_url` is set. |
+| `login_url` | String | Not set | URL of the login endpoint. If it is missing or not a valid URL, the scan continues without authentication and the session summary reports that no login is configured. |
 | `login_method` | String | `"POST"` | Login request method: `"POST"` (form body) or `"GET"` (query string). |
 | `username_field` | String | `"username"` | Form field name used for the username. |
 | `password_field` | String | `"password"` | Form field name used for the password. |
@@ -398,7 +404,7 @@ Controls protocol negotiation for HTTP targets.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `http2` | Boolean | `true` | Offers HTTP/2 over TLS via ALPN with HTTP/1.1 fallback. Setting `http1 = true` on the CLI disables both this and h2c. |
+| `http2` | Boolean | `true` | Offers HTTP/2 over TLS via ALPN with HTTP/1.1 fallback. The `--http1` command-line flag disables both this and h2c. |
 | `h2c` | Boolean | `false` | Uses cleartext HTTP/2 prior knowledge for `http://` targets. Requires `http2 = true`. |
 
 ### `proxy`
@@ -415,9 +421,6 @@ Routes HTTP/HTTPS traffic through one upstream HTTP proxy.
 Applies ordered match/replace rules to requests and responses.
 
 ```toml
-[rewrite]
-rules = []
-
 [[rewrite.rules]]
 direction = "request"
 part = "headers"
@@ -575,9 +578,9 @@ conditions produce a clear error and stop the run:
 
 | Area | Conditions rejected before network activity |
 |---|---|
-| **Presets** | Empty preset name, unknown built-in ID, missing or malformed TOML, invalid value types, invalid phase values. |
+| **Presets** | Empty preset name, unknown built-in ID, missing or malformed TOML, invalid value types. |
 | **TLS** | Missing or empty CA file, missing certificate or key file, half-specified client authentication (only cert or only key), invalid certificate/key material, unknown TLS versions, or a minimum version higher than the maximum version. |
-| **HTTP** | `h2c = true` with `http2 = false`; `--http1` combined with `--h2c` on the command line. |
+| **HTTP** | `h2c = true` with `http2 = false`. (`--http1` combined with `--h2c` is rejected as a command-line usage error.) |
 | **Proxy** | Empty URL, unsupported proxy scheme (only `http://` is supported), missing host, port `0`, or any path other than `/`, query, or fragment. Userinfo is not echoed in validation errors. |
 | **Rewrite rules** | Missing or unparseable rule file, rule file containing no rules, empty patterns, invalid regular expression syntax. |
 | **OpenAPI/Swagger** | Missing file, invalid JSON/YAML, unsupported version, missing `paths`, empty operation set, unresolved or external `$ref`, malformed server/path template. |
@@ -604,11 +607,12 @@ conditions produce a clear error and stop the run:
 |---:|---|
 | `0` | Command completed successfully and, if `--fail-on` was used, no finding met the configured severity threshold. |
 | `1` | Configuration, validation, runtime, network, file, or store error prevented successful completion. |
-| `2` | Policy failure: a scan completed and reports were written, but at least one finding met or exceeded the `--fail-on` threshold. |
+| `2` | Policy failure: a scan completed and reports were written, but at least one finding met or exceeded the `--fail-on` threshold. Also returned for command-line usage errors (unknown flag, missing value, conflicting flags). |
 
-Command-line syntax errors reported by the argument parser may also return a
-non-zero exit code. Pipelines should treat `0` as pass, `2` as an
-assessment-policy failure, and any other non-zero status as an execution error.
+Because exit code `2` is shared, a pipeline should not treat it as a policy
+failure on its own. Confirm that the output contains a `policy: failing`
+message, or that the report files were written, before reporting it as findings
+over the threshold.
 
 ### Standard output and standard error
 

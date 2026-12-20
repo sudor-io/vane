@@ -132,9 +132,9 @@ loaded template to run at that phase.
 | Key | Support | Behavior |
 |---|---|---|
 | `id` | Required | Non-empty template identifier without whitespace. Duplicate IDs across loaded templates are rejected. |
-| `info` | Supported | Finding metadata from `info.name` (fallback: template ID), `info.severity`, `info.description`, `info.remediation`, and `info.classification.cwe-id`. |
+| `info` | Required | Finding metadata from `info.name` (fallback: template ID), `info.severity`, `info.description`, `info.remediation`, and `info.classification.cwe-id`. |
 | `variables` | Supported | Map of scalar template variables resolved with the same `{{...}}` interpolation and helper functions as request strings. |
-| `http` / `requests` | Required | One or more HTTP request blocks. At least one HTTP request block must be present. |
+| `http` / `requests` | Required | One or more HTTP request blocks. At least one HTTP request block must be present, and the template must define at least one matcher across its blocks; otherwise it is rejected with `has no matchers`. |
 | `x-vane-phase` | Optional | Phase gate for the template: `A1`–`A5`, `S2`, or `S3`. Defaults to `A2`. |
 | `info.reference`, `info.tags`, unknown benign fields | Accepted for compatibility | Accepted without error but not rendered in finding metadata in this release. |
 
@@ -194,7 +194,12 @@ available to later requests and blocks.
 | `matchers` | Matcher definitions evaluated per probe response. |
 | `matchers-condition` | How matcher results combine: `or` (default) or `and`. |
 | `extractors` | Regex extractor definitions that capture values for later blocks. |
-| `stop-at-first-match` | Stop checking further probes in that request block after the first probe produces a matching finding. |
+| `stop-at-first-match` | Stop evaluating matchers and reporting findings for further probes in that request block after the first match. All probes in the block are still sent. |
+
+Other request-block keys (for example `cookie-reuse`, `req-condition`,
+`redirects`, `max-redirects`, or `race`) are silently ignored rather than
+rejected. A template that uses them loads without error but may behave
+differently than intended; review such templates before running them.
 
 ### Path and raw request behavior
 
@@ -232,8 +237,8 @@ attack: pitchfork
 | `pitchfork` | Iterates multiple payload sets in lockstep to the shortest set length. |
 | `clusterbomb` | Evaluates the Cartesian product of multiple payload sets. |
 
-Vane enforces a safety cap of 10,000 payload combinations per template block;
-plans exceeding the cap fail validation rather than sending excessive traffic.
+For `clusterbomb`, Vane enforces a safety cap of 10,000 payload combinations
+per template block; plans exceeding the cap fail validation rather than sending excessive traffic.
 When `attack` is omitted, one payload set defaults to `batteringram` and
 multiple sets default to `clusterbomb`.
 
@@ -334,10 +339,10 @@ Built-in placeholders include:
 
 | Placeholder | Meaning |
 |---|---|
-| `{{BaseURL}}` | Base URL for the current request. |
-| `{{RootURL}}` | Root URL of the target. |
-| `{{Hostname}}` | Target hostname. |
-| `{{Host}}` | Target host value. |
+| `{{BaseURL}}` | Target origin (`scheme://host[:port]`), without the scanned path. |
+| `{{RootURL}}` | Target origin (`scheme://host[:port]`); same value as `{{BaseURL}}`. |
+| `{{Hostname}}` | Target host, with `:port` when the URL has a non-default port. |
+| `{{Host}}` | Bare target host, without port. |
 | `{{Port}}` | Target port. |
 | `{{Scheme}}` | Target URL scheme. |
 | `{{Path}}` | Request path. |
@@ -347,6 +352,10 @@ Built-in placeholders include:
 | `{{interactsh-url}}` | OAST callback URL for the current probe. |
 | `{{interactsh_domain}}` | OAST callback domain for the current probe. |
 | `{{interactsh-id}}` | OAST payload identifier for the current probe. |
+
+> **Note:** Unlike upstream Nuclei, where `{{BaseURL}}` includes the scanned
+> path, Vane's `{{BaseURL}}` and `{{RootURL}}` are both the origin only. Ported
+> templates that rely on `{{BaseURL}}` carrying a path may need adjusting.
 
 ### Expression helpers
 
@@ -408,7 +417,7 @@ prints:
   OAST callback interactions.
 - **Consolidation:** Findings are consolidated by template rule identity, URL,
   and parameter like other findings. `stop-at-first-match` also limits duplicate
-  probes in a block.
+  findings in a block; it does not reduce the probes sent.
 - **Phases:** Template phase follows `--nuclei-phase`, `x-vane-phase`, or the
   default `A2`; phase gating applies before sending probes.
 - **Reports:** Findings appear in HTML, JSON, and SARIF output with the template
@@ -507,7 +516,8 @@ http:
 
 | Symptom | Likely cause | Resolution |
 |---|---|---|
-| `loaded 0 Nuclei template(s)` | Directory path empty, wrong extension, YAML parse failure, unsupported templates skipped, duplicate IDs, or explicit file invalid. | Check standard error skip messages for file paths and reasons. Verify `.yaml`/`.yml` extensions, YAML syntax, and supported HTTP template structure. |
+| `loaded 0 Nuclei template(s)` | Every `.yaml`/`.yml` file in the given directory was skipped (unsupported feature, YAML parse failure, or invalid template). | Check standard error skip messages for file paths and reasons. Verify YAML syntax and supported HTTP template structure. |
+| Scan stops with `no .yaml/.yml Nuclei templates in …`, a duplicate ID error, or an explicit file error | The directory has no `.yaml`/`.yml` files, two templates share an `id`, or an explicitly named template file is invalid. These are hard errors, not skips. | Check the path and extensions, make IDs unique, or fix the named file. |
 | Template file skipped inside a directory | Unsupported protocol/top-level feature, unsupported matcher/extractor type, invalid placeholder/function, malformed payload configuration, or broken YAML. | Review skip message. Remove/replace unsupported template or convert to supported HTTP syntax. Explicitly invoking a bad file fails the scan. |
 | Duplicate template ID error | Two loaded files define the same `id`. | Ensure every template ID is unique across all loaded files and directories. |
 | Template loaded but never produces a finding | Phase disabled by selected preset, request path/payload does not match target, matchers too strict/negative, matcher condition wrong, extractor variable missing, or target is not vulnerable. | Confirm phases with `vane phases <preset>`, check whether `x-vane-phase` or `--nuclei-phase` moved the template above the enabled phases, and validate matcher logic on a known test response. |
@@ -516,7 +526,8 @@ http:
 | `interactsh` template has no callback finding | Target cannot reach callback listener, OAST addressing is loopback for a remote target, matcher conditions on `interactsh_protocol`/DSL fields are not satisfied, or callback arrived after the wait window. | Review listener startup/skip messages, configure `[oast] advertised_host`/binds/DNS/firewall, increase `wait_ms`, and verify callback matcher conditions. See [Out-of-Band Testing Guide](06-oast.md). |
 | Raw request template behaves unexpectedly | Request not using CRLF after normalization expectations, missing Host/Content-Length, absolute target stripped to path/query, or template attempts to change destination origin. | Follow raw HTTP/1.1 structure, include needed headers, and keep requests bound to scan target origin. Use path-based requests where possible. |
 | Redirect responses instead of final page | Template probes observe the first response and do not follow redirects by default; template redirect controls are unsupported. | Model target paths directly or design matchers against the observed redirect response; scan-level redirect policy behavior follows the active stack context. |
-| Unsupported feature error: `flow`, `cookie-reuse`, `req-condition`, etc. | Template uses features outside the supported HTTP subset. | Rewrite the template using supported sequential blocks, variables, extractors, and matchers; see limitations below. |
+| Unsupported feature error: `flow`, `dns`, `headless`, etc. | Template uses a top-level protocol or feature outside the supported HTTP subset. | Rewrite the template using supported sequential blocks, variables, extractors, and matchers; see limitations below. |
+| Template using `cookie-reuse`, `req-condition`, `redirects`, `race`, etc. behaves unexpectedly | These request-block keys are silently ignored, not rejected. | Remove the keys and rework the template logic with supported features; see limitations below. |
 | Findings lack template `info.reference` or `info.tags` | These fields are accepted for compatibility but not currently rendered in finding metadata. | Include important context in `info.name`, `info.description`, or `info.remediation`, or attach documentation outside the report. |
 | MCP agent cannot load Nuclei templates | Current MCP tools expose native YAML DSL checks only; Nuclei template loading is available through CLI `--nuclei-templates`. | Run Nuclei scans through CLI and use MCP for tasks/DSL workflows, or port simple checks to native YAML DSL. |
 
@@ -532,6 +543,9 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 - **No request chaining `flow`:** Templates using top-level `flow` request
   orchestration are rejected; sequential HTTP blocks with extractors are
   supported.
+- **Unsupported request-block keys are ignored:** Keys such as `req-condition`,
+  `cookie-reuse`, `redirects`, `max-redirects`, and `race` are silently ignored,
+  not rejected, so a template using them may behave differently than intended.
 - **No `req-condition` expression language:** Advanced cross-request condition
   expressions are not supported.
 - **No `cookie-reuse` session handling:** Reusing cookies between template

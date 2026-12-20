@@ -62,8 +62,10 @@ vane send request.txt --url https://app.example.test/
 `send` prints the response status line, headers, and a body preview (up to
 2,048 bytes, followed by a total byte count when truncated). Redirects are
 followed by default; use `--no-redirect` to display the first response instead.
-The target URL can come from the request's absolute target line, a `--url`
-override, or the request `Host` header combined with the request path.
+The target URL can come from the request's absolute target line or a `--url`
+override. Without either, Vane uses the `Host` header with the request path over
+`http://`; this works only when `Host` is the first header in the file, so
+prefer `--url` for HTTPS targets or reordered headers.
 
 ### OpenAPI and Swagger API seeding
 
@@ -102,10 +104,8 @@ payloads. Passive coverage includes:
 - Cookie attributes and prefix rules.
 - Session and credential exposure in URLs and forms.
 - Cross-site request forgery signals on state-changing forms.
-- CORS responses that trust arbitrary, subdomain, or `null` origins with
-  credentials.
-- Cleartext HTTP usage, exposed backup/source artifacts, and basic information
-  exposure.
+- CORS responses that allow any origin together with credentials.
+- Cleartext HTTP usage and basic information exposure.
 
 Passive checks run in every built-in profile, including `passive`, `ci`,
 `light`, `medium`, `intrusive`, and `deep`.
@@ -258,7 +258,7 @@ environment normalization, or test-harness behavior.
 - Patterns support regular expressions with capture expansion or literal byte
   substring replacement.
 - Rule files are supplied with `--rewrite` or configured under
-  `[rewrite.rules]` in a preset.
+  `[[rewrite.rules]]` in a preset.
 
 See the [Rewrite Rules Guide](21-rewrite.md).
 

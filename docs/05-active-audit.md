@@ -37,12 +37,12 @@ At a high level, an active scan performs four steps:
 
 | Phase | Activation | What the phase adds |
 |---|---|---|
-| `A1` | Light or higher | Initial validation checks, including open redirects, JWT handling, CORS origin probes, and host-level basic checks. |
+| `A1` | Light or higher | Initial validation checks, including open redirects, JWT handling, and CORS origin probes. |
 | `A2` | Light or higher | Reflected XSS, error/boolean SQL injection, path traversal, template and expression evaluation checks, HTTP `PUT` exposure, backup/source disclosure, GraphQL exposure, and light blind checks that require OAST. |
 | `A3` | Medium or higher | Out-of-band command injection, JNDI/Log4Shell-style lookups, OGNL/SpEL object-graph evaluation, SSTI/SSI execution, and language-specific code-injection checks. Requires OAST. |
 | `A4` | Medium or higher | Time-based SQL injection confirmation. |
 | `A5` | Intrusive profiles only | HTTP request smuggling timing checks (CL.TE, TE.CL) and client-side desync detection. |
-| `S2`/`S3` | Medium or higher | Second-order and extension stages, including stored XSS revisit behavior. |
+| `S2`/`S3` | Medium or higher | `S2` revisits pages for stored XSS. `S3` has no built-in checks; custom checks can target it. |
 
 > **Note:** The `light` profile does not enable the OAST listener by default.
 > As a result, blind checks in `A2` remain inactive under `light`. Use `medium`
@@ -72,8 +72,7 @@ vane scan https://app.example.test/ \
 ```
 
 `ci` is optimized for pipelines: bounded crawl depth and page count, a
-50 request-per-second rate limit, minimize-false-positive settings where
-applicable, and no OAST listener.
+50 request-per-second rate limit, and no OAST listener.
 
 ### Medium scan with OAST
 
@@ -115,7 +114,7 @@ reflects the original request structure as closely as possible.
 | `param_url` | URL query string parameter value | `q`, `search`, `redirect_uri` |
 | `param_body` | Field in an `application/x-www-form-urlencoded` body | `username`, `comment`, `profile.bio` when nested |
 | `param_cookie` | Individual cookie value in a `Cookie` header | `session`, `tenant` |
-| `param_json` | Top-level string value in a JSON request body | `title`, `user.name` when nested |
+| `param_json` | Top-level string or number value in a JSON request body (the payload is sent as a string) | `title`, `user.name` when nested |
 | `header` | Eligible request headers (`User-Agent`, `Referer`, and `X-Forwarded-For` when present) | `User-Agent`, `Referer`, `X-Forwarded-For` |
 | `entire_body` | Complete request body | `(body)` |
 | `url_path_filename` | Final path segment of the request URL | `(filename)` |
@@ -210,9 +209,9 @@ how many probes a check sends and why a finding is (or is not) reported.
 
 | Scope | Execution behavior | Typical examples |
 |---|---|---|
-| **Host** | Runs once per discovered scheme, host, and port. | Host-level source/config exposure checks, intrusive framing checks. |
-| **Request** | Runs once per crawled request or API seed operation. | JWT checks, CORS probes, HTTP `PUT` discovery, backup/source checks, GraphQL checks, many OAST blind checks. |
-| **Insertion point** | Runs for each derived input location that passes filters. | Reflected XSS, SQL injection, path traversal, open redirects, template/expression evaluation, stored XSS markers. |
+| **Host** | Runs once per discovered scheme, host, and port. | Source code disclosure checks, request smuggling and desync checks. |
+| **Request** | Runs once per crawled request or API seed operation. | JWT checks, CORS probes, HTTP `PUT` discovery, backup file checks, GraphQL checks, stored XSS, many OAST blind checks. |
+| **Insertion point** | Runs for each derived input location that passes filters. | Reflected XSS, SQL injection, path traversal, open redirects, template/expression evaluation. |
 
 Some checks fan out across several payload families or input positions for a
 request, but they report findings anchored to the relevant URL and parameter so
@@ -238,7 +237,7 @@ results remain attributable.
 | **OS command injection** | `A3` | Confirms shell command execution through out-of-band HTTP callbacks. Requires OAST. |
 | **External service interaction (DNS)** | `A3` | Detects Log4Shell-style JNDI lookup evaluation through DNS or HTTP callbacks. Requires OAST. |
 | **Server-side includes injection** | `A3` | Confirms SSI directive execution through HTTP callbacks. Requires OAST. |
-| **Language code injection** | `A3` | Confirms PHP, server-side JavaScript, Perl, Ruby, and Python code evaluation through callbacks. Requires OAST. |
+| **Code injection (PHP, JavaScript, Perl, Ruby, Python)** | `A3` | Reported per language. Confirms PHP, server-side JavaScript, Perl, Ruby, and Python code evaluation through callbacks. Requires OAST. |
 
 ### Authentication, access control configuration, and platform exposure
 
@@ -363,9 +362,10 @@ details.
 
 A typical active finding includes:
 
-- **Finding name and rule ID** from the detection catalog.
+- **Finding name** (plus the rule ID in JSON and SARIF).
 - **Severity and confidence.**
-- **URL and parameter name**, when the issue is tied to an input location.
+- **URL**, plus the parameter name in JSON and SARIF when the issue is tied to
+  an input location.
 - **Detail text** describing the observed behavior.
 - **CWE identifiers**, where applicable.
 - **Evidence exchanges**, including the baseline request/response and probe
@@ -381,8 +381,8 @@ Open the HTML report and expand each finding's evidence sections. Compare:
 - The probe request payload and how it was inserted at the target location.
 - Response status, headers, body markers, redirect targets, or error signatures
   that support the finding.
-- For OAST findings, the interaction protocol, remote address, request detail,
-  and timing.
+- For OAST findings, the interaction protocol, remote address, and request
+  detail.
 
 The JSON report includes summary metadata and evidence counts plus OAST rows.
 For full response bodies beyond the inline report preview, reproduce the
@@ -462,7 +462,7 @@ matchers, and output details.
 | Active scan is much slower than expected | High page count, nested derivation, location swapping, large `parallelism`, low rate limit, or timing probes waiting on slow responses. | Reduce `crawl_max_pages`, `max_per_request`, nesting, or OAST tier as appropriate; increase `max_requests_per_second` only if authorized; review the `medium` timing phase. |
 | `401`/`403` responses appear in probe evidence | Session expired, CSRF protection invalidated the session, or the probe triggered account lockout protections. | Enable/verify session configuration and `reauth`; use a dedicated test account; exclude sensitive authentication parameters. See [Authenticated Scanning Guide](07-sessions.md). |
 | Many timeout or transport errors in findings | Low `request_timeout`, target rate limiting, network instability, proxy/TLS issues, or failure budgets being exceeded. | Increase `request_timeout`, lower request rate/concurrency, check proxy/TLS configuration, and inspect crawl errors. |
-| JSON input findings stop after the first field or produce invalid request errors | Only top-level JSON string fields are derived; nested traversal or `max_per_request` may be limiting coverage. | Enable `use_nested = true` with appropriate depth, increase limits if safe, or target the field explicitly with `vane fuzz`. |
+| JSON input findings stop after the first field or produce invalid request errors | Only top-level JSON string and number fields are derived; nested traversal or `max_per_request` may be limiting coverage. | Enable `use_nested = true` with appropriate depth, increase limits if safe, or target the field explicitly with `vane fuzz`. |
 | Blind checks never report despite suspected SSRF/XXE/command injection | OAST is disabled or unreachable, the request has no eligible input, or the target cannot route to the listener. | Enable `medium` or custom OAST profile, set `[oast] advertised_host` and DNS/bind settings, and verify callbacks through a controlled request. |
 | Active finding appears inconsistent or context-dependent | Some checks use heuristics or differential behavior that can be affected by dynamic content, WAFs, or intermediaries. | Review evidence, rerun with a stable session and rate limit, and reproduce with `vane send`/`vane fuzz`. |
 | Scan exit code is `2` after adding an active profile | `--fail-on` policy was satisfied by active findings. | Review the generated reports, confirm whether findings are in scope, and adjust remediation or threshold as appropriate. |

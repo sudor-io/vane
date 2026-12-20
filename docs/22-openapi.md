@@ -54,6 +54,9 @@ vane scan https://api.example.test/ \
   --out reports/api-scan
 ```
 
+`vane phases` only checks that the preset TOML parses and shows the resolved
+phases; misspelled keys are ignored silently. The spec file is checked when a
+scan using the preset starts.
 ### Try the local demonstration
 
 The repository includes a local demo target whose front page has no links to
@@ -124,8 +127,10 @@ No target reports are written when spec validation fails.
 
 ### Versions and formats
 
-- **OpenAPI 3.x** documents (`openapi: 3.*`) in JSON or YAML.
-- **Swagger 2.0** documents (`swagger: 2.*`) in JSON or YAML.
+- **OpenAPI 3.x** documents (`openapi: "3.0.3"`) in JSON or YAML.
+- **Swagger 2.0** documents (`swagger: "2.0"`) in JSON or YAML.
+- The version must be a string. In YAML, quote it: an unquoted `swagger: 2.0`
+  is read as a number and fails with a missing-version error.
 - Vane attempts JSON parsing first and then YAML parsing.
 - Unsupported or unrecognized versions fail with a clear error.
 
@@ -481,8 +486,8 @@ session cookies. See the [Authenticated Scanning Guide](07-sessions.md).
 
 | Symptom | Likely cause | Resolution |
 |---|---|---|
-| Scan fails before any network work with spec path error | File missing/unreadable, invalid JSON/YAML, unsupported version, missing `paths`, empty operations, external/unresolved `$ref`, or malformed server/path template. | Read the error cause and spec path. Validate JSON/YAML structure, ensure `openapi: 3.*` or `swagger: "2.0"`, include operations under `paths`, and replace external refs with local/bundled definitions. |
-| `imported 0 operation(s)` or empty operation set error | Spec has `paths` but no supported HTTP method entries, or operations are under unsupported keys. | Ensure operations use GET/PUT/POST/DELETE/OPTIONS/HEAD/PATCH/TRACE under `paths`. |
+| Scan fails before any network work with spec path error | File missing/unreadable, invalid JSON/YAML, unsupported version, missing `paths`, empty operations, external/unresolved `$ref`, or malformed server/path template. | Read the error cause and spec path. Validate JSON/YAML structure, ensure `openapi: "3.x.y"` or `swagger: "2.0"` (quoted), include operations under `paths`, and replace external refs with local/bundled definitions. |
+| `contains no accepted operations` error | Spec has `paths` but no supported HTTP method entries, or operations are under unsupported keys. | Ensure operations use GET/PUT/POST/DELETE/OPTIONS/HEAD/PATCH/TRACE under `paths`. |
 | No API seeding occurs on scan | `--openapi` not passed, preset `[api]` section missing `openapi`, or CLI flag not used with the intended preset. | Check scan progress for `api: imported N operation(s) from ...`. Add `--openapi` or set `[api] openapi` in the selected preset. |
 | Seeded requests target an unexpected path or host | Base path comes from `servers[0].url`/path or Swagger `basePath`; absolute server hosts are ignored for routing; target URL origin is always used. | Review `servers`/`basePath` and ensure path-item/operation-level servers aren't overriding the base path. Start the scan with the intended API origin URL. |
 | Only part of a large spec is scanned | Imported operations count against `crawl_max_pages` and `crawl_time_limit`; discovery may stop at limits. | Increase `crawl_max_pages` and/or `crawl_time_limit`, reduce per-host load if needed, and check scan summary page counts. |

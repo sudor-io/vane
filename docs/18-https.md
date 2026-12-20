@@ -108,6 +108,9 @@ vane scan https://internal.example.test/ \
   --out reports/internal-tls
 ```
 
+`vane phases` only checks that the preset TOML parses and shows the resolved
+phases; misspelled keys are ignored silently. Certificate, key, and CA files are
+checked when a scan or fuzz run using the preset starts.
 > **Tip:** File paths in presets are resolved by the Vane process. Use absolute
 > paths in CI jobs, shared presets, and containers.
 
@@ -203,7 +206,9 @@ vane scan https://self-signed.lab.example/ \
 
 `--insecure` skips certificate chain and hostname verification, but Vane still
 uses a TLS handshake and encrypts the connection. It is logged as an insecure
-TLS configuration and is never enabled by a built-in preset.
+TLS configuration (the warning is visible only when logging is enabled at
+warning level or higher, for example `RUST_LOG=warn`) and is never enabled by a
+built-in preset.
 
 > **Warning:** Do not use `--insecure` for production or shared-network targets.
 > A self-signed target combined with `--insecure` is appropriate only in an

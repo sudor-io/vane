@@ -267,14 +267,16 @@ and language-specific code injection through DNS or HTTP callbacks.
 
 **Covered checks:**
 
-- `2099457` — JWT `alg=none` accepted.
+- `2099457` — JWT `alg=none` accepted (HS256 tokens only).
 - `2099459` — weak HMAC secret (HS256 tokens checked against common weak secret
   candidates; a recovered secret is reported as evidence).
 - `9000304` — JWT signature not verified (claims are modified and signature
   invalidated; acceptance indicates verification is absent).
 
-**How Vane finds tokens:** JWT-shaped values in query parameters, cookies, and
-`Authorization: Bearer` headers are identified from discovered requests.
+**How Vane finds tokens:** JWT-shaped values are identified from discovered
+requests. The `alg=none` check (`2099457`) reads only HS256 tokens from query
+parameters and cookies. The weak HMAC secret and unverified-signature checks
+also read tokens from `Authorization: Bearer` headers.
 
 **Tuning and interpretation:**
 
@@ -371,7 +373,10 @@ definition, selected insertion kinds, match conditions, and OAST settings.
 - Use the [Declarative Check DSL](10-dsl.md) for schema, validation, matching
   semantics, and examples.
 - Choose a base `issue_def_id` from the [Detection Catalog](03-detection-catalog.md)
-  or use `9000001` with inline metadata.
+  or use `9000001` with inline metadata. `9000001` is a generic ID shared by
+  every custom check that uses it: such checks share one SARIF rule and merge
+  findings on the same URL and parameter, so give each check its own
+  `issue_def_id` when they must be reported separately.
 - Remember that custom checks use insertion-point scope and do not receive
   automatic OAST enablement from the CLI; enable OAST in the profile when using
   callback placeholders.
@@ -514,10 +519,10 @@ For diagnostics that span multiple features, see the
 - **No headless browser execution:** Content or inputs visible only after
   client-side JavaScript execution are not rendered automatically.
 - **Input derivation scope:** Automatic derivation supports query parameters,
-  form-urlencoded bodies, cookies, top-level JSON strings, eligible headers,
-  entire bodies, and path filenames. Multipart, XML-specific, and GraphQL-aware
-  input derivation are not automatic; seed or manually target requests where
-  needed.
+  form-urlencoded bodies, cookies, top-level JSON string and number values,
+  eligible headers, entire bodies, and path filenames. Multipart, XML-specific,
+  and GraphQL-aware input derivation are not automatic; seed or manually target
+  requests where needed.
 - **Discovery scope:** Same-origin HTML crawling, robots/sitemaps, and one
   OpenAPI/Swagger description per scan. No wordlist content discovery or form
   auto-submission beyond discovered requests and API operations.

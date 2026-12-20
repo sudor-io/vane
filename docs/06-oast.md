@@ -36,8 +36,8 @@ When an active check requires out-of-band confirmation and OAST is enabled:
    that arrived after an individual wait window and still associates them with
    the original URL, parameter, and issue metadata.
 6. **Vane includes callback evidence in reports.** Findings carry the callback
-   protocol, remote address, request/detail text, payload ID, and interaction
-   count in HTML, JSON, and MCP output.
+   protocol, remote address, and request/detail text in HTML, JSON, and MCP
+   output.
 
 ### Example interaction flow
 
@@ -154,10 +154,10 @@ Configure the listener in the `[oast]` section of a preset or custom TOML file.
 |---|---|---|
 | `enabled` | `false` | Enables the listener when a selected check requires callbacks. Setting `enabled = false` keeps OAST-dependent checks inactive. |
 | `zone` | `"oast.vane.test"` | Base domain suffix used for generated callback hostnames (`<id>.<zone>`). Trailing dots are trimmed. |
-| `advertised_host` | Not set | A `host:port` or `host` that the target can reach. When set, HTTP callback URLs use the generated hostname under `zone` and the configured or bound port. When omitted, loopback URL-path routing is used. |
+| `advertised_host` | Not set | Switches to hostname routing. Only the port is used: callback URLs become `http://<id>.<zone>:<port>/`, where `<port>` is the port given here or, if none, the bound HTTP port. The host part is ignored, so `<id>.<zone>` must resolve to the Vane host. When omitted, loopback URL-path routing is used. |
 | `wait_ms` | `1200` | Milliseconds an in-flight check waits for callbacks. Increase for slow networks or targets; late callbacks after the wait are still correlated before consolidation. |
-| `dns_bind` | `"127.0.0.1:0"` | Local UDP address and port for DNS callbacks. Port `0` chooses an ephemeral port. |
-| `http_bind` | `"127.0.0.1:0"` | Local TCP address and port for HTTP callbacks. Port `0` chooses an ephemeral port. |
+| `dns_bind` | `"127.0.0.1:0"` | Local UDP address and port for DNS callbacks (UDP only). Port `0` chooses an ephemeral port. Use `0.0.0.0:<port>` when the target or a container port mapping must reach it. |
+| `http_bind` | `"127.0.0.1:0"` | Local TCP address and port for HTTP callbacks. Port `0` chooses an ephemeral port. Use `0.0.0.0:<port>` when the target or a container port mapping must reach it. |
 
 ### Loopback mode versus advertised-host mode
 
@@ -212,31 +212,34 @@ wait_ms = 2000
 
 ### 3. Configure DNS for the callback zone
 
-The target obtains `<payload-id>.<zone>` hostnames from Vane's probes. Create a
-wildcard DNS record for the zone pointing to your callback address, for example:
+The target obtains `<payload-id>.<zone>` hostnames from Vane's probes. Choose
+how those names are handled:
 
-```text
-*.oast.example.net.  IN  A  203.0.113.25
-```
+- **HTTP callbacks:** create a wildcard record so the names resolve to the Vane
+  host, for example `*.oast.example.net.  IN  A  203.0.113.25` (add `AAAA` for
+  IPv6). DNS queries are then answered by your DNS provider, so Vane records
+  only the HTTP callbacks.
+- **DNS callbacks:** delegate the zone to the Vane host (an `NS` record pointing
+  to it) and bind `dns_bind` to UDP port `53`. Vane records each query but does
+  not answer with an address, so HTTP callbacks to the same names will not
+  resolve in this setup.
 
-If you use IPv6, publish an `AAAA` record as well. If you test through an
-internal resolver, verify that wildcard answers resolve from the target
+If you test through an internal resolver, verify resolution from the target
 network, not only from your workstation.
 
 ### 4. Configure `advertised_host`
 
-Set `advertised_host` to the public address and port the target should use for
-HTTP callbacks:
+Set `advertised_host` to switch to hostname routing and choose the HTTP
+callback port:
 
 ```toml
 [oast]
 advertised_host = "203.0.113.25:8080"
 ```
 
-When the host portion is a public IP or DNS name, Vane builds callback URLs and
-authorities using generated hostnames under `zone` plus the configured port.
-Make sure DNS wildcard resolution routes the generated hostname to the same
-listener address.
+Vane builds callback URLs as `http://<payload-id>.<zone>:8080/`. Only the port
+is taken from `advertised_host`; the host part is not used. Make sure the
+generated hostnames resolve to the host running the listener.
 
 ### 5. Allow network traffic
 
@@ -244,7 +247,7 @@ Verify that the following traffic is permitted:
 
 | Path | Traffic |
 |---|---|
-| Target to Vane host | DNS queries for `*.<zone>` (UDP/TCP port used by your resolver or listener). |
+| Target to Vane host | DNS queries for `*.<zone>` (UDP, delegated zone only). |
 | Target to Vane host | HTTP requests to the configured HTTP callback port. |
 | Vane host | No outbound callback traffic is required; the target initiates callbacks. |
 | Target egress | The application's runtime must be permitted to perform outbound DNS lookups and HTTP requests to the callback destination. Some applications restrict egress; a lack of callback may reflect network policy rather than absence of vulnerability. |

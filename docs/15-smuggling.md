@@ -33,8 +33,8 @@ for every crawled page.
 
 | Finding | Rule ID | Phase | Confidence | What the check evaluates |
 |---|---:|---|---|---|
-| **HTTP request smuggling (CL.TE)** | `9000200` | `A5` | `firm` | Whether a request with conflicting `Content-Length` and chunked framing causes parser disagreement consistent with CL.TE, indicated by a stalled probe while a well-formed control request to the same target succeeds. |
-| **HTTP request smuggling (TE.CL)** | `9000201` | `A5` | `firm` | Whether conflicting chunked framing produces timing behavior consistent with TE.CL parser disagreement, compared against a successful control request. |
+| **HTTP request smuggling (CL.TE)** | `9000200` | `A5` | `firm` | Whether a request with conflicting `Content-Length` and chunked framing causes parser disagreement consistent with CL.TE, indicated by a stalled probe while a well-formed control request to the same target receives a response. |
+| **HTTP request smuggling (TE.CL)** | `9000201` | `A5` | `firm` | Whether conflicting chunked framing produces timing behavior consistent with TE.CL parser disagreement, compared against a control request that receives a response. |
 | **Client-side desync** | `9000202` | `A5` | `firm` | Whether a crafted POST body is interpreted as an additional request on the same connection, producing more than one final HTTP response. |
 
 ### Detection approach at a high level
@@ -43,7 +43,7 @@ for every crawled page.
   framing headers and measures whether the connection stalls without a complete
   response. To reduce false positives from unreachable or slow targets, a
   finding is reported only when a normal, well-formed control POST to the same
-  target completes successfully within the same timeout window.
+  target receives a response (any status) within the same timeout window.
 - **Client-side desync:** Vane sends a POST whose body is structured to look
   like a following request. If the server consumes the body correctly, one
   response is returned. If the server answers early and leaves the body in the
@@ -148,9 +148,11 @@ Expected results:
   - **HTTP request smuggling (TE.CL)** (`9000201`)
   - **Client-side desync** (`9000202`)
 - Each finding reports `firm` confidence with raw probe evidence.
-- The timing findings include the successful control request exchange.
+- The timing findings include the control request exchange.
 - The scan takes a few seconds longer than a light scan because the stalled
-  timing probes wait out their configured timeout.
+  timing probes wait out their probe timeout (about four times the baseline
+  response time, between 1 and 5 seconds, or 2 seconds when no baseline time is
+  available).
 - A `light` or `medium` scan of the same target runs no `A5` probes and reports
   none of these findings.
 
@@ -210,7 +212,7 @@ All three framing findings are rated **`high`** severity and **`firm`**
 confidence.
 
 - **Timing-based findings (CL.TE/TE.CL):** A stalled ambiguous probe combined
-  with a successful control request is strong evidence of framing disagreement,
+  with a control request that received a response is strong evidence of framing disagreement,
   but timing behavior can also be influenced by WAFs, reverse proxies, tarpits,
   or rate-limiting layers. Findings are intentionally not marked as `certain`.
 - **Client-side desync:** Observing more than one final non-informational
@@ -227,7 +229,7 @@ Open the HTML report and inspect each framing finding's evidence exchanges:
   complete response. For desync, the combined response bytes show both final
   responses.
 - **Control exchange:** For timing findings, the well-formed control request
-  and its successful status help distinguish real parser desync behavior from a
+  and its response status help distinguish real parser desync behavior from a
   target that simply hangs on all malformed traffic.
 
 The JSON report records the finding metadata and evidence counts; full raw
@@ -305,8 +307,8 @@ response ordering accurately.
   `per_host_concurrency` in custom profiles when running `A5` checks.
 - **Avoid concurrent scans against the same target.** Concurrent traffic can make
   timing interpretation noisier and complicate control comparisons.
-- **Review control results.** If the control request fails or times out, Vane
-  should not report a timing finding; verify target health before rerunning.
+- **Review control results.** If the control request gets no response within
+  the probe timeout, Vane does not report a timing finding; verify target health before rerunning.
 - **Account for intermediary behavior.** WAFs, tarpits, rate limits, and load
   balancers can stall malformed requests independently of backend desync.
 - **Document evidence and limitations.** Report framing findings as parser
@@ -325,7 +327,7 @@ response ordering accurately.
 | No framing findings on a known vulnerable target | Selected profile does not enable `intrusive_active` (`A5`); scan hit a different host/port path; target requires authentication and probes are unauthenticated; or initial page failed to load so no host baseline exists. | Use `intrusive`/`deep` or a custom profile with `intrusive_active = true`. Confirm with `vane phases <preset>` and check scan progress for discovered pages. Test with the local `examples/smuggling-demo/` target to confirm setup. |
 | `light` or `medium` scans produce no A5 findings | Expected: `A5` is disabled unless intrusive active is enabled. | Promote only the intended target workflow to an authorized intrusive profile. |
 | Scan takes several seconds longer | Timing probes wait out their timeout window against stalled peers; this is expected. | Allow time for the probe timeout; adjust target load or job timeout rather than aborting early. |
-| No timing finding, but target seems slow or hangs on malformed probes | Control request may also have failed, causing the finding not to be reported; target might be unreachable or generally unresponsive to malformed requests. | Confirm target health and that the base page responds within `request_timeout`. Review control behavior manually in a controlled environment. |
+| No timing finding, but target seems slow or hangs on malformed probes | Control request may also have received no response, causing the finding not to be reported; target might be unreachable or generally unresponsive to malformed requests. | Confirm target health and that the target responds within the probe timeout, which is derived from the baseline response time (1–5 seconds) rather than `request_timeout`. Review control behavior manually in a controlled environment. |
 | Timing findings appear inconsistent across runs | Load balancing across multiple backends, WAF/tarpit behavior, network latency, concurrent traffic, or shifting rate limits. | Repeat in a controlled window with low concurrency, capture evidence, and validate with infrastructure owners. |
 | WAF/IPS alerts or target errors appear during scan | Intrusive malformed framing triggered protective controls. | Stop scanning, notify target owners, and review authorization/protective controls before any further testing. |
 | HTTPS framing findings differ from plain HTTP | TLS handshakes add latency; target/proxy topology might differ between ports; certificate verification may fail. | Confirm TLS options (`--ca-file`, `--client-cert`, `--client-key`, `--tls-min`, etc.). Remember fresh TLS handshake latency is part of each HTTPS raw probe. |
@@ -356,8 +358,9 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 - **Transport differences:** Raw probes bypass rewrite rules, do not carry
   session cookies, are not included in the normal traffic log, and perform a
   fresh TLS handshake for HTTPS targets.
-- **No per-path configuration:** Probe targets and timeout behavior are not
-  customized per endpoint through preset keys; use manual follow-up tooling for
+- **No per-path configuration:** Probe targets are not customized per endpoint
+  through preset keys, and the probe timeout is derived from the baseline
+  response time and cannot be configured; use manual follow-up tooling for
   specialized paths.
 - **Intrusive availability only:** These checks are intentionally excluded from
   default and light/medium profiles to reduce accidental impact and false

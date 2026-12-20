@@ -108,9 +108,6 @@ keys.
 passive = true
 light_active = true
 
-[rewrite]
-rules = []
-
 [[rewrite.rules]]
 direction = "request"
 part = "headers"
@@ -159,7 +156,10 @@ Vane validates rules before scanning or sending:
 - Invalid regular expression syntax for enabled rules.
 - Invalid field types or unknown values.
 
-Errors identify the file or rule position and explain the failure. Disabled
+Errors identify the file or rule position and explain the failure. Invalid
+patterns are reported as `rewrite rule #N`, where `N` counts all rules in the
+resolved preset followed by all `--rewrite` files (disabled rules included); the
+message does not name the file the rule came from. Disabled
 rules (`enabled = false`) are skipped and do not fail validation for an invalid
 pattern. Validation fails before target traffic is sent or reports are written.
 
@@ -213,12 +213,13 @@ and body. This is the default when `part` is omitted.
   credentials are applied after request rules, just as for requests without
   rules. A cookie jar session remains authoritative for cookie names it manages.
 - **Request-line/target rewrites:** Changing the request line target changes the
-  outbound request target sent on the connection. The logical destination URL
-  configured with `--url` / request URL is still used for redirect resolution
-  and cookie scoping.
-- **Host routing:** Destination host/port routing is determined by the target
-  URL, not by rewrite rules on a `Host` header. A rule that changes a `Host`
-  header does not move the connection to a different backend; supply the desired
+  outbound request target sent on the connection. Routing follows the rewritten
+  target: rewriting it to an absolute URL (for example
+  `GET http://other.example.test/ HTTP/1.1`) sends the request to that host and
+  port. The original request URL is still used for redirect resolution and
+  cookie scoping.
+- **Host routing:** A path-only target is sent to the host and port of the
+  request URL. A rule that changes a `Host` header does not move the connection to a different backend; supply the desired
   hostname in the target URL when virtual-host testing is required.
 - **Body framing:** Body rewrites receive updated request framing automatically
   (a fresh `Content-Length`). `Host`, `Content-Length`, `Connection`, and
@@ -266,7 +267,8 @@ value.
 ### Proxy interaction
 
 Request rules run before proxy routing, so forwarded HTTP and `CONNECT`-tunneled
-HTTPS/h2c/raw traffic carry the rewritten request; response rules see the
+HTTPS/h2c traffic carry the rewritten request (raw framing probes bypass rewrite
+rules; see below); response rules see the
 response returned through either path. Proxy `CONNECT` handshake bytes are not
 rewritten by user rules. See the [HTTP Proxy Guide](20-proxy.md).
 
@@ -476,8 +478,8 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 - **Normalized response representation:** Response rewrites operate on
   normalized messages (lowercased header names, flattened HTTP/2-style header
   lines), not original wire bytes. HTTP/2 framing is not byte-preserved.
-- **Raw framing probe bypass:** `send_raw` probes for `A5` framing checks do not
-  use rewrite rules, preserving exact raw HTTP/1.1 bytes.
+- **Raw framing probe bypass:** Raw probes for `A5` framing checks do not use
+  rewrite rules, preserving exact raw HTTP/1.1 bytes.
 - **Proxy handshake not rewritten:** User rules do not rewrite the configured
   proxy's `CONNECT` handshake.
 - **Malformed rewrite responsibility:** Rules that inject raw framing bytes or

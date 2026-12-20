@@ -38,7 +38,7 @@ each check runs only when its phase is enabled.
 | Phase | Type | Enabled by minimum profile | Notes |
 |---|---|---|---|
 | `P1`, `P2` | Passive | `passive` and all other profiles | Analyze observed traffic without sending attack requests. |
-| `S1` | Passive special stage | `passive` and all other profiles | Follows passive selection and JavaScript analysis settings. |
+| `S1` | JavaScript analysis stage | `passive` and all other profiles | Reserved stage controlled by `selection.passive` and `execution.javascript_analysis`; no checks run in it in the current release. |
 | `A1`, `A2` | Light active | `light` or higher; also `ci` | Bounded input probes, authentication checks, discovery checks, and light OAST probes. |
 | `A3` | Medium active | `medium` or higher | OAST-backed blind checks for command injection, JNDI, Java expressions, SSTI/SSI, and language code injection. Requires OAST to be enabled. |
 | `A4` | Medium active | `medium` or higher | Timing-based SQL injection confirmation. |
@@ -60,8 +60,8 @@ For profile descriptions and selection guidance, see
 
 ## How to read finding metadata
 
-Each finding in HTML, JSON, SARIF, MCP, and CLI output carries structured
-metadata that helps you prioritize and validate it.
+Each finding in HTML, JSON, SARIF, and MCP output carries structured
+metadata (the CLI summary shows severity, name, and URL only) that helps you prioritize and validate it.
 
 ### Severity
 
@@ -218,7 +218,7 @@ through MCP tools. Nuclei templates are loaded with
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
 | Passive checks (`P1`/`P2`) | Yes | Yes | Yes | Yes | Yes | Yes |
 | Light active (`A1`/`A2`) | No | Yes | Yes | Yes | Yes | Yes |
-| Blind OAST checks (`A2`/`A3`) | No | A2 only, OAST off | No, OAST off | Yes, OAST on | Yes, OAST on | Yes, OAST on |
+| Blind OAST checks (`A2`/`A3`) | No | A2 only, OAST off | A2 only, OAST off | Yes, OAST on | Yes, OAST on | Yes, OAST on |
 | Time-based SQLi (`A4`) | No | No | No | Yes | Yes | Yes |
 | Stored XSS revisit (`S2`) | No | No | No | Yes | Yes | Yes |
 | Intrusive framing (`A5`) | No | No | No | No | Yes | Yes |

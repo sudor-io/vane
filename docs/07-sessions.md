@@ -141,22 +141,24 @@ Configure session behavior in `[session]`:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | Boolean | `false` | Enables login handling. Requires `login_url` to be set to perform a login. |
-| `login_url` | String | Not set | Absolute URL of the login endpoint. Required for an active login flow. |
+| `enabled` | Boolean | `false` | Enables login handling. Requires a valid absolute `login_url` to perform a login. Not needed for `[session.cookies]`. |
+| `login_url` | String | Not set | Absolute URL of the login endpoint, such as `https://app.example.test/login`. Required for an active login flow. A relative or invalid value is ignored as if it were not set. |
 | `login_method` | String | `"POST"` | `"POST"` sends credentials as an `application/x-www-form-urlencoded` form body; `"GET"` sends credentials as query parameters. |
 | `username_field` | String | `"username"` | Form field name for the account username. |
 | `password_field` | String | `"password"` | Form field name for the account password. |
 | `username` | String | Not set | Username value for the test account. |
 | `password` | String | Not set | Password value for the test account. |
 | `extra_fields` | Table of strings | Empty | Additional static form fields sent with the login request, such as CSRF tokens, tenant identifiers, remember-me flags, or locale values. |
-| `cookies` | Table of strings | Empty | Pre-seeded cookies (`name = "value"`) added to the cookie jar before the first request. Applied globally to outgoing requests. |
+| `cookies` | Table of strings | Empty | Pre-seeded cookies (`name = "value"`) added to the cookie jar before the first request. Applied globally to outgoing requests, even when `enabled = false`. |
 | `success_status` | Integer | Not set | Expected HTTP status code for a successful login. |
 | `success_indicator` | String | Not set | Body substring that proves authentication succeeded. Checked against the final login response body. |
 | `reauth` | Boolean | `true` | Re-authenticate once and retry a request when a response returns `401` or `403`, or when redirect handling observes a redirect to the configured login URL. |
 
-> **Note:** Setting `enabled = true` without `login_url` does not perform a
-> form login. Use `[session.cookies]` if your workflow starts from an existing
-> session cookie instead of a login request.
+> **Note:** Setting `enabled = true` without a valid absolute `login_url` does
+> not perform a form login. The scan prints `session: no login configured` and
+> `session: continuing unauthenticated`, even if `[session.cookies]` are being
+> sent. If your workflow starts from an existing session cookie, leave
+> `enabled = false` and set only `[session.cookies]`.
 
 ---
 
@@ -200,14 +202,17 @@ where a separate setup step obtains a valid session cookie.
 
 ```toml
 [session]
-enabled = true
+enabled = false
 
 [session.cookies]
 sid = "replace-with-a-valid-session-cookie"
 ```
 
 When `[session.cookies]` values are configured, Vane applies them to outgoing
-requests from the scan stack. Any `Set-Cookie` values received during the scan
+requests from the scan stack, whether or not `enabled` is set. Leave
+`enabled = false` for cookie-only sessions; setting it to `true` without a
+`login_url` only produces misleading `no login configured` and
+`continuing unauthenticated` messages. Any `Set-Cookie` values received during the scan
 are also stored according to their domain, path, and security attributes.
 
 ### Disabling automatic re-authentication
@@ -378,7 +383,7 @@ When `reauth = true` (the default) and a login is configured:
 | Symptom | Likely cause | Resolution |
 |---|---|---|
 | `session: login did not authenticate (status ...)` or login failed | Wrong `login_url`, incorrect field names, wrong credentials, login endpoint expects JSON, or success criteria not matched. | Verify the login form action and field names, confirm method (`POST` vs `GET`), and inspect the response through a manual request. Use `success_status`/`success_indicator` values from a known successful login response. |
-| Scan reports unauthenticated continuation | `enabled = true` but no `login_url`, or success indicator/status did not match. | Set `login_url` and credentials; confirm success criteria. Check for redirect to a different host or path than expected. |
+| Scan reports unauthenticated continuation | `enabled = true` but no valid absolute `login_url`, or success indicator/status did not match. | Set an absolute `login_url` and credentials; confirm success criteria. For cookie-only sessions, set `enabled = false`; the cookies are still sent. Check for redirect to a different host or path than expected. |
 | Login succeeds manually but Vane remains anonymous | Vane is connecting to a different environment, proxy, host, or HTTP version; or the application sets cookies with attributes that prevent sending (for example `Secure` cookie over `http://`, or mismatched domain/path). | Compare transport flags (`--proxy`, `--ca-file`, `--http1`, `--h2c`) with the environment. Use HTTPS for `Secure` cookies. Confirm redirects and final hostnames. |
 | Protected pages are discovered, then requests become unauthenticated mid-scan | Session expiry, CSRF protection, account lockout, or logout triggered by a probe. | Keep `reauth = true` if allowed, reduce scan rate, exclude logout/state-changing parameters, and use a dedicated account with stable session behavior. For applications that return `200` login pages instead of `401`/`403`, refresh the session or split scans. |
 | Login fails because of a dynamic CSRF token or MFA prompt | Vane sends static form fields only and does not scrape rotating tokens or automate MFA. | Use a pre-seeded session cookie from an authorized setup step, or configure an endpoint/workflow that does not require dynamic tokens. |
@@ -386,7 +391,7 @@ When `reauth = true` (the default) and a login is configured:
 | `[session.cookies]` cookie not sent | Domain/path/header behavior or cookie value format invalid. | Global configured cookies are sent to every host; verify the target receives the cookie name/value as expected and that no request/header rewrite strips or overrides it. |
 | Reports show requests without cookies | Session not established, cookies withheld (for example `Secure` over HTTP), or custom probe path does not use the scan session. | Confirm login status and use HTTPS when required. Keep in mind some host-level or raw probes may not carry session cookies; review probe evidence and documented check behavior. |
 | Account lockout or unexpected session termination | Repeated login retries, active testing of auth endpoints, or shared test account usage. | Reduce request rate, set `reauth = false`, exclude auth-sensitive parameters, coordinate use of the test account, and reset the account through approved procedures. |
-| `enabled = true` has no effect and no login is performed | `login_url` is missing. | Add `login_url` and credentials/fields, or use `[session.cookies]` for pre-seeded authentication. |
+| `enabled = true` has no effect and no login is performed | `login_url` is missing, relative, or not a valid URL. | Add an absolute `login_url` and credentials/fields, or leave `enabled = false` and use `[session.cookies]` for pre-seeded authentication. |
 
 For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 

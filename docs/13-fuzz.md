@@ -117,8 +117,13 @@ vane fuzz [OPTIONS] <FILE>
 - If `--url` is omitted, Vane builds an `http://` destination from the `Host`
   header and request target path. Because the default derived scheme is HTTP,
   always pass `--url https://...` for HTTPS targets.
-- Line endings are normalized to CRLF and missing terminating blank lines are
-  added so the raw request is valid for HTTP/1.1 processing.
+- Line endings are normalized to CRLF (including inside the body), and Vane
+  appends a blank line unless the file already ends with one. For a request
+  without a body this terminates the headers. For a request with a body, the
+  appended line endings become part of the body: the body Vane sends ends with
+  `\r\n\r\n` whether or not the file ends with a newline. Vane sets the
+  request length from the body it actually sends, so the file's
+  `Content-Length` value is not used.
 
 ### Using presets with fuzzing
 
@@ -166,7 +171,7 @@ Supported insertion point kinds:
 | `param_url` | URL query parameter value |
 | `param_body` | Form-urlencoded request body field |
 | `param_cookie` | Cookie value |
-| `param_json` | Top-level JSON string value |
+| `param_json` | Top-level JSON string or number value (the payload is inserted as a quoted JSON string) |
 | `header` | Eligible request headers (`User-Agent`, `Referer`, `X-Forwarded-For` when present) |
 | `entire_body` | Complete request body |
 | `url_path_filename` | Final URL path segment |
@@ -368,7 +373,7 @@ semantics below.
 | `--match-body-any <TEXT>` | At least one listed substring must appear in the response body (repeatable; ANY). |
 | `--match-body-not <TEXT>` | None of the listed substrings may appear in the response body. |
 | `--match-regex <REGEX>` | At least one listed regular expression must match the response body (repeatable; ANY). Invalid regexes fail before sending. |
-| `--match-header <Name:substring>` | For each specified header, the header must exist and contain at least one listed substring. Repeatable; comma? Use repeated `--match-header Name:value` flags for multiple values. |
+| `--match-header <Name:substring>` | Response header `Name` must contain `substring` (header name is case-insensitive; the value is split at the first `:` and trimmed). Repeatable: repeated flags for the same header are ORed, and different headers are ANDed. Values are not split on commas. |
 
 > **Important:** Body substring and regex matching are case-sensitive. Use
 > regex inline flags such as `(?i)` for case-insensitive matching. Header names
@@ -422,7 +427,7 @@ and included in JSON output.
 
 ### JSON output
 
-`--json` prints a structured `FuzzOutput` document instead of the table. It can
+`--json` prints the fuzz results as a structured JSON document instead of the table. It can
 also be combined with `--list-positions` to print position metadata as JSON.
 
 Top-level JSON fields:
@@ -527,10 +532,11 @@ vane fuzz request.txt \
   --match-status 500
 ```
 
-> **Tip:** Unlike automatic scan runs, body length or framing is preserved from
-> the raw request structure as Vane composes fuzz requests. Keep the original
-> request file valid and let Vane patch positions rather than manually editing
-> lengths for each payload.
+> **Tip:** Vane sets the length of each fuzz request from the body it actually
+> sends, so you do not need to edit `Content-Length` for each payload. Because
+> Vane appends a blank line to the request file, the body sent here is
+> `username=alice&password=secret` followed by `\r\n\r\n`; see
+> [Request file and destination URL](#request-file-and-destination-url).
 
 ### Fuzz JSON body fields
 
@@ -553,9 +559,10 @@ vane fuzz json-request.txt \
   --match-status 500
 ```
 
-Vane re-quotes and escapes JSON string positions so the inserted payload remains
-inside the JSON string value. Non-string JSON fields (numbers, booleans, arrays,
-objects) are not derived as `param_json` positions.
+Vane inserts the payload as a quoted, escaped JSON string so it remains a valid
+JSON string value. Top-level string and number fields are derived as
+`param_json` positions; a number field becomes a string when fuzzed. Booleans,
+nulls, arrays, and objects are not derived as `param_json` positions.
 
 ### Fuzz request headers
 
@@ -642,14 +649,14 @@ inspect the full behavior that caused the matcher to fire.
 | Symptom | Likely cause | Resolution |
 |---|---|---|
 | `error reading <file>` or request parsing error | Request file missing, empty, or malformed; request line lacks a target; no `Host` header and no `--url`. | Verify the request file path and first line, include a `Host` header, or pass `--url`. |
-| `no insertion points derived` | Request has no supported positions for the active preset's `insertion_points.kinds` (for example JSON without JSON content type, or no eligible headers). | Check `vane phases <preset>`, confirm request structure/content type, adjust preset `insertion_points.kinds`, or use `--preset` with nested/swapping if desired. |
+| `no insertion points derived` | Request has no supported positions for the active preset's `insertion_points.kinds` (for example JSON without JSON content type, or no eligible headers). | Check `insertion_points.kinds` in the preset file and the derived positions with `--list-positions`, confirm request structure/content type, adjust preset `insertion_points.kinds`, or use `--preset` with nested/swapping if desired. |
 | `no positions selected` or filter matches nothing | Neither `--position`/`--kind`/`--all-positions` selected, or selector matches no derived position. | Copy an exact position label from `--list-positions`. Use `KIND:NAME` selectors or `--all-positions`. |
 | `--all-positions cannot be combined with --position/--kind` | Conflicting selection options. | Use `--all-positions` alone, or remove it and use selectors/kinds. |
 | `no payloads provided` or payload file contains no payloads | No `--payload`/`--payload-file` supplied, or payload file only had blank lines. | Supply inline payloads or a non-empty payload file with one payload per line. |
 | `invalid attack` | Unsupported `--attack` value or typo. | Use `sniper`, `battering-ram`, `pitchfork`, or `cluster-bomb`. |
 | `pitchfork/cluster-bomb requires one payload set per selected position ...` | Number of payload sets does not equal selected positions and is not one shared set. | Provide one payload set per selected position, or a single payload file/inline set to reuse across positions. |
 | `selected insertion points overlap ... use sniper` | A multi-position attack selected overlapping ranges (for example `entire_body` plus body params, or swapped/derived ranges that overlap). | Switch attack to `sniper`, or choose non-overlapping positions. |
-| `fuzz plan exceeds max cases` / size cap error | Planned requests exceed `--max-cases` (default `10000`). | Reduce payloads/positions, choose a more targeted attack, or raise `--max-cases` only when intentional. |
+| `fuzz plan would send N request(s), exceeding max_cases M` | Planned requests exceed `--max-cases` (default `10000`). | Reduce payloads/positions, choose a more targeted attack, or raise `--max-cases` only when intentional. |
 | Invalid regex or header matcher error | Bad regex syntax, malformed `--match-header` without `Name:value`, or empty header name. | Fix regex escaping and use `--match-header "Name:substring"` format. |
 | Requests fail with `ERR` status in results | Target unreachable, TLS error, proxy failure, timeout, or connection reset. | Check `ERROR` column/JSON `error` field. Verify `--url` scheme, TLS/proxy flags, connectivity, and preset `request_timeout`. |
 | HTTPS request fails certificate verification | Missing `--url` (default derived `http://`) or missing private CA/clients certs. | Pass `--url https://...`, `--ca-file`, `--client-cert`/`--client-key`, or lab-only `--insecure` as appropriate. See [HTTPS and TLS Configuration](18-https.md). |

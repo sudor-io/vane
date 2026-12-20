@@ -334,7 +334,7 @@ suspected SSRF or command-injection input) and then call
 When no payload has been minted yet, `active` is `false` and listener address
 fields may be null/absent. Scans started with `start_scan` or `run_dsl_checks`
 use their own per-scan OAST listener; callbacks from those scans are attached to
-the scan's findings (`FindingRow.oast`) rather than the shared listener returned
+the scan's findings (each finding's `oast` field) rather than the shared listener returned
 here.
 
 ---
@@ -551,7 +551,7 @@ See [Presets and Configuration Profiles](12-presets.md) and the
 | Client reports protocol or JSON parse errors | Wrapper script writes non-protocol text to stdout, or client is not using stdio transport. | Launch `vane mcp` directly; do not interpose scripts that print to stdout. Ensure the MCP client supports stdio server transport. |
 | Tool call returns an error for unknown preset | Preset ID is not one of the built-ins or TOML path does not exist on the server host. | Call `list_presets` to confirm built-in IDs; verify the TOML path relative to the server's working directory (use absolute paths). |
 | `validate_dsl_checks` or `run_dsl_checks` rejects checks | YAML syntax/schema error, duplicate check IDs, unknown `issue_def_id`, invalid phase/field, or no `yaml`/`paths` provided. | Fix the YAML using the [Declarative Check DSL](10-dsl.md) validation table. Validate inline before running. |
-| `start_scan` or `run_dsl_checks` task transitions to `failed` | Invalid URL, unreachable target, TLS/proxy/OAST startup failure, invalid preset, or unreadable check path. | Call `get_task` and inspect `error` and `progress`. Validate target connectivity and preset paths on the server host. |
+| `start_scan` or `run_dsl_checks` task transitions to `failed` | Unreachable target, TLS/proxy/OAST startup failure, or another error while the scan runs. | Call `get_task` and inspect `error` and `progress`. Validate target connectivity on the server host. An invalid URL, invalid preset, or unreadable check path does not produce a `failed` task: the tool call returns an error immediately and no task is created. |
 | `stop_task` leaves task in `cancelling` for a time | Cancellation is observed at safe boundaries; an in-flight crawl request or active operation may need to finish first. | Poll `get_task` until status becomes `cancelled`. Do not start duplicate stop requests; `stop_task` is idempotent. |
 | `query_findings` returns zero results while task is running | Findings are populated when the task finishes. | Poll `get_task` until `completed` (or `cancelled` with partial output), then query again. |
 | `query_findings` filters return fewer results than expected | One or more filters are too restrictive, `task_id` omitted selects the most recent completed task, or severity/confidence values are not exact. | Inspect `total` vs `count`, check exact severity/confidence strings, and pass the intended `task_id`. |

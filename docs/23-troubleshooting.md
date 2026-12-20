@@ -60,11 +60,10 @@ network work begins.
 |---:|---|
 | `0` | Command completed successfully; if `--fail-on` was used, no finding met the threshold. |
 | `1` | Validation, configuration, network, file, store, or runtime error prevented successful completion. |
-| `2` | Policy failure: the scan completed and reports were written, but one or more findings met or exceeded `--fail-on`. |
+| `2` | Policy failure: the scan completed and reports were written, but one or more findings met or exceeded `--fail-on`. Also returned for command-line usage errors such as an unknown flag or `--http1` with `--h2c`. |
 
-Command-line argument parser errors may also return a non-zero exit code. A
-policy failure (`2`) is distinct from an execution failure (`1`): check whether
-reports exist and whether the output contains a `policy: failing` message.
+To tell a policy failure from a usage error, check whether reports exist and
+whether the output contains a `policy: failing` message.
 
 ### 5. Reduce to a minimal reproduction
 
@@ -127,9 +126,9 @@ For full configuration semantics, see the
 | Custom preset settings appear ignored or unexpectedly default | Omitted keys in a custom preset take built-in defaults; custom presets do not inherit from a named built-in preset. | Explicitly set every key you want changed. Run `vane phases <your-file.toml>` to confirm the resolved selection, OAST, session, and phases. |
 | `selection:` tuple in `vane phases` is confusing | Tuple order is `(passive, light_active, medium_active, intrusive_active)`. | Compare each boolean with your intended tier flags. |
 | OAST unexpectedly disabled | The selected preset has `[oast] enabled = false` (built-in `light`, `ci`, `passive`) or custom preset omitted it. | Use `medium`/`intrusive`/`deep` or set `[oast] enabled = true` in a custom profile. |
-| Session settings have no effect | `[session] enabled = true` without `login_url`, invalid credentials, or wrong preset selected. | Set `login_url` and fields/credentials, or use `[session.cookies]` for pre-seeded sessions. Check scan session summary. |
+| Session settings have no effect | `[session] enabled = true` without a valid `login_url` (the scan then runs unauthenticated), invalid credentials, or wrong preset selected. | Set `login_url` and fields/credentials, or use `[session.cookies]` for pre-seeded sessions. Check scan session summary. |
 | CLI override not changing a setting | That configuration key has no corresponding CLI flag. | Put the setting in a preset TOML file and pass it with `--preset`. CLI flags cover only documented options such as TLS, HTTP, proxy, rewrite, OpenAPI, checks, Nuclei templates, store, output, and policy. |
-| Values accepted in preset but scan behavior unclear | Profile fields such as execution speed/accuracy labels describe built-in presets; explicit rate, timeout, crawl, and insertion settings control operational behavior. | Use the explicit keys documented in the configuration reference to tune scan behavior. |
+| Values accepted in preset but scan behavior unclear | `execution.speed`, `execution.accuracy`, `execution.skip_ineffective_checks`, and `insertion_points.quick_kinds` are accepted but have no effect in the current release. | Use the explicit keys documented in the configuration reference to tune scan behavior. |
 | Preset file contains real credentials | Credentials committed or stored in a shared location. | Remove credentials from version control, rotate them, and move credential-bearing presets to protected files or secret-injected runtime files. |
 
 ---
@@ -188,7 +187,7 @@ Detailed guidance: [HTTP/2 and h2c Guide](19-http2.md).
 
 | Symptom | Likely cause | Resolution |
 |---|---|---|
-| `--http1` and `--h2c` conflict error | Mutually exclusive flags. | Choose one; `--http1` forces HTTP/1.1, `--h2c` enables cleartext HTTP/2 prior knowledge. |
+| `--http1` and `--h2c` conflict error | Mutually exclusive flags (exit code `2`, usage error). | Choose one; `--http1` forces HTTP/1.1, `--h2c` enables cleartext HTTP/2 prior knowledge. |
 | `http.h2c requires http.http2 = true` | h2c enabled while HTTP/2 disabled in resolved config. | Set `http2 = true` or remove h2c/`--h2c`. |
 | Plain HTTP target fails under `--h2c` | Target supports HTTP/1.1 only; h2c uses prior knowledge with no upgrade fallback. | Remove `--h2c` or split h2c-only services into separate scans. |
 | HTTPS still uses HTTP/1.1 with default config | Server/proxy does not advertise `h2` via ALPN, or `--http1`/preset disabled HTTP/2. | Verify server ALPN support; fallback to HTTP/1.1 is expected when h2 is not offered. |

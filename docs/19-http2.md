@@ -91,12 +91,15 @@ http2 = true
 h2c = true
 ```
 
-Validate the profile:
+Check that the profile parses:
 
 ```sh
 vane phases ./http-profile.toml
 ```
 
+`vane phases` only checks that the preset TOML parses and shows the resolved
+phases; misspelled keys are ignored silently. The `http2`/`h2c` combination is
+checked when a scan or fuzz run using the preset starts.
 ---
 
 ## How HTTP/2 behaves across Vane features
@@ -135,8 +138,9 @@ When `h2c = true`:
 
 ### `vane send` and `vane fuzz`
 
-Both commands accept `--http1` and `--h2c` and resolve `[http]` from their
-selected preset.
+Both commands accept `--http1` and `--h2c`. `vane fuzz` resolves `[http]` from
+its selected preset; `vane send` has no `--preset` option and uses the default
+HTTP settings plus its command-line flags.
 
 - `vane send` uses the negotiated protocol to send the raw request file and
   prints the response status, headers, and body preview. If the test server

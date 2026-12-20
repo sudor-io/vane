@@ -18,16 +18,20 @@ presets, and how to troubleshoot preset resolution.
 |---|---|---|---|---|
 | `passive` | Header/cookie hygiene review, documentation checks, zero active probes | `P1`, `P2`, `S1` | Off | Passive checks only; no active request probing. |
 | `light` | Standard interactive assessments and general testing | `P1`, `P2`, `S1`, `A1`, `A2` | Off | Default profile; passive plus light active coverage. |
-| `medium` | Deeper assessments that need callback-backed blind checks and timing SQLi | `P1`, `P2`, `S1`, `A1`, `A2`, `A3`, `A4`, `S2`, `S3` | On | Adds nested input exploration, location swapping, A3/A4, and stored XSS revisit. |
-| `intrusive` | Authorized full-tier testing in controlled environments | All ten phases: `P1`, `P2`, `S1`, `A1`–`A5`, `S2`, `S3` | On | Full active coverage including A5 framing checks; thorough profile. |
-| `ci` | Fast pipeline checks and pull-request gates | `P1`, `P2`, `S1`, `A1`, `A2` | Off | Bounded crawl depth `2`, `25` pages, `50` requests/second; minimize false positives focus. |
-| `deep` | Thorough scheduled or pre-release assessments | All ten phases: `P1`, `P2`, `S1`, `A1`–`A5`, `S2`, `S3` | On | Thorough profile, crawl depth `10`, `500` pages, nested depth `3`, OAST on. |
+| `medium` | Deeper assessments that need callback-backed blind checks and timing SQLi | `P1`, `P2`, `S1`, `A1`, `A2`, `A3`, `A4`, `S2`, `S3` | On | Adds nested input exploration, location swapping, A3/A4, and stored XSS revisit (`S2`). |
+| `intrusive` | Authorized full-tier testing in controlled environments | All ten phases: `P1`, `P2`, `S1`, `A1`–`A5`, `S2`, `S3` | On | Same as `medium` plus `A5` framing and desync checks. |
+| `ci` | Fast pipeline checks and pull-request gates | `P1`, `P2`, `S1`, `A1`, `A2` | Off | Same phases as `light`, with crawl depth `2`, `25` pages, and `50` requests/second. |
+| `deep` | Thorough scheduled or pre-release assessments | All ten phases: `P1`, `P2`, `S1`, `A1`–`A5`, `S2`, `S3` | On | Same phases as `intrusive`, with crawl depth `10`, `500` pages, and nested depth `3`. |
 
 > **Note:** `light` is the default when no preset is specified. `light`
 > disables OAST, so blind checks that require callbacks do not run under the
 > built-in `light` profile even though some are associated with the `A2` tier.
 > Use `medium` or a custom OAST-enabled profile when you need callback-backed
 > checks.
+
+> **Note:** `P2`, `S1`, and `S3` currently have no built-in checks. They run
+> only checks you add yourself, for example custom declarative checks or
+> Nuclei templates that target those phases.
 
 ---
 
@@ -103,8 +107,14 @@ active phases:
 | `active phases:` | All phases enabled by the resolved configuration, including passive phases; each line shows phase label, numeric code, and whether it is passive or active. |
 
 > **Tip:** Run `vane phases <preset>` after editing a custom TOML file. It
-> validates the file and shows the exact phases and summary settings before you
+> parses the file and shows the exact phases and summary settings before you
 > send any target traffic.
+
+> **Warning:** Misspelled or unknown keys are silently ignored. A file
+> containing `medium_activ = true` loads as the defaults without any error.
+> Always check that the printed `selection:` and `oast:` lines match what you
+> intended. TLS, proxy, and HTTP values are not checked by `vane phases`; they
+> are only validated when a scan starts.
 
 ---
 
@@ -114,12 +124,12 @@ active phases:
 |---|---|---|---|
 | `P1`, `P2` | Passive | `passive` and all profiles | Inspect observed requests/responses without generating attack requests. |
 | `S1` | Passive special stage | `passive` and all profiles | Follows passive selection and JavaScript analysis settings. |
-| `A1` | Active (light) | `light` or higher; also `ci` | Initial validation checks such as open redirects, JWT behavior, and basic CORS origin probes. |
-| `A2` | Active (light) | `light` or higher; also `ci` | Input validation and platform checks, including reflected XSS, error/boolean SQLi, traversal, template/expression evaluation, CORS, Put/GraphQL/disclosure checks, and light OAST checks when OAST is enabled. |
+| `A1` | Active (light) | `light` or higher; also `ci` | Initial validation checks such as open redirects, JWT behavior, and CORS origin probes. |
+| `A2` | Active (light) | `light` or higher; also `ci` | Input validation and platform checks, including reflected XSS, error/boolean SQLi, traversal, template/expression evaluation, Put/GraphQL/disclosure checks, and light OAST checks when OAST is enabled. |
 | `A3` | Active (medium) | `medium` or higher | OAST-backed blind checks for command injection, JNDI, OGNL/SpEL, SSTI/SSI, and runtime code injection. |
 | `A4` | Active (medium) | `medium` or higher | Time-based SQL injection checks. |
 | `A5` | Active (intrusive) | `intrusive` or `deep` only | HTTP request smuggling timing and client-side desync probes. |
-| `S2`, `S3` | Second-order/extension | `medium` or higher | Stored XSS revisit and extension-stage behavior. |
+| `S2`, `S3` | Second-order/extension | `medium` or higher | `S2` holds the stored XSS revisit. `S3` has no built-in checks; only custom declarative checks or Nuclei templates can target it. |
 
 For the complete list of checks and rule IDs, see the
 [Detection Catalog](03-detection-catalog.md).
@@ -182,7 +192,6 @@ preset. Any setting not mentioned uses the default behavior documented in the
 - **Phases:** All ten phases, including `A5`.
 - **OAST:** Enabled.
 - **Insertion points:** Nested derivation and location swapping enabled.
-- **Execution:** Thorough profile with minimize-false-negatives emphasis.
 - **Behavior:** Runs the full active ladder including framing integrity timing
   and client-side desync checks.
 - **Recommended for:** Explicitly authorized controlled environments only.
@@ -196,8 +205,8 @@ preset. Any setting not mentioned uses the default behavior documented in the
 - **Phases:** `P1`, `P2`, `S1`, `A1`, `A2`.
 - **OAST:** Disabled.
 - **Insertion points:** Default flat derivation.
-- **Execution:** Fast profile with minimize-false-positives emphasis, rate cap
-  `50` requests/second, crawl depth `2`, and page limit `25`.
+- **Execution:** Rate cap `50` requests/second, crawl depth `2`, and page
+  limit `25`.
 - **Behavior:** Bounded, faster light scan tuned for pipelines. Use with
   `--fail-on` and artifact upload steps.
 - **Recommended for:** Pull-request gates, recurring baseline checks, and fast
@@ -211,8 +220,7 @@ preset. Any setting not mentioned uses the default behavior documented in the
 - **OAST:** Enabled.
 - **Insertion points:** Nested derivation enabled at depth `3`; location
   swapping enabled.
-- **Execution:** Thorough profile with minimize-false-negatives emphasis, crawl
-  depth `10`, and page limit `500`.
+- **Execution:** Crawl depth `10` and page limit `500`.
 - **Behavior:** Full active ladder with larger crawl limits and deeper nested
   input exploration.
 - **Recommended for:** Thorough scheduled assessments against large or complex
@@ -432,12 +440,15 @@ For a single invocation:
   but high-traffic or fragile applications benefit from lower
   `max_requests_per_second` and `per_host_concurrency` values.
 - **Validate before automating.** Run `vane phases <preset>` in a local shell or
-  CI step to catch TOML and value errors before scanning.
+  CI step to catch TOML syntax and type errors before scanning, and check the
+  printed `selection:` and `oast:` lines, since unknown keys are ignored.
 - **Use OAST deliberately.** Enabling OAST requires reachable callback
   networking. For remote targets, configure `advertised_host` and listener binds
   and verify callback reachability.
 - **Keep target URLs consistent for delta history.** Store-backed delta scans
-  match exact target strings; standardize the start URL used in each environment.
+  match the normalized target URL. Host case and a missing root slash are
+  normalized, but any difference in scheme, host, path, or query starts a
+  separate history; standardize the start URL used in each environment.
 - **Document preset intent.** Add a short header comment in each custom preset
   describing its tier, target environment, rate limits, and last review date.
 
@@ -477,9 +488,11 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 - **Fine-grained rule selection is reserved:** The current release selects
   checks by preset phases and rule metadata; per-rule include/exclude lists are
   not available through preset selection in this preview.
-- **Profile labels vs. explicit limits:** Fields such as execution speed and
-  accuracy labels describe profile intent; operational behavior is controlled by
-  the explicit execution limits documented in the configuration reference.
+- **Labels with no effect:** `execution.speed`, `execution.accuracy`,
+  `execution.skip_ineffective_checks`, and `selection.selected_issues` are
+  parsed but currently have no effect on scanning. Built-in presets differ only
+  in phases, OAST, crawl and rate limits, and nested-input and location-swapping
+  settings.
 - **Preset availability differs by interface:** CLI, MCP, scan, fuzz, and phases
   use the same resolution rules, but not every tool exposes every configuration
   section as a command-line flag; use TOML presets for full control.

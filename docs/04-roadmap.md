@@ -109,7 +109,7 @@ scope.
 | Theme | Planned focus | Status |
 |---|---|---|
 | **Validation and benchmarking** | Vulnerable-lab test environments, reproducible scoring, coverage matrices, calibration review, and regression gates. | Planned / in progress |
-| **Platform and release hardening** | Additional prebuilt platforms (including Linux ARM64, macOS, and Windows), checksums, software bill of materials, build provenance, and container usage guidance. | Planned |
+| **Platform and release hardening** | Additional prebuilt platforms (including Linux ARM64, macOS, and Windows), software bill of materials, build provenance, and container usage guidance. | Planned |
 | **API and application modeling** | Additional API description formats and request collections, such as Postman collections, HAR files, WSDL/SOAP, and GraphQL schemas. | Evaluating |
 | **Modern application discovery** | Static JavaScript endpoint extraction, deeper API discovery from script bundles, and controlled browser-based rendering research. | Evaluating |
 | **Access-control testing** | Broader authorization-differential testing for BOLA/IDOR and related access-control classes. | Evaluating |
