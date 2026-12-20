@@ -1,223 +1,376 @@
-# HTTP Smuggling & Client-Side Desync
+# HTTP Smuggling and Client-Side Desync Testing
 
-This guide documents the A5 framing-integrity checks — `smuggling.clte`,
-`smuggling.tecl`, and `desync.client` — plus the raw-probe socket primitive
-they require and Host-scope execution in the runner.
+HTTP request smuggling and client-side desync vulnerabilities arise when
+front-end and back-end HTTP components interpret message boundaries differently.
+An intermediary may forward excess bytes as the start of another request, or a
+connection may remain desynchronized after a specially crafted request.
 
-> **Intrusive warning:** these probes send deliberately conflicting
-> `Content-Length` / `Transfer-Encoding` framing and response-early bodies. They
-> run only at the intrusive tier (A5) and should only be used against systems
-> you are authorized to test. They are detection probes: they report parser
-> disagreement and never attempt to poison a shared connection or smuggle a
-> second user's request.
+Vane includes intrusive framing integrity checks for these classes:
 
-## 1. Raw probe primitive
+- HTTP request smuggling timing behavior for **CL.TE** framing.
+- HTTP request smuggling timing behavior for **TE.CL** framing.
+- **Client-side desync** behavior based on early responses to a crafted POST
+  request.
 
-Audit checks normally speak through `AuditHttp::send(Request)`, where hyper
-owns all framing. Smuggling checks must control every request byte, so Vane
-provides a scoped raw probe method on the same contract:
+This guide explains how to enable these checks safely, how to interpret their
+findings, and how to follow up manually.
 
-```rust
-pub struct RawProbeOutcome {
-    pub statuses: Vec<u16>,                 // complete HTTP responses in order
-    pub raw: Vec<u8>,                       // exact bytes received (evidence)
-    pub first_byte_elapsed: Option<Duration>,
-    pub elapsed: Duration,
-    pub timed_out: bool,                    // deadline hit before any complete response
-}
+> **Warning — intrusive testing only:** These checks send deliberately
+> ambiguous or malformed HTTP framing and are enabled only by `intrusive` and
+> `deep` profiles (or custom profiles that set `intrusive_active = true`). They
+> can trigger WAF/IPS alerts, distort load-balancer state, or disrupt shared
+> infrastructure if misused. Run them only against systems you are explicitly
+> authorized to test, preferably in a controlled staging environment with a
+> defined testing window.
 
-pub trait AuditHttp: Send + Sync {
-    fn send_raw<'a>(
-        &'a self,
-        url: Url,
-        payload: Vec<u8>,
-        timeout: Duration,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<RawProbeOutcome>> + Send + 'a>> {
-        // default: reject raw probes (in-memory test doubles need no boilerplate)
-    }
-}
-```
+---
 
-`vane-http` implements this on `HttpStack::send_raw`:
+## What Vane tests
 
-- Plain HTTP/1.1 on the wire; for `https://` URLs `send_raw` wraps the TCP
-  stream in `tokio-rustls` using the stack's `TlsConfig` (Mozilla/custom CA
-  roots, mTLS client certs, version bounds, or insecure mode). Other schemes
-  are rejected. Raw HTTPS probes pay a fresh handshake before sending.
-- Acquires the same global rate-limit interval and per-host concurrency slot as
-  normal sends via `politeness_wait` / `release_host`; the slot is always
-  released, including on errors. Raw probes are not recorded in the hyper
-  traffic log and do not apply session cookies (framing probes are host-level,
-  not authenticated work).
-- Connects to `host:port` with `timeout`, writes the raw payload with the same
-  bound, then reads responses with a 64 KiB safety cap.
-- Parses complete HTTP/1.x responses incrementally (`Content-Length`, chunked
-  bodies including trailers, no-body 1xx/204/304, close-delimited fallback) so
-  it can record multiple responses from one connection. After the first
-  complete response it waits up to 100 ms of idle grace to capture any
-  smuggled/pipelined follow-up response, then stops.
-- `timed_out` is true only when the read deadline expired before **any**
-  complete response was parsed; a peer EOF with no bytes is not a timeout.
+All three framing checks run under phase **`A5`** at **Host scope**: Vane runs
+one probe set per discovered scheme, host, and port instead of repeating probes
+for every crawled page.
 
-`StackAuditHttp` delegates `send_raw` to the underlying stack, so checks still
-never open sockets themselves.
+| Finding | Rule ID | Phase | Confidence | What the check evaluates |
+|---|---:|---|---|---|
+| **HTTP request smuggling (CL.TE)** | `9000200` | `A5` | `firm` | Whether a request with conflicting `Content-Length` and chunked framing causes parser disagreement consistent with CL.TE, indicated by a stalled probe while a well-formed control request to the same target succeeds. |
+| **HTTP request smuggling (TE.CL)** | `9000201` | `A5` | `firm` | Whether conflicting chunked framing produces timing behavior consistent with TE.CL parser disagreement, compared against a successful control request. |
+| **Client-side desync** | `9000202` | `A5` | `firm` | Whether a crafted POST body is interpreted as an additional request on the same connection, producing more than one final HTTP response. |
 
-## 2. Host-scope execution
+### Detection approach at a high level
 
-For each page with an observed response, the runner builds a
-`scheme://host:port` authority key and runs all selected Host-scope checks once
-on the first page seen for that authority (`ActiveCheckContext` receives
-`insertion_point: None` and an empty `insertion_points` slice). Coverage
-accounting (`per_phase` checks-run / findings-raised) applies as usual.
+- **Timing checks (CL.TE and TE.CL):** Vane sends a probe with conflicting
+  framing headers and measures whether the connection stalls without a complete
+  response. To reduce false positives from unreachable or slow targets, a
+  finding is reported only when a normal, well-formed control POST to the same
+  target completes successfully within the same timeout window.
+- **Client-side desync:** Vane sends a POST whose body is structured to look
+  like a following request. If the server consumes the body correctly, one
+  response is returned. If the server answers early and leaves the body in the
+  connection for a back-end parser, two final responses are observed and the
+  check reports a desync finding.
 
-This keeps A5 framing probes to **one probe set per host**, no matter how many
-pages the crawl discovers. The e2e fixture crawls two pages and asserts exactly
-three malformed probes (one per A5 check) ran on the host.
+Vane's framing checks are **detection probes**. They identify parser
+disagreement and do not attempt to smuggle a second user's request, poison a
+shared connection, or exploit the condition.
 
-## 3. Checks
+---
 
-All three checks are `Phase::A5`, `CheckScope::Host`, default
-`uses_oast() == false`, and report `Confidence::Firm` findings with
-`parameter: None` and raw evidence exchanges.
+## Availability and enabling
 
-| Check | `id()` | Issue def | Detection |
-|---|---|---|---|
-| CL.TE | `smuggling.clte` | `9000200` | timing probe + control |
-| TE.CL | `smuggling.tecl` | `9000201` | timing probe + control |
-| client-side desync | `desync.client` | `9000202` | two complete responses to one POST |
+### Built-in presets
 
-### Timing probes (`smuggling.clte`, `smuggling.tecl`)
+| Preset | `A5` framing checks |
+|---|:---:|
+| `passive` | No |
+| `light` | No |
+| `ci` | No |
+| `medium` | No |
+| `intrusive` | Yes |
+| `deep` | Yes |
 
-The probe timeout is derived from the crawled page's response latency:
-`clamp(baseline * 4, 1s, 5s)` (2 s when no baseline is recorded).
-
-**CL.TE** sends a POST to the first observed page's path (`origin-form` target +
-`Host` authority) with:
-
-```
-Content-Length: 4
-Transfer-Encoding: chunked
-Connection: keep-alive
-
-1\r\nA\r\n0\r\n\r\n
-```
-
-A front-end that frames by `Content-Length` forwards 4 bytes and a back-end
-that frames by chunked encoding waits for more body, so the request wedges. A
-normal single parser receives all 11 body bytes, finishes the chunked message
-(or reads the declared 4 bytes), and responds promptly.
-
-**TE.CL** uses `Content-Length: 6`, the same chunked header, and body
-`0\r\n\r\nG`: a chunked front-end considers the request complete at the
-terminal chunk while a `Content-Length: 6` back-end expects another byte,
-leaving the chain waiting.
-
-A timing probe is only reported when:
-
-1. `send_raw` returns `timed_out && statuses.is_empty()` (no complete response
-   before the deadline), **and**
-2. a well-formed control request to the same URL —
-   `POST <origin> HTTP/1.1` with `Content-Length: 0` and `Connection: close` —
-   completes with a status inside the same timeout.
-
-The second condition rejects unreachable/slow targets or generic stalls. The
-finding detail records the control status and timings, and evidence contains
-the base exchange, the stalled raw probe (no response), and the successful
-control exchange.
-
-### Client-side desync (`desync.client`)
-
-Sends a single POST whose `Content-Length` body is itself a complete request:
-
-```
-POST <origin> HTTP/1.1
-Host: <authority>
-Content-Type: application/x-www-form-urlencoded
-Content-Length: <len(embedded)>
-Connection: keep-alive
-
-GET /vane-desync-probe HTTP/1.1
-Host: <authority>
-Connection: close
-
-```
-
-A conforming server consumes the body per `Content-Length` and returns one
-response. A server that answers early and leaves the body on the persistent
-connection parses the body as a second request and returns two complete
-responses. `send_raw` captures both in one read sequence; the check filters out
-1xx informational statuses and reports `Firm` when at least two final responses
-were observed. Detail includes the status list; evidence contains the base
-exchange plus the raw probe exchange with the combined response bytes.
-
-The Host-scope raw probe path is built from the first crawled page URL by
-`origin_form` (path + query) and `authority` (`host[:port]`).
-
-## 4. Issue definitions
-
-`issue-defs/smuggling.toml` adds three definitions (embedded via
-`TomlCatalog`):
-
-| ID | Slug | Name | Severity | CWE | Phase |
-|---|---|---|---|---|---|
-| `9000200` | `http-request-smuggling-clte` | HTTP request smuggling (CL.TE) | high | CWE-444 | A5 |
-| `9000201` | `http-request-smuggling-tecl` | HTTP request smuggling (TE.CL) | high | CWE-444 | A5 |
-| `9000202` | `client-side-desync` | Client-side desync | high | CWE-444 | A5 |
-
-The catalog now ships 55 definitions (`issue-defs/{headers,cookies,creds,cors,
-active,oast,smuggling}.toml`): 54 referenced by built-in checks and 1 generic
-`dsl.generated`.
-
-## 5. Gating and configuration
-
-- `Phase::A5` is enabled only by `intrusive_active` (`intrusive`/`deep`
-  presets, or a custom preset with that flag). Light and medium scans send no
-  raw probes.
-- No config or preset schema changes are needed; the timeout is automatically
-  scaled from the crawled response latency. Raw probes still respect the
-  preset's global rate limit and per-host slots.
-- OAST is not used; findings are synchronous with raw evidence.
-
-## 6. CLI, demo, and verification
+Verify the enabled phases for a selected profile:
 
 ```sh
-vane scan $TARGET --preset examples/smuggling-demo/preset.toml --out /tmp/smuggling
+vane phases intrusive
+vane phases deep
 ```
 
-`examples/smuggling-demo/` runs a raw TCP Python target that stalls CL.TE and
-TE.CL probes and emits two responses for the desync probe. The intrusive scan
-reports three high findings: CL.TE (`9000200`), TE.CL (`9000201`), and
-Client-side desync (`9000202`), each `Firm` with raw evidence (timing findings
-also include their successful control). The scan takes a couple of seconds
-because each stalled timing probe waits out its timeout. A light/medium scan
-reports none of these.
+Both profiles list `A5` in the output. `light`, `medium`, and `ci` do not.
 
-- `vane-http` unit tests: raw response parser framing cases (Content-Length,
-  chunked, incomplete, multiple responses) and `send_raw` over a live socket
-  capturing two responses then timing out against a stalled peer.
-- `vane-checks` unit tests: check metadata (ids, A5, Host scope, issue ids,
-  no OAST), raw request builders (CL/TE headers, body lengths, embedded desync
-  request, control), timeout scaling bounds, origin/authority helpers.
-- `crates/vane-audit/tests/e2e_smuggling.rs`: vulnerable raw fixture reports
-  all three findings once for a two-page host; light tier sends zero probes;
-  an intrusive scan of a healthy fixture sends three probes and produces zero
-  findings.
-- Live demo: `examples/smuggling-demo/`.
+### Custom preset for proactive scanning
 
-## 7. Limitations
+If you want `A5` checks with conservative pacing, create a custom TOML profile:
 
-- Timing detection is heuristic: a WAF/tarpit that silently drops malformed
-  framing can stall probes even when no back-end desync exists. The successful
-  control request reduces false positives but does not eliminate them; findings
-  are `Firm`, not `Certain`.
-- Probes only target the first observed page's path per host and do not test
-  every endpoint or HTTP method; a host with path-specific desync may require
-  manual follow-up with `vane send`/`vane fuzz`.
-- The raw primitive is HTTP/1.1 only (the shared hyper stack supports HTTP/2,
-  but raw framing probes bypass it), bypasses match/replace rewrite rules so
-  payload bytes stay exact, does not send session cookies, and is not part of
-  the hyper traffic log. HTTPS probes are supported through a TLS-wrapped raw
-  stream using the stack's TLS configuration.
-- No exploitation mode (no cross-user smuggling confirmation); detection stops
-  at observing parser disagreement/desync responses.
-- Expanded documentation and independent validation remain future work.
+```toml
+# framing-integrity.toml
+[selection]
+passive = true
+light_active = true
+medium_active = true
+intrusive_active = true
+
+[execution]
+parallelism = 2
+max_requests_per_second = 5.0
+per_host_concurrency = 2
+request_timeout = { secs = 20, nanos = 0 }
+crawl_max_depth = 3
+crawl_max_pages = 50
+crawl_time_limit = { secs = 300, nanos = 0 }
+
+[oast]
+enabled = false
+```
+
+Validate the profile:
+
+```sh
+vane phases ./framing-integrity.toml
+```
+
+Run it against an authorized target:
+
+```sh
+vane scan https://staging.example.test/ \
+  --preset ./framing-integrity.toml \
+  --out reports/framing-integrity
+```
+
+> **Important:** `A5` checks are also enabled by the `intrusive` and `deep`
+> presets and disabled in the `light` default. Confirm preset selection before
+> every scan against a new environment.
+
+---
+
+## Quick start with the local demo
+
+The repository includes a local raw TCP target and preset that emulate CL.TE,
+TE.CL, and client-side desync behaviors. The target is isolated and safe for
+demonstration.
+
+From the repository root:
+
+```sh
+# Terminal 1: start the local demo target
+python3 examples/smuggling-demo/target.py 18096
+
+# Terminal 2: run the intrusive scan
+vane scan http://127.0.0.1:18096/ \
+  --preset examples/smuggling-demo/preset.toml \
+  --out /tmp/smuggling-report
+```
+
+Expected results:
+
+- Three high-severity findings:
+  - **HTTP request smuggling (CL.TE)** (`9000200`)
+  - **HTTP request smuggling (TE.CL)** (`9000201`)
+  - **Client-side desync** (`9000202`)
+- Each finding reports `firm` confidence with raw probe evidence.
+- The timing findings include the successful control request exchange.
+- The scan takes a few seconds longer than a light scan because the stalled
+  timing probes wait out their configured timeout.
+- A `light` or `medium` scan of the same target runs no `A5` probes and reports
+  none of these findings.
+
+---
+
+## How framing checks interact with transport settings
+
+### HTTP/1.1 framing only
+
+The framing checks operate over HTTP/1.1 semantics. HTTP/2 framing
+desynchronization is not tested by these checks.
+
+### HTTPS targets
+
+Raw framing probes support HTTPS targets. They establish a TLS connection using
+the active TLS configuration—meaning custom CA files, client certificates, TLS
+version bounds, and lab-only insecure mode apply to framing probes as well.
+
+> **Note:** Each HTTPS framing probe performs a fresh TLS handshake before
+> sending the raw request. Timing interpretation accounts for the probe timeout
+> window, but high-latency networks and TLS handshakes should be considered when
+> reviewing timing findings.
+
+### Proxy routing
+
+When a proxy is configured, raw framing probes are routed through the proxy:
+
+- Plain HTTP and HTTPS framing probes open an HTTP/1.1 `CONNECT` tunnel through
+  the proxy and send their exact HTTP/1.1 bytes inside the tunnel.
+- The destination traffic inside an HTTPS tunnel uses TLS according to the
+  configured TLS settings.
+- Proxy errors such as authentication failures or tunnel failures surface as
+  probe errors and may prevent framing findings.
+
+### Session cookies, rewrite rules, and logging
+
+Framing probes are designed to preserve exact request bytes and therefore have
+important operating differences from normal scan traffic:
+
+- They **do not send session cookies** from the configured session jar; they are
+  host-level framing probes, not authenticated page requests.
+- They **bypass request/response rewrite rules** so malformed framing bytes are
+  not normalized or altered by user rules.
+- They run through the same rate-limit and per-host politeness controls as other
+  scan traffic, but they are **not recorded in the normal traffic log**. Their
+  raw evidence is captured directly on the resulting finding when reported.
+- They target the first observed page path for the host's scheme/authority.
+  They do not attempt every discovered endpoint, HTTP method, or form action.
+
+---
+
+## Interpreting findings
+
+### Confidence and severity
+
+All three framing findings are rated **`high`** severity and **`firm`**
+confidence.
+
+- **Timing-based findings (CL.TE/TE.CL):** A stalled ambiguous probe combined
+  with a successful control request is strong evidence of framing disagreement,
+  but timing behavior can also be influenced by WAFs, reverse proxies, tarpits,
+  or rate-limiting layers. Findings are intentionally not marked as `certain`.
+- **Client-side desync:** Observing more than one final non-informational
+  response to a single POST is concrete parser disagreement evidence. Confirm the
+  response sequence in the evidence before determining impact.
+
+### Reviewing evidence
+
+Open the HTML report and inspect each framing finding's evidence exchanges:
+
+- **Base exchange:** The crawled page request/response used as the host baseline.
+- **Raw probe exchange:** The exact probe bytes sent and the raw response bytes
+  observed. For timing checks, the probe exchange may show a timeout with no
+  complete response. For desync, the combined response bytes show both final
+  responses.
+- **Control exchange:** For timing findings, the well-formed control request
+  and its successful status help distinguish real parser desync behavior from a
+  target that simply hangs on all malformed traffic.
+
+The JSON report records the finding metadata and evidence counts; full raw
+evidence bytes are available in the HTML report and stored run archives when a
+store is used.
+
+### Determining impact
+
+A confirmed framing issue does not automatically mean a specific attack path is
+possible. Consider:
+
+- Whether the application is reachable through the same front-end/back-end
+  chain from untrusted clients.
+- Whether connections are reused across users or requests in a way that could
+  expose another user's request or response.
+- Whether the vulnerable path requires authentication, special headers, or a
+  specific backend routing rule.
+- Whether compensating controls such as request normalization, connection
+  isolation, or HTTP/2 end-to-end deployment exist.
+
+---
+
+## Manual follow-up and remediation guidance
+
+After an `A5` finding:
+
+1. **Reproduce in a controlled window.** Use an isolated staging instance or
+   approved test environment. Avoid sending malformed traffic repeatedly against
+   shared production systems.
+2. **Inspect the raw evidence.** Compare the probe bytes and timing/control
+   results with the report.
+3. **Test targeted paths if needed.** Because automatic framing probes run once
+   per host against the first observed page path, a host may have
+   path-specific behavior. Use `vane send` with carefully prepared raw HTTP/1.1
+   requests or coordinated manual testing tools in an authorized environment.
+4. **Validate with infrastructure owners.** Review front-end proxy, load
+   balancer, CDN, and backend server configurations for conflicting framing
+   handling.
+5. **Remediate at the architecture level:**
+   - Reject requests that contain both `Transfer-Encoding` and
+     `Content-Length`, or normalize framing consistently at the edge.
+   - Deploy consistent HTTP parsing and patched server/proxy versions across the
+     chain.
+   - Prefer HTTP/2 or end-to-end encrypted, authenticated connections between
+     tiers where supported.
+   - Disable backend connection reuse after malformed or ambiguous requests.
+   - Ensure WAF/rate-limit layers do not mask or produce misleading timing
+     behavior.
+
+### Using `vane send` for controlled follow-up
+
+You can replay a specific raw request file through Vane's transport stack:
+
+```sh
+vane send follow-up-request.txt \
+  --url https://staging.example.test/ \
+  --ca-file ./internal-ca.pem
+```
+
+`vane send` prints status, headers, and a response body preview. For timing or
+connection-level behavior, use a local network capture or dedicated manual
+testing process alongside the request so you can observe connection reuse and
+response ordering accurately.
+
+---
+
+## Best practices for framing tests
+
+- **Obtain explicit authorization.** Framing checks send malformed HTTP; ensure
+  the rules of engagement permit them and identify the target owners and
+  escalation contacts.
+- **Use isolated environments.** Prefer staging or dedicated lab systems that
+  mirror the production proxy/backend topology without risking customer traffic.
+- **Keep probes conservative.** Lower `max_requests_per_second` and
+  `per_host_concurrency` in custom profiles when running `A5` checks.
+- **Avoid concurrent scans against the same target.** Concurrent traffic can make
+  timing interpretation noisier and complicate control comparisons.
+- **Review control results.** If the control request fails or times out, Vane
+  should not report a timing finding; verify target health before rerunning.
+- **Account for intermediary behavior.** WAFs, tarpits, rate limits, and load
+  balancers can stall malformed requests independently of backend desync.
+- **Document evidence and limitations.** Report framing findings as parser
+  disagreement evidence requiring validation, not as proof of a completed
+  cross-user attack.
+- **Clean up test state.** If a test connection becomes wedged or triggers
+  alerts, stop the scan, notify target owners, and allow connection pools to
+  drain or reset according to agreed procedures.
+
+---
+
+## Troubleshooting framing checks
+
+| Symptom | Likely cause | Resolution |
+|---|---|---|
+| No framing findings on a known vulnerable target | Selected profile does not enable `intrusive_active` (`A5`); scan hit a different host/port path; target requires authentication and probes are unauthenticated; or initial page failed to load so no host baseline exists. | Use `intrusive`/`deep` or a custom profile with `intrusive_active = true`. Confirm with `vane phases <preset>` and check scan progress for discovered pages. Test with the local `examples/smuggling-demo/` target to confirm setup. |
+| `light` or `medium` scans produce no A5 findings | Expected: `A5` is disabled unless intrusive active is enabled. | Promote only the intended target workflow to an authorized intrusive profile. |
+| Scan takes several seconds longer | Timing probes wait out their timeout window against stalled peers; this is expected. | Allow time for the probe timeout; adjust target load or job timeout rather than aborting early. |
+| No timing finding, but target seems slow or hangs on malformed probes | Control request may also have failed, causing the finding not to be reported; target might be unreachable or generally unresponsive to malformed requests. | Confirm target health and that the base page responds within `request_timeout`. Review control behavior manually in a controlled environment. |
+| Timing findings appear inconsistent across runs | Load balancing across multiple backends, WAF/tarpit behavior, network latency, concurrent traffic, or shifting rate limits. | Repeat in a controlled window with low concurrency, capture evidence, and validate with infrastructure owners. |
+| WAF/IPS alerts or target errors appear during scan | Intrusive malformed framing triggered protective controls. | Stop scanning, notify target owners, and review authorization/protective controls before any further testing. |
+| HTTPS framing findings differ from plain HTTP | TLS handshakes add latency; target/proxy topology might differ between ports; certificate verification may fail. | Confirm TLS options (`--ca-file`, `--client-cert`, `--client-key`, `--tls-min`, etc.). Remember fresh TLS handshake latency is part of each HTTPS raw probe. |
+| Framing probes fail with proxy errors | Proxy authentication, CONNECT refusal, tunnel timeout, or proxy blocking malformed traffic. | Verify `--proxy`/`--no-proxy` and proxy logs. Proxy failures surface as transport errors rather than framing findings. |
+| Rewrite rules do not appear in framing evidence | Raw framing probes deliberately bypass rewrite rules to preserve exact bytes. | Expected behavior. Test rewrite behavior with normal scan traffic or `vane send`. |
+| Session cookies are absent from framing probes | Framing probes are host-level and do not apply configured session cookies. | Expected behavior. If a host-level framing condition requires authentication, discuss a manual authenticated follow-up with target owners. |
+| Desync finding reports only one response or unexpected statuses | Target may not exhibit early response/desync behavior, or an intermediary closes/normalizes the connection. | Review raw response bytes in evidence; confirm no intermediary is swallowing duplicate responses. Manual validation may be required. |
+| `vane send` behaves differently from framing evidence | `vane send` uses normal framing rules and redirect/rewrite behavior; framing probes are raw HTTP/1.1 with exact bytes. | Use consistent raw request files and transport options; for connection-level timing, pair with packet/connection observation in a controlled lab. |
+
+For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
+
+---
+
+## Current framing-check limitations
+
+- **Timing heuristics:** CL.TE and TE.CL detection relies on timing behavior
+  compared against a control. WAFs, tarpits, or rate-limiting infrastructure can
+  produce false positives or false negatives. Findings are reported as `firm`,
+  not `certain`.
+- **Single probe location per host:** Probes target the first observed page
+  path for each host authority; path-specific or method-specific smuggling
+  behavior may require manual follow-up.
+- **HTTP/1.1 only:** Raw framing checks use HTTP/1.1 semantics and do not test
+  HTTP/2 desynchronization.
+- **No exploitation mode:** Vane does not attempt cross-user request smuggling,
+  cache poisoning, connection poisoning, or payload execution. It reports parser
+  disagreement and desync responses only.
+- **Transport differences:** Raw probes bypass rewrite rules, do not carry
+  session cookies, are not included in the normal traffic log, and perform a
+  fresh TLS handshake for HTTPS targets.
+- **No per-path configuration:** Probe targets and timeout behavior are not
+  customized per endpoint through preset keys; use manual follow-up tooling for
+  specialized paths.
+- **Intrusive availability only:** These checks are intentionally excluded from
+  default and light/medium profiles to reduce accidental impact and false
+  positives.
+
+---
+
+## Related documentation
+
+- [Detection Catalog](03-detection-catalog.md)
+- [Check Coverage and Tuning Guide](16-check-corpus.md)
+- [HTTPS and TLS Configuration](18-https.md)
+- [HTTP/2 and h2c Guide](19-http2.md)
+- [HTTP Proxy Guide](20-proxy.md)
+- [Presets and Configuration Profiles](12-presets.md)
+- [Troubleshooting Guide](23-troubleshooting.md)

@@ -1,161 +1,357 @@
-# Persistence, Resume & Delta Scans
+# Persistence, Resume, and Delta Scans Guide
 
-`vane-store` is an embedded SQLite database (via `rusqlite`, bundled SQLite)
-that records scan runs, their findings and evidence, and computes deltas
-between runs of the same target. It also provides a content-addressed blob
-store, per-run checkpoints, and archived crawl pages used for resuming an
-interrupted scan.
+Vane supports an optional local SQLite database for teams and pipelines that
+need run history beyond a single set of report files. Using `--store <path>`
+enables three related workflows:
 
+- **Run records:** retain completed scan metadata, consolidated findings,
+  request/response evidence, and archived crawl pages.
+- **Delta scans:** compare the current scan with the previous completed run for
+  the same target and classify findings as new, persisting, or resolved.
+- **Checkpointed resume:** continue an interrupted scan without repeating crawl
+  and passive stages that already finished.
+
+This guide explains how to configure and operate these workflows, how delta and
+resume decisions are made, and how to troubleshoot common store issues.
+
+> **Data sensitivity:** A store database contains findings, request/response
+> evidence, and archived crawl pages that may include cookies, tokens, personal
+> data, or internal response content. Treat the database as sensitive assessment
+> data, restrict access, and apply your organization's retention and handling
+> policies.
+
+---
+
+## Quick start
+
+### Record a run and compare deltas
+
+Run a scan with `--store` pointing to a local database file:
+
+```sh
+vane scan https://staging.example.test/ \
+  --preset medium \
+  --store /path/to/vane-store.db \
+  --out reports/staging-run1
 ```
-vane scan ... --store vane.db
-        │
-        ▼
-record_scan(target, pages, findings)
-        ├─ previous = latest finished run for target
-        ├─ insert run → save findings (fingerprint key)
-        ├─ save evidence exchanges as SHA-256 blobs
-        ├─ finish run (timestamps, page/finding counts)
-        └─ delta = new / persisting / resolved
+
+On the first completed scan for a target, the CLI output includes a store
+summary and a first-run delta message:
+
+```text
+store: run #1 in /path/to/vane-store.db (12 findings)
+delta: first recorded run for this target
+reports: reports/staging-run1.html, reports/staging-run1.json, reports/staging-run1.sarif
 ```
 
-## 1. Schema (`crates/vane-store/src/lib.rs`)
+After changing or retesting the application, run the same target URL into the
+same store:
 
-| Table | Purpose |
+```sh
+vane scan https://staging.example.test/ \
+  --preset medium \
+  --store /path/to/vane-store.db \
+  --out reports/staging-run2
+```
+
+The second completed run includes a delta against the previous completed run:
+
+```text
+store: run #2 in /path/to/vane-store.db (11 findings)
+delta vs run #1: 1 new, 10 persisting, 2 resolved
+  [new] [high] Cross-site scripting (reflected) — https://staging.example.test/search?q=hello
+  [resolved] [low] Backup file / source code disclosure — https://staging.example.test/app.js
+reports: reports/staging-run2.html, reports/staging-run2.json, reports/staging-run2.sarif
+```
+
+The report files always describe the current run's full finding set. The delta
+summary compares the current findings against the previous completed run for
+the same target.
+
+### Resume an interrupted scan
+
+Start a store-backed scan and interrupt it with `Ctrl-C` if it needs to stop
+before completion:
+
+```sh
+vane scan https://staging.example.test/ \
+  --preset medium \
+  --store /path/to/vane-store.db \
+  --out reports/staging-resume
+```
+
+When a store-backed scan is cancelled, Vane leaves the run unfinished and
+prints an error naming the unfinished run:
+
+```text
+· interrupt received; leaving the run unfinished
+scan cancelled: run #1 left unfinished for https://staging.example.test/; re-run with --resume to continue
+```
+
+Re-run the same target with the same store path and add `--resume`:
+
+```sh
+vane scan https://staging.example.test/ \
+  --preset medium \
+  --store /path/to/vane-store.db \
+  --resume \
+  --out reports/staging-resumed
+```
+
+Progress output shows the continuation and any skipped stages, for example:
+
+```text
+resume: continuing unfinished run #1 for https://staging.example.test/
+resume: rehydrated 12 page(s) from run #1; crawl skipped
+resume: loaded 10 finding(s) from completed passive stage; passive skipped
+store: run #1 in /path/to/vane-store.db (12 findings) [resumed]
+```
+
+> **Note:** If `--resume` is provided but no unfinished run exists for the target
+> (or the previous unfinished run is older than a newer completed run for that
+> target), Vane starts a fresh run for that target. `--resume` requires
+> `--store`; using it without a store path fails before network work begins.
+
+---
+
+## What the store retains
+
+With `--store`, Vane records the following information in the local SQLite
+database:
+
+| Data | Purpose |
 |---|---|
-| `meta(key, value)` | schema version (`schema_version = 2`) |
-| `runs(id, target, started_at, finished_at, pages, findings_count)` | one row per scan; `finished_at IS NULL` means unfinished |
-| `findings(run_id, fingerprint, issue_def_id, name, severity, confidence, url, parameter, detail, remediation, cwe_json, oast_json)` | consolidated findings, PK `(run_id, fingerprint)` |
-| `finding_evidence(run_id, fingerprint, seq, request_blob, response_blob)` | evidence exchanges referencing blob hashes |
-| `crawl_pages(run_id, seq, url, depth, request_blob, response_blob)` | archived crawl pages for resume |
-| `blobs(hash, size, data)` | content-addressed store, `hash` = SHA-256 hex |
-| `checkpoints(run_id, key, value, updated_at)` | resumable progress values, PK `(run_id, key)` |
+| **Run metadata** | Run identifier, target URL, start and finish timestamps, page count, finding count, and whether the run is unfinished. |
+| **Consolidated findings** | Finding metadata such as rule ID, name, severity, confidence, URL, parameter, detail, remediation, CWE entries, and OAST summary. |
+| **Evidence exchanges** | Request and response bytes associated with findings, retained for report reconstruction and history. |
+| **Archived crawl pages** | Request/response archives for pages fetched during discovery, used to resume without re-crawling when crawl completed. |
+| **Phase checkpoints** | Completion markers for crawl and passive stages so resume knows which phases can be skipped. |
+| **Content-addressed blobs** | Deduplicated storage for archived evidence and page content. |
 
-The fingerprint key is the JSON form of `Finding::fingerprint()`
-(`issue_def_id`, `url`, `parameter`) — unambiguous even when parameters
-contain separators. It matches the in-memory consolidation key. Opening a
-store created by schema v1 migrates it in place (adds `oast_json`, creates
-`crawl_pages`) and updates the version stamp.
+The store is embedded: no separate database server or account is required.
+Vane creates the SQLite database file at the path supplied to `--store` when
+the store does not already exist.
 
-## 2. Store API
+> **Important:** Only store-backed scans write to the database. Scans run
+> without `--store` remain in memory and do not create or modify a database file.
 
-```rust
-let store = vane_store::Store::open("vane.db")?;        // or open_in_memory()
-let recorded = store.record_scan(&target, page_count, &findings)?;
+---
 
-recorded.run            // RunMeta { id, target, timestamps, pages, findings_count }
-recorded.delta.new      // fingerprint not present in previous finished run
-recorded.delta.persisting // fingerprint present in both runs
-recorded.delta.resolved // fingerprint in previous run, absent now
-recorded.delta.previous_run // Option<i64>
-```
+## Delta scans
 
-Lower-level calls for orchestrators and resume: `start_run`, `save_findings`,
-`finish_run`, `complete_run`, `run`, `latest_run` (finished runs only),
-`unfinished_run` (newest run for the target if still unfinished), `run_findings`,
-`load_findings` (reconstructs full `Finding`s with evidence + OAST from the
-blob store), `save_crawl_pages` / `crawl_pages`, `phase_done` /
-`mark_phase_done`, `evidence_blobs`, `schema_version`.
+### Delta semantics
 
-Blob store: `put_blob(&[u8]) -> sha256_hex` deduplicates identical content;
-`get_blob(hash) -> Option<Vec<u8>>`; `blob_count()`. Saving a finding stores
-its evidence request bytes and (when present) response bytes as blobs; saving
-crawl pages stores request/response bytes the same way.
+A delta compares the current completed run with the most recent **completed**
+run for the same target.
 
-Checkpoints: `set_checkpoint(run_id, key, value)` (upsert),
-`checkpoint(run_id, key)`, `checkpoints(run_id)` (ordered by key), plus phase
-helpers using keys `phase:crawl`, `phase:passive`, `phase:active` with value
-`done`.
+| Delta category | Meaning |
+|---|---|
+| **New** | Finding present in the current run and absent from the previous completed run. |
+| **Persisting** | Finding present in both the current run and the previous completed run. |
+| **Resolved** | Finding present in the previous completed run and absent from the current run. |
 
-## 3. Delta semantics
+Important details:
 
-- Deltas compare against the target's most recent **finished** run, matched
-  by exact target string (the seed URL as scanned).
-- Runs for different targets never diff against each other.
-- An unfinished run is ignored by `latest_run`; if a process dies mid-scan,
-  the next completed scan diffs against the last completed one.
-- `new` and `persisting` preserve the current run's consolidation order;
-  `resolved` preserves the previous run's order.
-- `persisting` carries the previous run's stored snapshot for the matching
-  fingerprint.
+- **Target matching is exact.** Deltas compare runs whose target string matches
+  exactly—the start URL as provided to `vane scan`. A trailing slash difference,
+  scheme change, hostname alias, or query-string difference creates a separate
+  target history.
+- **Only the latest completed run is used as the baseline.** Unfinished runs are
+  ignored for comparison. If a scan process dies mid-run, the next completed
+  scan compares against the last completed run, not the interrupted one.
+- **Runs for different targets never compare against each other**, even when
+  they share the same SQLite database file.
+- **Findings are matched using issue identity, URL, and parameter.** Duplicate
+  signals already consolidated into a single finding in each run are not counted
+  as separate delta entries.
+- **Ordering:** New and persisting findings follow the current run's
+  consolidated order; resolved findings follow the previous run's order.
+- **Reports vs. delta:** HTML, JSON, and SARIF reports contain the current run's
+  findings; the delta summary is printed to CLI output and is not embedded as a
+  separate section in the HTML/JSON/SARIF files.
 
-## 4. Resume (`run_resumable_scan`)
+### Example: release-over-release comparison
 
-`vane_audit::run_resumable_scan(target, config, store, resume, cancel, progress)`
-returns `ResumableScanOutput { scan, recorded, resumed }`.
-
-Resume flow and checkpoints:
-
-1. Run selection: on `resume = true`, `store.unfinished_run(target)` returns
-   the target's newest run only if it is unfinished (a newer finished run
-   makes an older interrupted run stale and unresumable). Otherwise a fresh
-   run is started.
-2. **Crawl**: if `phase:crawl` is done, the archived pages are loaded from
-   `crawl_pages` + blobs and rebuilt into a `SiteMap` — no network crawl runs,
-   proven in tests by the robots.txt request count not increasing. Otherwise
-   the crawl runs, pages are archived, and `phase:crawl` is marked.
-3. **Passive**: if `phase:passive` is done, findings are reconstructed with
-   `load_findings` (metadata, evidence exchanges, OAST) and passive checks are
-   skipped. Otherwise passive checks run, the consolidated snapshot is saved,
-   and `phase:passive` is marked.
-4. **Active** (plus stored-XSS revisit and OAST correlation): always runs on
-   resume; active partial results are not checkpointed.
-5. **Finish**: consolidated final findings upsert into the run, the run is
-   marked finished with page/finding counts, and the delta is computed against
-   the latest finished run with a smaller id.
-
-Cancellation: when `cancel` fires in a store-backed scan, the runner does not
-finish the run and returns an error naming the resumable run id
-(`scan cancelled: run #N left unfinished …`). In the non-store API,
-cancellation keeps its original partial-`ScanOutput` behaviour. On resume the
-crawl errors list is not restored (failed pages are archived with no response
-and appear as unsent exchanges in the sitemap).
-
-## 5. CLI
+A common workflow uses a persistent store in a CI job or scheduled assessment:
 
 ```sh
-vane scan http://127.0.0.1:18088/ \
-  --preset examples/delta-demo/preset.toml \
-  --store /tmp/vane-delta.db \
-  --out /tmp/delta-run2
+# Run 1: establish a baseline on the main application
+vane scan https://staging.example.test/ \
+  --preset ci \
+  --store "$CI_PROJECT_DIR/sec/vane-staging.db" \
+  --out reports/vane-baseline
+
+# Run 2: after deploying a candidate change, scan the same target
+vane scan https://staging.example.test/ \
+  --preset ci \
+  --store "$CI_PROJECT_DIR/sec/vane-staging.db" \
+  --out reports/vane-candidate
 ```
 
-With `--store`, the scan is recorded after consolidation, and the CLI prints:
+Choose a fixed start URL and keep it consistent across runs. If your pipeline
+uses dynamic preview hostnames, pass a normalized, stable URL or run delta
+comparisons only among runs that share the same exact URL.
 
-```
-store: run #2 in /tmp/vane-delta.db (7 findings)
-delta vs run #1: 1 new, 6 persisting, 1 resolved
-  [new] [high] Cross-site scripting (reflected) — http://127.0.0.1:18088/fresh?q=hello
-  [resolved] [high] Cross-site scripting (reflected) — http://127.0.0.1:18088/flaky?q=hello
-```
+### When to use a separate store
 
-A first run prints `delta: first recorded run for this target`. Without
-`--store`, scans stay entirely in memory and no database is touched.
+Consider separate stores for:
 
-`--resume` (requires `--store`) continues the target's unfinished run:
+- Different environments (development, staging, production-like).
+- Different target applications or business units.
+- Different teams or access boundaries that require separate data retention.
+- Isolated CI branches where baselines should not mix.
 
-```sh
-vane scan http://127.0.0.1:18089/ \
-  --preset examples/resume-demo/preset.toml \
-  --store /tmp/vane-resume.db --resume --out /tmp/resume-run2
-```
+Each store can hold history for multiple exact target URLs, but a one-store-per-
+environment or one-store-per-service pattern is often easiest to manage and
+protect.
 
-The CLI installs a Ctrl-C handler that cancels the token; a store-backed
-cancelled run exits non-zero with the unfinished run id, and the rerun prints
-`store: run #1 … [resumed]` along with resumed/skipped progress lines.
+---
 
-## 6. Verification
+## Checkpointed resume
 
-- Unit tests in `vane-store`: schema version + migration, run/finding/evidence
-  round trip, finding reconstruction (evidence + OAST), delta classification
-  (new/persisting/resolved), per-target isolation, content-addressed blob
-  dedup, checkpoint round trip across reopen, crawl-page archive round trip,
-  `unfinished_run` / `complete_run` resume lifecycle, unfinished runs ignored
-  by `latest_run`.
-- `crates/vane-audit/tests/e2e_store.rs`: scans a fixture twice while one XSS
-  sink is fixed and another introduced, then asserts the three delta buckets
-  and resolves the new finding's evidence through the blob store.
-- `crates/vane-audit/tests/e2e_resume.rs`: cancels a store-backed scan right
-  after crawl (resume rehydrates pages, robots.txt is not re-requested, active
-  finishes with the XSS finding) and right after passive (resume loads the
-  passive snapshot, skips passive, and finishes active).
-- Live demos: `examples/delta-demo/` and `examples/resume-demo/`.
+### What resume restores
+
+Resume works in addition to normal report generation. When a store-backed run
+is interrupted, Vane keeps the run open with whatever phase checkpoints have
+already completed.
+
+| Interrupted during | Completed checkpoints retained | Behavior on `--resume` |
+|---|---|---|
+| **Crawl stage** | No crawl/passive checkpoints yet | Starts the unfinished run and performs crawl and later stages again. |
+| **After crawl, during passive stage** | Crawl pages and crawl completion checkpoint | Skips crawling, restores archived crawl pages, runs passive checks, then continues active stages. |
+| **After passive, during active stage** | Crawl and passive completion checkpoints | Skips crawl and passive tests, loads saved passive findings, and runs active stages, OAST correlation, consolidation, finish, and reporting. |
+| **After completion** | Run is finished | Nothing to resume; a later `--resume` invocation starts a fresh run if no unfinished run exists. |
+
+### Important resume details
+
+- **Target and store must match.** Resume looks for the newest unfinished run
+  for the same exact target string in the specified store. Use the same start
+  URL and the same `--store` path as the interrupted scan.
+- **Same run identifier.** Resuming continues the existing unfinished run and
+  reports its run number with a `[resumed]` marker.
+- **Newer completed run wins.** If a newer completed run exists for the target,
+  an older unfinished run is considered stale and is not resumed.
+- **Active stage is not partially checkpointed.** If a scan is interrupted
+  during active testing, resume re-runs the active stage rather than resuming
+  from a partial active result. Crawl and passive completion are the checkpoint
+  boundaries.
+- **API and custom checks are loaded each invocation.** OpenAPI descriptions,
+  custom check YAML files, Nuclei templates, rewrite rules, TLS settings, and
+  other configuration are validated and loaded on each scan command. Keep the
+  same configuration available and consistent when resuming.
+- **Crawl error details are not restored.** Archived pages are restored from
+  completed crawl data; failed fetches that occurred in the original crawl
+  appear as unsent exchanges in the restored site map rather than preserving the
+  original error list.
+- **Reports are written at completion.** Report files are generated when the
+  scan completes or when a non-resumed cancellation path returns partial output;
+  a store-backed interrupted scan does not write final reports until it finishes
+  or is continued successfully.
+
+### Interrupting and resuming safely
+
+1. Use a store path on a filesystem that survives the interruption—for example,
+   a persistent CI working directory or mounted volume.
+2. Allow Vane to handle `Ctrl-C` once; it cancels work and leaves the run
+   unfinished.
+3. Re-run the same command with `--resume` added.
+4. Review progress lines that state which stages were skipped and which are
+   running again.
+5. If resumption is not possible because the run state is unavailable or stale,
+   run without `--resume` to create a new completed run and use delta output
+   against the previous completed run.
+
+---
+
+## Store operations and security
+
+### File permissions and location
+
+- Choose a local path where the Vane process has read and write permissions.
+- Ensure the parent directory exists; Vane writes the SQLite database file at
+  the path you supply.
+- Use absolute paths in scheduled jobs and CI workflows so the same database is
+  used across working-directory changes.
+- Avoid placing store databases in publicly accessible web directories or
+  shared folders with broad access.
+
+### Backup and retention
+
+- Back up the store database using normal file-copy or SQLite-aware backup
+  procedures while no scan is writing to it.
+- Define a retention policy based on report evidence sensitivity and compliance
+  obligations. Vane does not automatically prune old runs or evidence.
+- Treat deleted databases as unrecoverable history: once removed, previous
+  baselines and unfinished run state are gone.
+
+### Concurrency
+
+- Avoid running multiple scans that write to the same store database file at
+  the same time. Use separate store files per concurrent job, then retain or
+  merge workflows as required by your process.
+- Do not modify the database file manually while scans are running.
+
+### Sensitive data
+
+- The store retains request/response evidence and archived crawl pages, which
+  can include credentials, session cookies, tokens, and application data.
+- Protect database files with filesystem permissions, access controls, and
+  encryption-at-rest appropriate for your organization.
+- Do not attach raw store files to public issues or share them outside approved
+  channels.
+- If you need to share reports externally, redact evidence according to your
+  data handling policy.
+
+---
+
+## Troubleshooting store, delta, and resume workflows
+
+| Symptom | Likely cause | Resolution |
+|---|---|---|
+| `--resume requires --store <path>` | `--resume` was used without a store path. | Supply both `--store <path>` and `--resume` on the scan command. |
+| Store cannot be opened or reports a database error | Missing parent directory, permission denied, path points to a directory, disk full, or file is not a valid store database. | Verify the path, directory permissions, and available disk space. Use a new file or restore a valid backup rather than editing the database manually. |
+| Every scan reports `delta: first recorded run for this target` | Different store path each run, target URL differs (trailing slash, scheme, hostname, query), or previous runs never completed. | Use the same store path and exact same start URL. Confirm prior runs completed successfully and wrote the store summary. |
+| Delta shows no `[new]` or `[resolved]` details | No findings were added or removed, or findings are persisting but only summary counts are shown when there are no changes. | Review the counts in `delta vs run #N` and compare report files if needed. |
+| Rescan says `resume: no unfinished run for this target; starting fresh` | No unfinished run exists for the exact target, or a newer completed run supersedes an older unfinished one, or the store path differs. | Confirm the store path and target URL. If you want to continue a specific interrupted run, ensure no completed run for the same target was written after it. |
+| `--resume` runs crawl again | The interrupted scan stopped before crawl completion, so no crawl checkpoint was saved. | Expected behavior. Allow the resumed or fresh run to complete crawl and later stages. |
+| `--resume` runs active checks again even though active was in progress | Active testing is not partially checkpointed; only completed crawl and passive stages are skipped. | Expected behavior. Resume is designed to avoid repeating crawl and passive work; active stages run to completion. |
+| Interrupted scan exits with `scan cancelled: run #N left unfinished ...` | Cancellation is expected for a store-backed interrupted scan. | Re-run the same target with `--store <same-path> --resume`. |
+| Resume succeeds but reports differ from original attempt | Configuration (preset, custom checks, API spec, rewrite rules, or session) changed between attempts, or target state changed. | Use consistent configuration and target state when resuming. If configuration changed, run without `--resume` and compare deltas against the previous completed run. |
+| Store file grows quickly | Multiple runs with large responses, evidence, and archived crawl pages accumulate; Vane retains history until removed. | Apply a retention plan, keep evidence sizes manageable, or use separate stores per pipeline stage and archive/remove old databases according to policy. |
+| Concurrent scan fails or store behaves unexpectedly | Two processes writing the same SQLite store simultaneously. | Run one scan per store file at a time or give concurrent jobs separate store files. |
+| Disk fills during a scan | Evidence, crawl archives, and reports consume available space. | Free space or move `--store`/`--out` to a larger volume; keep report outputs and store databases on appropriately sized storage. |
+
+For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
+
+---
+
+## Current store limitations
+
+- **Single local database:** The store is a local SQLite file; remote database
+  servers, shared team repositories, and automatic synchronization are not
+  included.
+- **Exact target matching only:** Delta comparisons require identical target URL
+  strings. There is no URL normalization or alias mapping across environments.
+- **No automatic retention or pruning:** Run history, evidence, and archived
+  crawl pages remain until you remove the database or manage retention
+  externally.
+- **Active-stage checkpoints:** Resume skips completed crawl and passive stages;
+  active progress is not checkpointed at finer granularity.
+- **CLI workflow only:** Store, delta, and resume options are available through
+  `vane scan`; the MCP tool surface currently manages task state in memory for
+  the server session and does not expose persistent SQLite store or resume
+  operations.
+- **Report delta presentation:** Delta classification appears in CLI output;
+  HTML, JSON, and SARIF reports contain the current run's findings rather than a
+  combined historical diff view.
+- **No built-in encryption:** Protect the database file with filesystem access
+  controls and storage encryption appropriate to your environment.
+
+---
+
+## Related documentation
+
+- [Architecture and Configuration Guide](02-architecture.md)
+- [CI/CD and SARIF Reporting](09-ci.md)
+- [Authenticated Scanning Guide](07-sessions.md)
+- [Troubleshooting Guide](23-troubleshooting.md)

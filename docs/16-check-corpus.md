@@ -1,128 +1,547 @@
-# Built-in Check Corpus Details
+# Check Coverage and Tuning Guide
 
-Vane v0.1.0 ships **60 built-in checks** across passive and active tiers:
+This guide complements the [Detection Catalog](03-detection-catalog.md) by
+explaining how Vane's built-in check families behave in practice, which scan
+settings affect coverage and noise, how to tune assessments for different
+environments, and how to validate findings before reporting them.
 
-- passive: **24** checks (`P1` / `Request` scope)
-- active: **36** checks (A1–A5, `Request`/`InsertionPoint`/`Host` scope)
-- issue definitions: **55** in `issue-defs/*.toml` (54 referenced by built-in
-  checks plus 1 generic `dsl.generated` definition)
+Use the catalog when you need a quick list of finding names, rule IDs, and
+severities. Use this guide when you need to plan a scan, reduce noise, improve
+coverage for an application type, or investigate why a check did or did not
+produce a result.
 
-The catalog test `built_in_corpus_has_at_least_sixty_checks` locks the count.
-This document details the check implementations by module; see
-[`03-detection-catalog.md`](03-detection-catalog.md) for the full catalog
-summary.
+---
 
-## 1. Passive check details (`passive_extra.rs`)
+## Coverage overview
 
-| Check id | Issue id | Detection |
+Vane's built-in checks are organized into passive and active families. The
+coverage available in a scan is the result of the selected preset, enabled
+phases, discovered requests, eligible input locations, authentication,
+transport connectivity, and OAST availability.
+
+| Check family | Rule IDs | Phase | Minimum profile | Key dependency |
+|---|---|---|---|---|
+| Security headers, CSP, content type, framing, cache, HSTS | `2098441`, `2098436`, `2098437`, `2098435`, `2098438`, `5245360`, `16777984`, `8389888`, `8389632`, `9000300`, `9000301`, `7340288` | `P1` | Passive | Observed HTTP responses |
+| Cookie, session, credential, and CSRF hygiene | `5244416`, `5243392`, `5243648`, `9000302`, `9000303`, `5244672`, `4195328`, `5244928`, `7340544`, `2098944` | `P1` | Passive | Observed cookies, URLs, and HTML forms |
+| CORS response hygiene | `2098689` | `P1`/`A1` | Passive / Light | Origin-related response headers or active origin probes |
+| Cleartext transport observation | `16777728` | `P1` | Passive | HTTP target |
+| Reflected and stored XSS | `2097920`, `2097936` | `A2`, `S2` | Light / Medium | Eligible input positions; stored review needs crawled pages and `S2` |
+| SQL injection | `1049088` | `A2`/`A4` | Light / Medium | Input positions; timing confirmation needs `A4` |
+| Path traversal and open redirect | `1049344`, `5243136` | `A2`/`A1` | Light | Eligible positions and redirect behavior |
+| Template and expression evaluation | `1052800`, `1052448` | `A2`/`A3` | Light / Medium with OAST | Arithmetic evaluation context; callbacks for `A3` |
+| JWT handling | `2099457`, `2099459`, `9000304` | `A1` | Light | Observed JWT-shaped values in requests |
+| CORS active probes | `2098689`, `9000305`, `9000306` | `A1` | Light | Credentialed cross-origin response headers |
+| Platform exposure (HTTP `PUT`, backup/source, GraphQL) | `9000307`, `9000308`, `9000309`, `9000310`, `9000311` | `A2` | Light | Discovered paths / GraphQL-looking requests |
+| Out-of-band blind checks (SSRF, XXE, command injection, JNDI, OGNL/SpEL, SSTI/SSI, language code injection) | `3146256`, `1049600`, `1048832`, `3146240`, `1052448`, `1052800`, `9000312`, `1051648`, `1051904`, `1052160`, `1052416`, `1052432` | `A2`/`A3` | Medium (or custom OAST profile) | Target reachability to OAST listener |
+| Intrusive framing checks | `9000200`, `9000201`, `9000202` | `A5` | Intrusive | Explicit authorization; raw HTTP/1.1 connectivity |
+| Custom YAML checks | User-selected or `9000001` | User phase | Depends on phase/profile | Valid YAML and catalog rule reference |
+| Nuclei HTTP templates | Per-template deterministic IDs | Template phase (default `A2`) | Depends on phase/profile | Supported template subset and template metadata |
+
+For full finding names, descriptions, and classification, see the
+[Detection Catalog](03-detection-catalog.md).
+
+---
+
+## Passive check families
+
+Passive checks evaluate requests and responses already observed during crawl,
+login, API seeding, and redirect handling. They are safe for baseline reviews
+and run in every built-in preset.
+
+### Security headers, CSP, framing, content type, cache, and HSTS
+
+These checks inspect response headers, declared content types, and simple body
+characteristics to identify browser-hardening gaps.
+
+**What Vane looks for:**
+
+- Missing or unenforced Content-Security-Policy, malformed CSP syntax, and
+  policies that allow broad or untrusted script/style sources.
+- Missing HSTS enforcement on HTTPS responses.
+- Missing or incorrect `Content-Type` relative to HTML/JSON/form-shaped body
+  content.
+- Missing `X-Content-Type-Options: nosniff` on sniffable content types.
+- Missing frame protection (`X-Frame-Options` or restrictive CSP
+  `frame-ancestors`).
+- Cacheable responses with potentially sensitive content.
+- Legacy `X-XSS-Protection` settings that disable browser filtering.
+
+**Tuning and interpretation:**
+
+- Header-based findings reflect the final response Vane observed. If a reverse
+  proxy, CDN, or application server adds or strips headers, verify which layer
+  is responsible before opening remediation tickets.
+- Some findings are intentionally informational (for example CSP policy
+  quality observations) and are useful for hardening even when they do not trip
+  a high-severity gate.
+- For authenticated applications, header configuration can differ between
+  public and private routes. Run with an authenticated session to review
+  protected responses.
+- CSP checks use syntax and policy inspection heuristics; manually review
+  findings to confirm whether the reported source is actually exploitable in
+  your application's context.
+
+### Cookie, session, credential, CSRF, and information hygiene
+
+These checks review `Set-Cookie` headers, URLs, forms, and parameter values for
+common client-side security weaknesses.
+
+**What Vane looks for:**
+
+- Cookies missing `HttpOnly`, `Secure`, or explicit `SameSite` attributes.
+- Cookies scoped broadly to parent domains.
+- `__Secure-` or `__Host-` prefixed cookies that violate prefix rules.
+- Session-like tokens or password-like values appearing in URLs.
+- Password form fields that allow browser autocomplete.
+- Base64-like parameter values (information exposure signal).
+- State-changing HTML forms that appear to lack anti-CSRF tokens.
+
+**Tuning and interpretation:**
+
+- Session-like token detection uses naming and value heuristics. A cookie or
+  parameter with a session-like name may be benign in your application; verify
+  whether it carries sensitive state before treating it as a credential leak.
+- `SameSite` absence can be intentional for cross-site flows (for example
+  federated login), but it should be a reviewed exception.
+- `Base64-encoded data in parameter` is an informational observation, not proof
+  of credential exposure. Inspect the decoded content and transmission context.
+- CSRF findings focus on HTML forms observed in crawled pages. JavaScript-driven
+  requests that set custom headers or use token mechanisms not visible in HTML
+  may not be represented; confirm with manual testing.
+- Use HTTPS in scans so `Secure` cookies are sent appropriately and TLS
+  observations are accurate.
+
+### CORS response observations
+
+Passive CORS checks flag responses that appear to reflect arbitrary origins with
+credentials allowed. Active CORS probes under the light tier perform targeted
+origin requests to validate behavior. Support for subdomain and `null` origin
+reflection is enabled through the active CORS checks (`A1`).
+
+**Tuning and interpretation:**
+
+- CORS configuration is endpoint-specific. A single permissive endpoint does not
+  necessarily mean all APIs are permissive; verify each affected URL.
+- Confirm whether credentials are actually allowed and whether sensitive data or
+  state-changing operations are exposed to the trusted origin.
+- If your API requires authentication, ensure the request context includes the
+  relevant session or authorization header so origin behavior is assessed on
+  realistic responses.
+
+---
+
+## Active input validation families
+
+### Reflected and stored cross-site scripting
+
+**Reflected XSS (`2097920`, phase `A2`)**
+
+- Sends unique canary values into derived insertion points and analyzes where
+  the response reflects them.
+- Uses context-aware breakout probes to validate executable browser contexts;
+  findings may be reported with different confidence levels depending on the
+  strength of evidence.
+- Findings are anchored to the affected URL and parameter and include the
+  original and probe exchanges.
+
+**Stored XSS (`2097936`, phase `S2`)**
+
+- Submits marker-bearing values through eligible input positions.
+- Registers submitted markers and revisits crawled pages to inspect whether a
+  marker is later rendered in an executable context.
+- Reports the finding against the injection URL with both the submission and
+  later rendering evidence.
+- Available under `medium`, `intrusive`, and `deep`, or any custom profile
+  enabling medium phases and stored revisit behavior.
+
+**Tuning and interpretation:**
+
+- Use an authenticated session when the vulnerable input or rendering page is
+  behind login.
+- Include pages that display stored content in crawl scope. Pages not reachable
+  from the start URL by links, sitemaps, or API operations will not be revisited
+  automatically.
+- Client-side-only rendering may hide reflection or stored content from Vane's
+  response-body analysis. Applications that render entirely in the browser may
+  require manual testing.
+- Both reflected and stored XSS are confirmed through server response contexts.
+  Review evidence to determine whether CSP or browser mitigations reduce
+  practical exploitability.
+
+### SQL injection
+
+SQL injection detection (`1049088`) spans multiple phases:
+
+- **Error-based and boolean differential checks (`A2`, light and higher):**
+  inspect responses to quote-bearing and boolean-pair inputs for database error
+  signatures or differential response behavior.
+- **Time-based checks (`A4`, medium and higher):** measure response timing
+  against delay-inducing payloads to confirm database execution where response
+  differences are not visible.
+
+**Tuning and interpretation:**
+
+- Error signatures can appear in generic error pages, WAF block pages, or
+  unrelated stack traces. Confirm that status/body evidence corresponds to the
+  target's database layer.
+- Boolean checks compare response bodies against baseline behavior. Pages with
+  dynamic tokens, randomized content, or personalization can reduce reliability;
+  use authenticated/controlled requests where possible.
+- Time-based checks are sensitive to network latency and target load. Increase
+  `request_timeout` for slow targets, reduce concurrent load, and review the
+  recorded request and response timing evidence.
+- Use `skip_parameters` to exclude known non-input or state-changing fields and
+  keep request volume focused.
+
+### Path traversal and open redirects
+
+- **Path traversal (`1049344`, `A2`):** tests eligible input positions,
+  especially path filename positions, for traversal sequences that return file
+  content outside the intended directory. A finding requires evidence of the
+  target file response.
+- **Open redirection (`5243136`, `A1`):** tests input positions for influence
+  over redirect `Location` targets. Findings are rated low severity by default
+  because exploitation depends on the redirect flow and user interaction.
+
+**Tuning and interpretation:**
+
+- Traversal checks expect a request or parameter to reach a file operation. API
+  routes that take file identifiers or object keys may not behave like path
+  traversal even if they accept path-like strings.
+- Open redirect probes do not follow redirects automatically; they inspect the
+  redirect response directly. Confirm whether the redirect requires user
+  interaction or bypasses allowlist controls in your environment.
+
+### Template and expression injection
+
+- **Server-side template injection (`1052800`) and expression language
+  injection (`1052448`)** include light-tier arithmetic evaluation checks at
+  `A2` and callback-confirmed execution checks at `A3`.
+- `A2` checks look for evidence that a template or expression engine evaluated
+  arithmetic expressions and produced computed results rather than merely
+  reflecting input.
+- `A3` checks send expression/template payloads carrying OAST callback
+  addresses. A callback confirms that the evaluated engine executed a payload
+  that initiated outbound access.
+- OGNL and SpEL callback checks share rule ID `1052448`; arithmetic and callback
+  evidence for the same URL and parameter consolidate into one finding.
+
+**Tuning and interpretation:**
+
+- OAST must be enabled and reachable for `A3` confirmation.
+- Inputs that only reflect or escape expressions will not produce arithmetic
+  evaluation or callback evidence.
+- Sandboxed template environments may block certain classes or commands while
+  still evaluating simple expressions; review both `A2` and `A3` evidence.
+- For detailed Java JNDI/OGNL/SpEL guidance, see
+  [Java Expression and JNDI Testing](14-gadgets.md).
+
+### Out-of-band blind checks
+
+Blind checks confirm server-side request forgery, blind XML external entity
+processing, command injection, JNDI lookup evaluation, template/SSI execution,
+and language-specific code injection through DNS or HTTP callbacks.
+
+**Coverage requirements and tuning:**
+
+- Use `medium` or another OAST-enabled profile. Under the built-in `light`
+  profile, OAST is disabled and callback checks remain inactive.
+- Configure listener reachability (`advertised_host`, binds, zone, DNS
+  wildcard, firewall) for remote targets.
+- Increase `wait_ms` for slow targets; late callbacks that arrive before scan
+  consolidation are still correlated.
+- Blind XML external entity checks require a request with an XML body to test.
+  If your application only receives XML through a POST form or API endpoint not
+  discovered by GET crawling, seed the request through an API description or
+  use a manual workflow.
+- Language-specific code injection checks confirm execution through callback
+  behavior; they do not return command output. Treat callback evidence as proof
+  of code execution capability and assess impact separately.
+- See the [Out-of-Band Testing Guide](06-oast.md) for setup and troubleshooting.
+
+---
+
+## Authentication, platform, and exposure checks
+
+### JWT handling
+
+**Covered checks:**
+
+- `2099457` — JWT `alg=none` accepted.
+- `2099459` — weak HMAC secret (HS256 tokens checked against common weak secret
+  candidates; a recovered secret is reported as evidence).
+- `9000304` — JWT signature not verified (claims are modified and signature
+  invalidated; acceptance indicates verification is absent).
+
+**How Vane finds tokens:** JWT-shaped values in query parameters, cookies, and
+`Authorization: Bearer` headers are identified from discovered requests.
+
+**Tuning and interpretation:**
+
+- Ensure the scan includes requests carrying the tokens you want tested. OpenAPI
+  seeding, authenticated sessions, or rewrite rules that add an `Authorization`
+  header can expose protected endpoints and tokens.
+- The built-in JWT checks cover basic unsigned/weak-secret/invalid-signature
+  scenarios. They do not cover every JWT attack class (for example algorithm
+  confusion with public keys, key URL injection, or embedded-key trust issues).
+- A weak HMAC secret finding includes the recovered secret in evidence; protect
+  reports accordingly.
+
+### CORS origin probes
+
+Active CORS checks (`A1`) send attacker-controlled origins and inspect whether
+the response permits cross-origin access with credentials. Variants cover:
+
+- Arbitrary origin reflection (`2098689`).
+- Subdomain-style origin reflection (`9000305`, only for domain hosts where a
+  sibling subdomain can be constructed).
+- `Origin: null` handling (`9000306`).
+
+**Tuning:** Authenticated sessions and custom headers can change CORS behavior on
+protected APIs. Ensure requests carrying credentials are in scope for the
+endpoints you care about.
+
+### HTTP `PUT` exposure
+
+`9000307` sends an `OPTIONS` request to a discovered page target and checks
+whether a successful response advertises `PUT` in the `Allow` header. The
+finding indicates method advertisement; verify whether a `PUT` request is
+actually accepted at the endpoint and whether it is authorized.
+
+### Backup file and source code disclosure
+
+- **Backup file disclosure (`9000308`):** probes common backup suffix variants
+  for non-root file paths and reports a readable, non-empty response whose body
+  differs from the base page.
+- **Source code disclosure (`9000309`):** runs once per host and checks common
+  source-control and environment paths for recognizable content signatures.
+
+**Tuning and interpretation:**
+
+- These checks use a fixed set of common suffixes and paths. They are
+  high-signal coverage for obvious exposures, not a replacement for full content
+  discovery.
+- Applications with custom 404 pages that return HTTP 200 should be reviewed
+  carefully; a backup finding requires content differing from the base page.
+- Confirm that exposed files are actually sensitive and reachable by an
+  unauthorized party.
+
+### GraphQL exposure
+
+- **Introspection enabled (`9000310`):** posts an introspection query to
+  GraphQL-looking requests and reports successful schema disclosure.
+- **Field suggestions enabled (`9000311`):** posts an invalid query and reports
+  field-suggestion diagnostics.
+
+**Tuning and interpretation:**
+
+- GraphQL checks trigger on requests whose path contains `graphql` or whose
+  query mentions `__schema`, or equivalent GraphQL-looking context. They do not
+  perform broad hidden GraphQL endpoint discovery. Seed a known GraphQL endpoint
+  via OpenAPI, direct crawlable links, or a request workflow.
+- Introspection or field suggestions may be intentional in development
+  environments; treat them according to exposure and authentication context.
+
+---
+
+## Framing integrity checks (intrusive)
+
+The `A5` checks evaluate CL.TE, TE.CL, and client-side desync behavior using
+raw HTTP/1.1 framing probes. They are available only under `intrusive`, `deep`,
+or custom profiles that enable `intrusive_active`.
+
+- Findings are `firm` confidence and require manual review and impact analysis.
+- Timing checks depend on a successful control request and can be affected by
+  WAF/tarpit behavior.
+- Probes run once per host against the first observed page path, use HTTP/1.1
+  raw framing, bypass rewrite rules, and do not send session cookies.
+- See [HTTP Smuggling and Desync Testing](15-smuggling.md) for full guidance,
+  limitations, and follow-up steps.
+
+---
+
+## Custom checks and Nuclei templates
+
+### Native YAML checks
+
+Custom checks loaded with `--checks` are appended to the active check set and
+gated by their declared phase. Their coverage depends entirely on your YAML
+definition, selected insertion kinds, match conditions, and OAST settings.
+
+- Use the [Declarative Check DSL](10-dsl.md) for schema, validation, matching
+  semantics, and examples.
+- Choose a base `issue_def_id` from the [Detection Catalog](03-detection-catalog.md)
+  or use `9000001` with inline metadata.
+- Remember that custom checks use insertion-point scope and do not receive
+  automatic OAST enablement from the CLI; enable OAST in the profile when using
+  callback placeholders.
+
+### Nuclei HTTP templates
+
+`--nuclei-templates` loads a documented compatible subset of Nuclei HTTP
+templates. Coverage depends on which template features are supported—HTTP
+request blocks, variables, payload sets, sequential blocks with regex
+extractors, supported matchers, and `interactsh` OAST placeholders.
+
+- Templates run at Host scope with a default phase of `A2`, configurable via
+  `x-vane-phase` or `--nuclei-phase`.
+- Unsupported template types inside directories are skipped with warnings; an
+  explicitly supplied invalid file fails loading.
+- See [Nuclei Template Compatibility](17-nuclei.md) for supported template keys,
+  matcher/extractor coverage, OAST details, and limits.
+
+---
+
+## Tuning scan coverage and noise
+
+### Choose the right profile depth
+
+| Objective | Profile | Additional tuning |
 |---|---|---|
-| `headers.csp_malformed` | `2098438` | Rejects empty policies, invalid directive-token characters, control characters, and unterminated single-quoted sources (`'self` / `self'`). Trailing/repeated semicolons are tolerated. |
-| `headers.content_type_incorrect` | `8389632` | Flags an HTML-looking body (`<!doctype html>`, `<html`, `<head`, `<body`, `<title`) served with a non-HTML/XML Content-Type, or valid JSON object/array served as `text/html` / form-urlencoded. |
-| `headers.nosniff_missing` | `9000300` | Sniffable Content-Types (HTML, JS, CSS, JSON, XML) with a non-empty body lack `X-Content-Type-Options: nosniff`. |
-| `headers.frame_protection` | `9000301` | HTML response with neither a valid `X-Frame-Options` (`DENY`/`SAMEORIGIN`) nor a CSP `frame-ancestors` directive excluding wildcards/schemes. |
-| `cookies.samesite` | `9000302` | Session-like `Set-Cookie` values (same name hints as `session.token_in_url` / cookie checks) without an explicit non-empty `SameSite` attribute. |
-| `cookies.prefix` | `9000303` | `__Secure-` cookies missing `Secure`; `__Host-` cookies missing `Secure`, carrying `Domain`, or without `Path=/`. |
+| Fast hygiene review | `passive` | Use HTTPS targets when TLS/cookie observations matter. |
+| Pull-request gate | `ci` | Set `--fail-on high`, keep crawl/page limits appropriate for the target, upload reports. |
+| Standard assessment | `light` | Add session, OpenAPI spec, custom checks, and rewrite rules as needed. |
+| Deeper assessment with OAST/stored XSS | `medium` | Configure OAST advertised host/binds; tune rate and crawl limits; exclude sensitive parameters. |
+| Full authorized testing | `intrusive` or `deep` | Use a controlled environment, explicit authorization, lower request rates, and documented probe window. |
 
-`CookieAttr` parsing was extended with `path` and `samesite`; `parse_cookie` and
-`looks_session_like` are shared (`pub(crate)`) with the original cookie checks.
+### Control input coverage and request volume
 
-## 2. Active check details (`active_extra.rs`)
+| Setting | Effect | Practical tuning |
+|---|---|---|
+| `insertion_points.kinds` | Restricts which input locations are probed. | Narrow to relevant kinds (for example query + JSON + headers) for API-only scans. |
+| `insertion_points.max_per_request` | Caps derived points per request. | Lower on form-heavy pages; raise for API requests with many parameters. |
+| `insertion_points.skip_parameters` | Skips named parameters. | Exclude logout, delete, payment, CSRF, confirmation, and noisy preview parameters. |
+| `insertion_points.use_nested` / `nested_depth` | Explores structured values inside parameters. | Enable for APIs with forwarded URLs or JSON-inside-form values; avoid unbounded depth. |
+| `insertion_points.use_location_swapping` | Tests parameters in other locations. | Use when frameworks read parameters from cookies/body vs query; expect more probes. |
+| `execution.max_requests_per_second` | Global request pacing cap. | Lower for fragile or shared targets; keep `ci` at its bounded profile value. |
+| `execution.per_host_concurrency` | Concurrent requests per host. | Keep `2` or lower for sensitive systems. |
+| `execution.request_timeout` | Per-request timeout. | Increase for slow sites/timing checks; ensure unreachable hosts fail in reasonable time. |
+| `execution.crawl_max_depth` / `crawl_max_pages` / `crawl_time_limit` | Discovery size and duration. | Raise for large apps/API specs; tighten for CI time budgets. |
+| `failure_budget.skip_insertion_point_after` / `fail_item_after` | Failure tolerance. | Lower when targets produce many transient errors; adjust when intermittent failures are expected. |
 
-| Check id | Issue id | Phase / scope | Detection |
-|---|---|---|---|
-| `sqli.boolean` | `1049088` | A2 / InsertionPoint | Sends two boolean pairs (`<orig>' AND '1'='1` vs `'1'='2`, `<orig> AND 1=1` vs `1=2`). Reports when true and false responses share the baseline status, their bodies differ, and exactly one matches the baseline body. Reflected-payload pages fail the baseline-match test. |
-| `sqli.time` | `1049088` | A4 / InsertionPoint | Time-delay payloads (`SLEEP(1)`, PostgreSQL `pg_sleep(1)`, MSSQL `WAITFOR DELAY '0:0:1'`). Reports when response time reaches `max(800 ms, 3 × baseline)` with a 2xx–4xx status. |
-| `jwt.weak_hmac` | `2099459` | A1 / Request | Finds JWT-shaped values in query params, cookies, and `Authorization: Bearer`; for `HS256` tokens verifies the signature against a small weak-secret dictionary using HMAC-SHA256 (`sha2`, hand-rolled HMAC). Reports `Certain` with the recovered secret. |
-| `jwt.unverified` | `9000304` | A1 / Request | Alters the payload of an observed JWT (adds `vane_probe: "unverified"`), replaces the signature with a bogus value, sends it in place of the original token, and reports when the server answers 2xx (signature not checked). |
-| `cors.origin_probe` | `2098689` | A1 / Request | Rewrites/adds `Origin: https://vane-cors-probe.invalid`; reports when `Access-Control-Allow-Origin` matches exactly and `Access-Control-Allow-Credentials: true`. |
-| `cors.subdomain_origin` | `9000305` | A1 / Request | Builds `https://vane-cors-probe.<parent-domain>` from a domain host (skips IP hosts), probes it with credentials, and reports reflection. |
-| `cors.null_origin` | `9000306` | A1 / Request | Sends `Origin: null`; reports when ACAO is `null` with credentials. |
-| `config.http_put` | `9000307` | A2 / Request | Sends `OPTIONS` to the page target; reports High when a 2xx response's `Allow` header lists `PUT`. |
-| `disclosure.backup` | `9000308` | A2 / Request | Probes `<path>.bak`, `<path>~`, `<path>.old`, `<path>.save` for non-root file paths; reports a 200 non-empty response whose body differs from the base page (anchors the finding at the backup URL). |
-| `disclosure.source` | `9000309` | A2 / Host | Probes `/.git/HEAD`, `/.env`, `/.svn/entries`, `/WEB-INF/web.xml` once per host and matches content signatures (Git ref/hash, secret-like `.env` keys, SVN metadata, `<web-app`). |
-| `graphql.introspection` | `9000310` | A2 / Request | For GraphQL-looking requests (path contains `graphql` or `query` mentions `__schema`), POSTs an introspection query and reports 2xx responses containing `__schema` and `types`. |
-| `graphql.suggestions` | `9000311` | A2 / Request | POSTs an unknown-field query; reports when the response contains `Did you mean` / `suggestion` text. |
+### Improve authenticated and API coverage
 
-CORS probes preserve the base request's method, target, headers, and body while
-replacing/adding the `Origin` header. GraphQL/OPTIONS probes reconstruct a raw
-request to the same target line.
+- Use `[session]` configuration for protected apps and verify login outcome in
+  output.
+- Use `--openapi` for unlinked API operations; raise crawl page limits if the
+  spec has many operations.
+- Configure rewrite rules to add Authorization headers when session cookies are
+  not applicable.
+- Use OpenAPI descriptions to supply requests with XML/JSON/form bodies that
+  GET crawling would not generate.
+- Use `vane fuzz` for targeted input testing outside the built-in scan rules.
 
-## 3. OAST check details (`blind_checks.rs`)
+### Improve OAST coverage
 
-| Check id | Issue id | Phase | Templates / proof |
-|---|---|---|---|
-| `ssti.oast` | `1052800` | A3 | Six template-engine command payloads (ERB `<%= system('curl …') %>`, Jinja2 cycler/`os.popen`, FreeMarker `Execute`, Velocity `$rt.exec`, Twig `filter('system')`, Mako `os.popen`) carrying an OAST URL; HTTP callback confirms execution. |
-| `ssi.oast` | `9000312` | A3 | `<!--#exec cmd="curl …">`, single-quoted `curl`, and `wget -qO-` directives; HTTP callback confirms SSI interpretation. |
+- Use `medium` or a custom OAST-enabled profile.
+- Configure `[oast] advertised_host`, reachable bind addresses, wildcard DNS, and
+  firewall permissions for remote targets.
+- Increase `wait_ms` for slow targets.
+- Verify callback reachability before concluding that blind issues are absent.
 
-The blind corpus is now **13 checks** (`ssrf.oast`, `xxe.oast`, `cmdi.oast`,
-`log4shell.jndi`, `ognl.gadget`, `spel.gadget`, `ssti.oast`, `ssi.oast`, and
-five `codeinjection.*`). The two OAST checks skip `entire_body` and
-`url_path_filename`, are Request-scope, and use the shared per-request
-`correlate` wait.
+### Reduce false positives
 
-## 4. Request-target percent-encoding (`vane-http`)
+- Review evidence exchanges in the HTML report rather than relying only on
+  finding titles.
+- Confirm application context: expected API behavior, WAF responses, reverse
+  proxy headers, and dynamic page content.
+- Reproduce findings with `vane send` or `vane fuzz` before reporting.
+- Adjust scan configuration (`skip_parameters`, kinds, rate limits, auth) to
+  produce cleaner signal rather than ignoring an entire category of findings.
+- Use `--fail-on` thresholds appropriate to your confidence in the environment
+  and scan depth.
 
-`absolute_uri_from_target` percent-encodes `#` as `%23` along with other
-invalid query characters so injected payloads containing a raw fragment
-delimiter are transmitted intact. This is covered by the regression test
-`absolute_uri_encodes_fragment_delimiter_in_target`.
+### Reduce false negatives
 
-## 5. Issue definitions
+- Ensure pages and APIs are actually discovered within crawl limits.
+- Confirm authentication succeeded and sessions remain valid.
+- Use OAST-enabled tiers for blind vulnerabilities.
+- Seed API specifications or request workflows for endpoints not reachable from
+  links.
+- Use stable target URLs and fresh sessions for repeatable testing.
+- Treat the product boundaries in the [Capabilities Reference](01-feature-map.md)
+  as known coverage gaps and supplement with manual testing where needed.
 
-Additional issue definitions use ids `9000300`–`9000312`:
+---
 
-- `issue-defs/headers.toml`: `9000300` nosniff missing, `9000301` clickjacking.
-- `issue-defs/cookies.toml`: `9000302` SameSite missing, `9000303` cookie prefix.
-- `issue-defs/active.toml`: `9000304` JWT unverified, `9000305` CORS subdomains,
-  `9000306` CORS null origin, `9000307` HTTP PUT enabled, `9000308` backup
-  disclosure, `9000309` source disclosure, `9000310` GraphQL introspection,
-  `9000311` GraphQL suggestions.
-- `issue-defs/oast.toml`: `9000312` SSI injection.
+## Pre-scan verification checklist
 
-Definitions `2098438`, `8389632`, and `2099459` are referenced by their
-corresponding checks.
+Before relying on a scan report:
 
-## 6. Gating and configuration
+1. Confirm written authorization and target scope.
+2. Validate the preset with `vane phases <preset>`.
+3. Confirm selected phases match the intended depth (`passive`, `light`, `ci`,
+   `medium`, `intrusive`, or `deep`).
+4. Ensure the target URL and redirects are correct and reachable.
+5. Verify authentication succeeds when required.
+6. Confirm OpenAPI specs, custom check files, and Nuclei templates load without
+   errors or unexpected skips.
+7. For OAST-enabled scans, confirm listener startup and callback reachability.
+8. Review crawl errors, page counts, timeout messages, and request pacing.
+9. Review generated HTML/JSON/SARIF reports and residual risks.
+10. For repeatable assessments, preserve presets and use a store/delta workflow.
 
-Passive checks run on P1 whenever passive checks are selected; active checks
-follow their declared phases (A1/A2/A3/A4) so light/medium/intrusive presets
-gate them normally.
-`disclosure.source` is Host-scope and runs once per authority; the rest are
-Request/InsertionPoint scope. All probes use the scoped `HttpStack` via
-`AuditHttp`; OAST checks are inert without a listener.
+---
 
-## 7. Verification
+## Troubleshooting coverage and check behavior
 
-- `vane-checks` unit tests: 4 passive-extra (malformed CSP, content-type
-  mismatch, nosniff/frame protection, cookies SameSite/prefix), 4 active-extra
-  (metadata, HMAC/JWT candidates, payload/signature helpers, Origin rewrite +
-  GraphQL detection), 1 template-gadget (SSTI/SSI ids, phases, templates), and
-  the catalog count test (`24 + 36 ≥ 60`, 55 definitions).
-- `vane-http` unit tests: `%23` URI encoding regression, raw response parser,
-  raw probe multi-response/timeout.
-- `crates/vane-audit/tests/e2e_corpus.rs` (6 tests): passive scan flags the
-  hygiene checks while a clean page stays clean; live-fixture direct check
-  runs for boolean/time SQLi (including reflected negative control), JWT
-  weak/unverified, CORS origin/null/subdomain probes + HTTP PUT, disclosure
-  backup/source + GraphQL introspection/suggestions, and SSTI/SSI OAST
-  callbacks.
-- Live demo: `examples/corpus-demo/` (light-tier scan shows passive hygiene,
-  CORS, weak JWT, boolean SQLi, backup/source disclosure, GraphQL, and PUT
-  findings).
+| Symptom | Likely cause | Resolution |
+|---|---|---|
+| Passive hygiene findings missing on pages you know are reachable | Pages not crawled, redirect blocked, authentication failed, or content served by a different host/origin. | Confirm crawl limits and start URL, enable/verify session, and check redirect policy. Use `examples/` or manual `vane send` to compare headers. |
+| Light active check never reports | Preset lacks active phases, page has no eligible input of that kind, parameter is skipped, or target is not vulnerable. | Confirm phases with `vane phases`, inspect eligible inputs with `vane fuzz --list-positions` for a representative request, and review `insertion_points` settings. |
+| OAST checks from `medium` are missing | OAST is not enabled in the custom preset, `advertised_host` is unreachable, or XML inputs are not discovered. | Verify `oast: enabled=true` and callback networking; seed XML requests via API spec or manual workflow. |
+| `light` profile didn't run blind SSRF/XXE checks | Built-in `light` disables OAST by default. | Use `medium` or a custom OAST-enabled profile. |
+| Stored XSS not reported in `light` | Stored revisit (`S2`) requires medium or higher. | Use `medium` or a custom profile enabling `medium_active = true`. |
+| Time-based or boolean SQLi results inconsistent | Network latency, target load, dynamic page content, or WAF interference. | Reduce concurrency, increase timeout, retest manually, and inspect evidence. |
+| JWT findings missing on authenticated endpoints | No JWT-shaped value appeared in discovered requests, or Authorization headers were not present. | Seed the authenticated endpoint via session/OpenAPI/rewrite rules so a request with the token is audited. |
+| GraphQL findings missing | Endpoint path or query did not look GraphQL-like to the check, or endpoint requires auth/headers. | Seed a known GraphQL endpoint and configure session/rewrite headers. |
+| Backup/source findings missing | Backup/source paths use suffixes not in the fixed check set, or require authentication. | Perform manual content discovery or targeted request testing; use `vane send`/`fuzz` with authorized paths. |
+| Too many findings from a single form or API request | Large number of eligible parameters and nested/swapped points under medium/deep tiers. | Lower `max_per_request`, restrict `kinds`, or add noisy/sensitive parameters to `skip_parameters`. |
+| Custom checks loaded but no findings | Phase disabled, target has no eligible insertion kind, matcher conditions too strict, or OAST disabled for callback match. | Confirm phases, position kinds, matcher semantics, and OAST configuration. See [Declarative Check DSL](10-dsl.md). |
+| Nuclei templates skipped or rejected | Template uses unsupported protocol/feature/key or invalid syntax; explicit files fail loading, directory files may be skipped with warnings. | Review progress messages and [Nuclei Template Compatibility](17-nuclei.md); fix or remove unsupported templates. |
+| Framing checks missing on an authorized target | Profile does not enable `intrusive_active`; target had no successful control response; probes failed through proxy/TLS. | Use `intrusive`/`deep` or a custom profile enabling `intrusive_active`. Verify target connectivity, TLS/proxy controls, and authorization. |
 
-## 8. Limitations
+For diagnostics that span multiple features, see the
+[Troubleshooting Guide](23-troubleshooting.md).
 
-- `sqli.time` uses a single 1-second delay sample and threshold; heavy jitter
-  can cause false negatives (or rarely false positives) without multi-sample
-  statistics.
-- `sqli.boolean` requires exact baseline body equality; pages with dynamic
-  tokens may skip a real boolean condition (false negative).
-- JWT checks cover `HS256` weak secrets from a short built-in list and basic
-  signature-not-verified; `jku`/`x5u`/embedded-JWK trust and algorithm-confusion
-  signing tests are future work.
-- GraphQL checks trigger only on `graphql` paths or explicit `__schema` query
-  parameters; arbitrary endpoint discovery is not performed.
-- Backup variants and source-file paths are a small fixed set; deeper content
-  discovery is future work.
-- SSTI/SSI OAST templates cover common engines/directives, not every sandbox
-  escape; callback proof keeps false positives at zero.
+---
+
+## Current coverage notes
+
+- **Heuristic checks require validation:** Header, signature, differential, and
+  timing checks provide evidence, not proof of exploitability. Review reports and
+  reproduce key findings.
+- **No headless browser execution:** Content or inputs visible only after
+  client-side JavaScript execution are not rendered automatically.
+- **Input derivation scope:** Automatic derivation supports query parameters,
+  form-urlencoded bodies, cookies, top-level JSON strings, eligible headers,
+  entire bodies, and path filenames. Multipart, XML-specific, and GraphQL-aware
+  input derivation are not automatic; seed or manually target requests where
+  needed.
+- **Discovery scope:** Same-origin HTML crawling, robots/sitemaps, and one
+  OpenAPI/Swagger description per scan. No wordlist content discovery or form
+  auto-submission beyond discovered requests and API operations.
+- **GraphQL coverage:** Checks trigger on GraphQL-looking requests; there is no
+  automatic GraphQL endpoint discovery or schema-aware operation generation.
+- **Backup/source coverage:** Uses a small fixed set of common suffixes and
+  paths; not a replacement for comprehensive content discovery.
+- **JWT coverage:** Basic unsigned-token, weak-HMAC, and unverified-signature
+  scenarios only; advanced key-trust attacks are not included.
+- **Timing checks:** Rely on response timing and can be affected by load,
+  intermediaries, or WAF behavior.
+- **Framing coverage:** Intrusive HTTP/1.1 probes target the first observed page
+  path per host and do not test HTTP/2 framing or perform exploitation.
+- **No access-control automation:** Broad BOLA/IDOR and full
+  authorization-differential testing are not included in the current preview.
+
+---
+
+## Related documentation
+
+- [Detection Catalog](03-detection-catalog.md)
+- [Active Scanning Guide](05-active-audit.md)
+- [Out-of-Band Testing Guide](06-oast.md)
+- [Declarative Check DSL](10-dsl.md)
+- [Nuclei Template Compatibility](17-nuclei.md)
+- [Presets and Configuration Profiles](12-presets.md)
+- [Troubleshooting Guide](23-troubleshooting.md)

@@ -1,140 +1,425 @@
-# Authenticated Sessions
+# Authenticated Scanning Guide
 
-Most real targets hide the interesting surface behind a login. This guide
-documents the session layer: how a scan logs in once, keeps cookies in the HTTP
-stack, and recovers from session expiry without letting checks touch
-credentials.
+Many applications expose their most important functionality only after a user
+signs in. Authenticated scanning allows Vane to sign in with a test account
+before discovery, keep the resulting session cookies for crawling and active
+testing, and recover when a session expires during a scan.
 
-Data flow, one line:
+This guide explains session configuration, login behavior, cookie handling,
+security practices, and troubleshooting.
 
+> **Authorization:** Only use credentials for accounts you are authorized to
+> use for security testing. Prefer a dedicated test account in a non-production
+> or staging environment, and confirm that automated login and active probing
+> are permitted by your rules of engagement.
+
+---
+
+## How authenticated scanning works
+
+When a session is enabled, Vane follows this workflow:
+
+```text
+Vane starts scan
+      |
+      v
+Read [session] configuration from preset
+      |
+      v
+Send login request (POST form body or GET query string)
+      |
+      v
+Evaluate login success status and/or body indicator
+      |
+      +---- login failed ----> Continue unauthenticated and report status
+      |
+      +---- login succeeded -> Store session cookies in the scan cookie jar
+                                      |
+                                      v
+                           Crawl authenticated pages
+                           Run passive checks on authenticated traffic
+                           Apply session cookies to active probes and fuzzing
+                                      |
+                                      v
+                    If a response returns 401/403 or redirects to login URL,
+                    re-authenticate once (when reauth = true) and retry
 ```
-[stack] login request (form POST/GET) → Set-Cookie stored in jar →
-crawl/passive/active sends get Cookie → 401 or redirect-to-login →
-one shared re-login → retry original request
+
+Login outcome is surfaced in the scan summary and task progress so you can
+verify whether the assessment actually ran with an authenticated session.
+
+---
+
+## Quick start
+
+### 1. Create a session-enabled preset
+
+Session settings live in the `[session]` section of a TOML preset. The
+following example signs in to a staging application with a form `POST`:
+
+```toml
+# authenticated-profile.toml
+[selection]
+passive = true
+light_active = true
+medium_active = false
+intrusive_active = false
+
+[execution]
+max_requests_per_second = 20.0
+crawl_max_depth = 4
+crawl_max_pages = 100
+
+[session]
+enabled = true
+login_url = "https://staging.example.test/login"
+login_method = "POST"
+username_field = "username"
+password_field = "password"
+username = "assessment-user"
+password = "use-a-protected-secret-file"
+success_indicator = "Welcome"
+reauth = true
 ```
 
-## 1. Configuration (`ScanConfig::session`)
+> **Security:** Avoid committing real credentials to source control. Keep
+> presets containing test credentials in a protected file, inject them from a
+> secret-management step when generating the file, and restrict file
+> permissions on the Vane host.
+
+### 2. Inspect the profile
+
+```sh
+vane phases ./authenticated-profile.toml
+```
+
+The output summary includes a session line showing whether a session is enabled
+and which login URL is configured.
+
+### 3. Run the scan
+
+```sh
+vane scan https://staging.example.test/ \
+  --preset ./authenticated-profile.toml \
+  --out reports/staging-auth \
+  --fail-on high
+```
+
+Check the scan output for the session summary. A successful run reports a
+message similar to:
+
+```text
+session: login succeeded (status 200, 1 cookie(s))
+```
+
+A failed login does not silently disappear. Vane continues scanning
+anonymously and reports that authentication was not established:
+
+```text
+session: login did not authenticate (status 401)
+session: continuing unauthenticated; protected areas will be missed
+```
+
+The CLI scan summary prints the login outcome (`login succeeded` or did not
+authenticate, with status and cookie count when available). MCP scan tasks
+surface session progress messages through `get_task`.
+
+### 4. Verify authenticated coverage
+
+- Compare crawl page counts and finding lists with and without the session
+  preset. Protected links and pages should appear only in the authenticated run.
+- Review the HTML report or scan summary URLs to confirm the account reached
+  protected routes.
+- If the account is expected to see only a subset of the application, confirm
+  that subset is represented in the site map and scan output.
+
+---
+
+## Session configuration reference
+
+Configure session behavior in `[session]`:
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | Boolean | `false` | Enables login handling. Requires `login_url` to be set to perform a login. |
+| `login_url` | String | Not set | Absolute URL of the login endpoint. Required for an active login flow. |
+| `login_method` | String | `"POST"` | `"POST"` sends credentials as an `application/x-www-form-urlencoded` form body; `"GET"` sends credentials as query parameters. |
+| `username_field` | String | `"username"` | Form field name for the account username. |
+| `password_field` | String | `"password"` | Form field name for the account password. |
+| `username` | String | Not set | Username value for the test account. |
+| `password` | String | Not set | Password value for the test account. |
+| `extra_fields` | Table of strings | Empty | Additional static form fields sent with the login request, such as CSRF tokens, tenant identifiers, remember-me flags, or locale values. |
+| `cookies` | Table of strings | Empty | Pre-seeded cookies (`name = "value"`) added to the cookie jar before the first request. Applied globally to outgoing requests. |
+| `success_status` | Integer | Not set | Expected HTTP status code for a successful login. |
+| `success_indicator` | String | Not set | Body substring that proves authentication succeeded. Checked against the final login response body. |
+| `reauth` | Boolean | `true` | Re-authenticate once and retry a request when a response returns `401` or `403`, or when redirect handling observes a redirect to the configured login URL. |
+
+> **Note:** Setting `enabled = true` without `login_url` does not perform a
+> form login. Use `[session.cookies]` if your workflow starts from an existing
+> session cookie instead of a login request.
+
+---
+
+## Configuration examples
+
+### Login with additional form fields
+
+Some applications require a static CSRF token, tenant selector, or remember-me
+field during login:
 
 ```toml
 [session]
 enabled = true
-login_url = "http://127.0.0.1:18082/login"
-login_method = "POST"                 # or GET
-username_field = "username"
+login_url = "https://app.example.test/sign-in"
+login_method = "POST"
+username_field = "email"
 password_field = "password"
-username = "ada"
-password = "selene"
-success_indicator = "Welcome, ada"    # optional body proof
-success_status = 200                  # optional status proof
+username = "tester@example.test"
+password = "use-a-protected-secret-file"
+success_status = 200
+success_indicator = "Account overview"
 reauth = true
 
-[session.extra_fields]                # CSRF token, tenant, remember-me…
-csrf = "static-token"
-
-[session.cookies]                     # pre-seeded cookies (name → value)
-sid = "existing-session"
+[session.extra_fields]
+csrf = "static-token-provided-for-test-account"
+tenant = "security-testing"
+remember = "true"
 ```
 
-Semantics:
+> **Important:** `extra_fields` values are static configuration values. Vane
+> does not automatically fetch the login page, scrape a per-login CSRF token, or
+> solve MFA challenges. If a required token changes per session, generate a
+> fresh preset/session cookie closer to scan time, or use a pre-seeded cookie
+> from a controlled authenticated session.
 
-- `enabled` alone does nothing without `login_url`.
-- Success = (`success_status` matches, when set) **and** (`success_indicator`
-  appears in the body, when set). With neither set, any status `< 400` wins.
-- `reauth` defaults to true. It only applies when a login is configured.
-- `extra_fields` and `cookies` are static values; dynamic login-form scraping is
-  not implemented (see §7).
+### Pre-seeded cookies
 
-`SessionConfig` overlays like every other config block: a preset is a diff,
-absent keys fall through.
+Use pre-seeded cookies when form login is not practical—for example, an
+environment behind SSO, a test account whose login requires MFA, or a workflow
+where a separate setup step obtains a valid session cookie.
 
-## 2. Cookie jar (`vane-http/src/cookie.rs`)
+```toml
+[session]
+enabled = true
 
-The jar is owned by `HttpStack`, not by checks or the crawler.
+[session.cookies]
+sid = "replace-with-a-valid-session-cookie"
+```
 
-| Capability | Behaviour |
+When `[session.cookies]` values are configured, Vane applies them to outgoing
+requests from the scan stack. Any `Set-Cookie` values received during the scan
+are also stored according to their domain, path, and security attributes.
+
+### Disabling automatic re-authentication
+
+```toml
+[session]
+enabled = true
+login_url = "https://app.example.test/login"
+username = "tester"
+password = "use-a-protected-secret-file"
+success_indicator = "Dashboard"
+reauth = false
+```
+
+Set `reauth = false` if re-login attempts could trigger account lockout
+protections or disrupt stateful workflows. With re-authentication disabled, an
+expired session remains unauthenticated for subsequent requests.
+
+### GET-based login
+
+For legacy applications that accept credentials in the login query string:
+
+```toml
+[session]
+enabled = true
+login_method = "GET"
+login_url = "https://legacy.example.test/login"
+username_field = "user"
+password_field = "pass"
+username = "tester"
+password = "use-a-protected-secret-file"
+success_indicator = "Signed in"
+```
+
+> **Note:** Passing credentials in a GET URL is visible to servers, proxies, and
+> logs. Prefer `POST` whenever the application supports it, and use a dedicated
+> test account.
+
+---
+
+## Login behavior and success evaluation
+
+### How credentials are sent
+
+- With `login_method = "POST"`, Vane sends an HTTP form submission with
+  `Content-Type: application/x-www-form-urlencoded`, containing the configured
+  username field, password field, and any `extra_fields`.
+- With `login_method = "GET"`, Vane appends the same fields to the login URL as
+  query parameters.
+- The login request uses the same transport configuration as the scan: TLS
+  options, HTTP/2 or h2c settings, proxy routing, and rewrite rules. If your
+  login endpoint is behind a private CA or proxy, configure those options in the
+  same preset or on the command line.
+
+### How success is determined
+
+Vane evaluates the final login response after following redirects:
+
+| `success_status` | `success_indicator` | Result when |
+|---|---|---|
+| Set | Set | Both the status matches **and** the indicator appears in the body. |
+| Set | Not set | The response status matches. |
+| Not set | Set | The indicator appears in the body (and the request did not fail at transport level). |
+| Not set | Not set | Any response status below `400` is considered successful. |
+
+For reliable authentication detection, configure at least one strong signal:
+
+- Use `success_status = 200` when the login process redirects to a final
+  authenticated page that returns `200`.
+- Use `success_indicator` with text that appears only on the authenticated
+  page—not on the login form or a generic error page.
+- Avoid indicators that appear on both public and private pages, such as a
+  generic site title or header logo.
+
+### Behavior when login fails
+
+If login cannot be completed or the success criteria are not met:
+
+- Vane does **not** abort the scan.
+- It continues assessing publicly reachable content.
+- The session status reports that authentication was not established, and the
+  session outcome indicates that protected areas may be missed.
+- Findings from the scan apply to the anonymous scope that was actually
+  discovered.
+
+This behavior ensures public findings are not lost merely because credentials
+were invalid or an authentication flow changed. Treat a failed login result as a
+configuration issue to fix before drawing conclusions about authenticated
+coverage.
+
+---
+
+## Cookie handling
+
+Vane owns a per-scan cookie jar that is shared by crawling, login, passive
+checks, active probes, and fuzzing.
+
+### Cookie scope and attributes
+
+| Attribute / behavior | How Vane handles it |
 |---|---|
-| Scope | host-only or `Domain=` (subdomain suffix match), `Path=` prefix match |
-| `Secure` | only sent over `https` |
-| Deletion | `Max-Age=0` (or negative) removes the matching cookie |
-| Merge | caller `Cookie` header + globals + jar; jar wins on name collision |
-| Config globals | `[session] cookies` apply to every host |
-| Expiry | non-zero `Max-Age`/`Expires` ignored: cookies live for the scan |
+| **Host-only vs `Domain`** | Cookies without a `Domain` attribute are scoped to the exact host. Cookies with `Domain=` match the domain and its subdomains according to cookie domain matching. |
+| **`Path`** | Cookies are sent when the request path falls under the cookie path prefix. |
+| **`Secure`** | `Secure` cookies are sent only on `https://` requests and withheld on plain `http://` requests. |
+| **Deletion** | A `Set-Cookie` with `Max-Age=0` (or negative) removes the matching cookie from the jar. |
+| **Expiry during a scan** | Scan sessions are treated as short-lived: non-zero `Max-Age`/`Expires` values do not actively evict cookies mid-scan. A deleted cookie (`Max-Age=0`) is still removed. |
+| **Merging with request cookies** | When a request already carries a `Cookie` header, existing cookies are preserved and the session jar overrides values with the same cookie name. |
+| **Configured global cookies** | `[session.cookies]` entries have no domain scope and are sent to every host contacted during the scan. Use this only when all targets are in scope and the cookie is safe to send to all contacted hosts. |
 
-Name/value pairs are private; diagnostics expose cookie **names** only
-(`HttpStack::cookie_names()`), so credentials and session ids never reach
-reports or logs.
+### Capturing cookies from responses
 
-## 3. Send path (`HttpStack`)
+Every `Set-Cookie` response received through the scan transport contributes to
+the jar, including cookies set during login redirects and intermediate hops.
 
-`send` now does three things the caller never sees:
+### Re-authentication
 
-1. **Inject**: `CookieJar::apply(url, existing_header)` builds the outgoing
-   `Cookie` header. The header is set by the stack, so even a check that
-   splices a raw request cannot drop the session.
-2. **Capture**: every response's `Set-Cookie` headers are stored against the
-   request URL — including 302 hops and the login response itself.
-3. **Recover**: if a response is `401`/`403`, or any followed hop redirected to
-   the configured login URL, the stack performs one re-login and retries the
-   original request once. `login_epoch` ensures concurrent senders share a
-   single login: a caller whose request failed at epoch N retries immediately
-   if another task already moved the epoch.
+When `reauth = true` (the default) and a login is configured:
 
-Redirect walking is unchanged (`Never` / `AuditOnlyFirst` / `Follow`); the
-login request always follows so the final authenticated page can be checked
-against `success_indicator`.
+- Responses with status `401 Unauthorized` or `403 Forbidden` are treated as
+  possible session expiry signals.
+- A followed redirect whose destination matches the configured login URL is
+  also treated as a session-expiry signal.
+- Vane performs one re-login and retries the original request once. If another
+  task already completed a re-login while a request was in flight, concurrent
+  work can avoid duplicating the login request.
+- The scan's transport controls remain in effect during re-authentication.
 
-## 4. Runner integration (`vane-audit`)
+> **Important:** Applications that indicate logout by rendering a `200` page
+> with a "signed out" message, or that redirect to a non-login SSO endpoint, will
+> not automatically trigger re-authentication. Monitor authenticated coverage
+> and use a fresh session if the application has unusual expiry behavior.
 
-`run_passive_scan` / `run_scan_with_oast` call `stack.login()` before the
-crawl when `[session] enabled`. Progress reports the outcome:
+---
 
-```
-· session: login succeeded (status 200, 1 cookie(s))
-```
+## Security practices for authenticated assessments
 
-A failed login is **not** silently ignored: the scan continues unauthenticated
-and says so, because aborting would hide public findings:
+- **Use a dedicated test account.** Avoid personal accounts, administrator
+  accounts with unnecessary privileges, and accounts that can access real
+  customer data unless explicitly required and authorized.
+- **Protect credentials.** Store presets containing passwords or session cookies
+  with restrictive filesystem permissions. In CI, generate the preset or mount
+  it from a secret store for the duration of the job. Do not commit credentials
+  to Git.
+- **Protect reports and evidence.** Vane reports include request/response
+  evidence and may contain session cookies, tokens, personal data, or sensitive
+  response content. Store, transmit, and delete reports according to your
+  organization's data handling policy; redact before sharing externally.
+- **Limit session scope.** Use test accounts with the minimum permissions needed
+  to reach the application areas in scope. Avoid sending pre-seeded global
+  cookies to unrelated hosts.
+- **Watch for account lockout and rate limits.** Lower request rates and
+  concurrency for login-heavy targets, avoid repeated re-login loops, and use
+  `reauth = false` when lockout risk is high.
+- **Avoid destructive workflows.** Exclude logout, delete, payment, and
+  irreversible action parameters from active testing using
+  `insertion_points.skip_parameters`.
+- **Use HTTPS.** Credentials sent over plain HTTP can be observed on the
+  network. Use HTTPS for login endpoints and mark session cookies `Secure` and
+  `HttpOnly` on the application side.
+- **Verify with a fresh session.** If an authenticated scan produces unexpected
+  results, compare with a fresh session and a known-good login to confirm that
+  authentication and navigation behaved as expected.
 
-```
-· session: login did not authenticate (status 401)
-· session: continuing unauthenticated; protected areas will be missed
-```
+---
 
-The result also lands in `ScanOutput.session` (`SessionInfo { authenticated,
-login_status, cookie_count, message }`) and the CLI prints it.
+## Troubleshooting authenticated scans
 
-## 5. What this unlocks
+| Symptom | Likely cause | Resolution |
+|---|---|---|
+| `session: login did not authenticate (status ...)` or login failed | Wrong `login_url`, incorrect field names, wrong credentials, login endpoint expects JSON, or success criteria not matched. | Verify the login form action and field names, confirm method (`POST` vs `GET`), and inspect the response through a manual request. Use `success_status`/`success_indicator` values from a known successful login response. |
+| Scan reports unauthenticated continuation | `enabled = true` but no `login_url`, or success indicator/status did not match. | Set `login_url` and credentials; confirm success criteria. Check for redirect to a different host or path than expected. |
+| Login succeeds manually but Vane remains anonymous | Vane is connecting to a different environment, proxy, host, or HTTP version; or the application sets cookies with attributes that prevent sending (for example `Secure` cookie over `http://`, or mismatched domain/path). | Compare transport flags (`--proxy`, `--ca-file`, `--http1`, `--h2c`) with the environment. Use HTTPS for `Secure` cookies. Confirm redirects and final hostnames. |
+| Protected pages are discovered, then requests become unauthenticated mid-scan | Session expiry, CSRF protection, account lockout, or logout triggered by a probe. | Keep `reauth = true` if allowed, reduce scan rate, exclude logout/state-changing parameters, and use a dedicated account with stable session behavior. For applications that return `200` login pages instead of `401`/`403`, refresh the session or split scans. |
+| Login fails because of a dynamic CSRF token or MFA prompt | Vane sends static form fields only and does not scrape rotating tokens or automate MFA. | Use a pre-seeded session cookie from an authorized setup step, or configure an endpoint/workflow that does not require dynamic tokens. |
+| Redirect loop or re-login storm | Login URL or `success_indicator` caused repeated re-authentication; target rejects the session immediately. | Set `reauth = false` temporarily, verify credentials and cookie attributes, and confirm the login endpoint does not require an additional step. Lower request rate. |
+| `[session.cookies]` cookie not sent | Domain/path/header behavior or cookie value format invalid. | Global configured cookies are sent to every host; verify the target receives the cookie name/value as expected and that no request/header rewrite strips or overrides it. |
+| Reports show requests without cookies | Session not established, cookies withheld (for example `Secure` over HTTP), or custom probe path does not use the scan session. | Confirm login status and use HTTPS when required. Keep in mind some host-level or raw probes may not carry session cookies; review probe evidence and documented check behavior. |
+| Account lockout or unexpected session termination | Repeated login retries, active testing of auth endpoints, or shared test account usage. | Reduce request rate, set `reauth = false`, exclude auth-sensitive parameters, coordinate use of the test account, and reset the account through approved procedures. |
+| `enabled = true` has no effect and no login is performed | `login_url` is missing. | Add `login_url` and credentials/fields, or use `[session.cookies]` for pre-seeded authentication. |
 
-- The crawler discovers protected links that only authenticated pages link.
-- Passive checks audit authenticated responses (cookies now usually carry
-  `HttpOnly`, giving real signal instead of the anonymous login page).
-- Active probes carry the session, so authenticated endpoints are testable —
-  and the OAST/blind checks work behind login automatically.
-- Expiry mid-scan does not silently truncate coverage: 401s trigger re-login
-  and retry once.
+For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 
-## 6. Verification
+---
 
-- `vane-http` unit tests: host/path/domain scoping, `Secure`, `Max-Age=0`
-  deletion, config globals merged with an existing header, RFC default-path.
-- `vane-http` fixture tests: login stores the session cookie and unlocks
-  `/protected`; server-side expiry causes exactly one re-login and a
-  successful retry; wrong credentials are reported as unauthenticated.
-- `vane-audit/tests/e2e_session.rs`: session-enabled scan reaches
-  `/account?q=hello` and reports reflected XSS; the same fixture without a
-  session never discovers the page.
-- `examples/session-demo/`: runnable target plus `auth.toml` / `anon.toml`.
+## Current session limitations
 
-## 7. Deliberately not built yet
+- **Form-based login only:** Supports `application/x-www-form-urlencoded` POST
+  logins and GET query-string logins. JSON login bodies, GraphQL login
+  mutations, and multi-step login wizards are not built in.
+- **Static extra fields:** Additional form fields such as CSRF tokens are
+  configured values; dynamic form scraping is not performed.
+- **MFA/SSO/OAuth flows:** Browser-driven login, one-time passcodes, and
+  interactive SSO flows are not automated. Pre-seeded cookies can be used when
+  your authorization and security policy permit session reuse.
+- **Expiry detection:** Re-authentication triggers on `401`/`403` status or a
+  redirect to the configured login URL. Applications that return `200` pages for
+  logged-out state need manual session management or a shorter scan scope.
+- **Cookie lifetime:** Expiry timestamps do not evict cookies during a running
+  scan; explicit cookie deletion (`Max-Age=0`) does remove them.
+- **Credential redaction:** Configured usernames/passwords and cookie values are
+  not printed in scan progress summaries, but reports contain captured request
+  evidence and may include session material. Handle reports as sensitive
+  artifacts.
+- **Single session per scan:** A scan uses one login configuration. Role-matrix
+  or multi-user differential testing requires separate scan runs with separate
+  presets or profiles.
 
-- **Dynamic CSRF token scraping**: `extra_fields` is static. A login page
-  pre-fetch and form field selector are not implemented.
-- **Logout detection by page shape**: only 401/403 and redirect-to-login are
-  treated as expiry. A target that renders a "signed out" 200 page needs a
-  configurable `logout_indicator`.
-- **JSON login bodies and multi-step flows (MFA/TOTP)**: form encoding only.
-- **Secret hygiene in the report**: credentials are never written to findings,
-  but there is no separate redaction pass over the traffic log yet.
-- **HTTPS**: supported, including custom CAs, mTLS, TLS version bounds, and
-  explicit lab insecure mode via `[tls]`/CLI TLS flags; `Secure` cookies are
-  sent on `https://` requests and withheld on plain `http://`.
+---
+
+## Related documentation
+
+- [Architecture and Configuration Guide](02-architecture.md)
+- [Active Scanning Guide](05-active-audit.md)
+- [CI/CD and SARIF Reporting](09-ci.md)
+- [Troubleshooting Guide](23-troubleshooting.md)
