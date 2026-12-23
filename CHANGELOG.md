@@ -6,7 +6,152 @@ All notable changes to Vane are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- SQL, NoSQL, and boolean injection findings must reproduce while all other
+  scan traffic is paused. Errors caused by the application's own state, such as
+  a table being rebuilt, are no longer reported as injection.
+- Boolean SQL injection is found on small pages where a single word changes,
+  such as `{"found": true}` against `{"found": false}`.
+- Backup files are no longer reported where the application gives the same page
+  for names that cannot exist.
+- SQL errors embedded in HTML or JSON are recognised, and injections behind a
+  generic error page are found by quote parity.
+- Stored XSS is reported on the page it was submitted to, and no longer in JSON
+  or plain-text responses.
+- A scan whose target cannot be reached fails instead of reporting no findings.
+- One hanging request no longer stalls the scan, timeouts are not retried, and
+  Ctrl-C reports partial results immediately.
+- "HTTP PUT method enabled" is informational.
+- Command-injection payloads always leave the original command an argument.
+  Without one, commands such as `nslookup` wait for input forever, and the
+  request keeps its session locked on the server.
+- After a timeout the scan continues in a new session instead of queueing
+  behind the request that is still running.
+- Requests that fail during the crawl are tried again once at the end.
+- Probes keep sample values that contain spaces intact.
+- Requests ask for HTML the way a browser does (`Accept`). Frameworks that
+  pick the content type from it answered in plain text, which hid real XSS.
+- One entry of an API description that cannot be used no longer rejects the
+  whole description.
+- A crawl that stops at `crawl_max_pages` or `crawl_time_limit` says how many
+  known addresses it did not visit.
+- Configured API keys, captured tokens, and pre-seeded cookies are only sent to
+  the scan target; they previously followed redirects to other hosts.
+- Scans contact the target only. Redirects to other hosts are not followed, and
+  templates cannot address third parties. Open-proxy probes are sent to the
+  target instead of to the URL they name.
+- Passive scans never submit forms or send state-changing API operations, and
+  no crawl presses delete/remove/deactivate-style controls
+  (`scope.avoid_destructive`).
+- State-changing requests are not repeated after a timeout or dropped
+  connection.
+- Rate-limited (`429`) answers are retried and never interpreted by checks.
+- Templates: payload files are loaded (their path was sent literally), binary
+  needles are hex, `\w`/`\s`/`\d` are ASCII, and unknown DSL names are
+  rejected instead of read as empty.
+
+- Reflected XSS confirmation now parses responses as HTML5 and requires the
+  canary to be live code; encoded, attribute-trapped, RCDATA, comment, and
+  JSON-script reflections are no longer reported. Single-quoted attribute
+  contexts use single-quote breakouts.
+- SQL error detection uses DBMS-specific signatures that must be absent from a
+  fresh baseline; generic words (`odbc`, `jdbc`, `ora-`) no longer match.
+- Boolean SQL injection works on pages with dynamic content (CSRF tokens,
+  timestamps) through a response-diff engine, and requires an independent
+  confirmation pair.
+- Time-based SQL injection requires the delay to scale across short, zero, and
+  long probes measured against a repeated baseline.
+- Open redirect resolves the `Location` host instead of substring matching and
+  also detects `Refresh` and meta-refresh redirects.
+- Smuggling probes must reproduce across two probe/control rounds.
+- OAST payload ids are 128-bit random values; an IP `advertised_host` carries
+  the id in the URL path.
+- Synthesised cookie headers no longer swallow the blank line ending the
+  request head (POST bodies were lost).
+- The failure budget now records transport failures; a scan-wide circuit
+  breaker stops active work against an unresponsive target.
+- A `403` no longer triggers re-authentication unless a configured
+  `check_url` confirms the session expired; re-logins are rate limited.
+
+### Added
+
+- API calls are reconstructed from JavaScript with their method, path, query,
+  and body fields. API descriptions served by the site itself are imported.
+- GraphQL: every operation of the server's schema that takes arguments is
+  called and its arguments are tested. Names that look destructive are skipped,
+  for queries as well as mutations.
+- Parameters that pages accept but nothing on the site mentions are found by
+  trying common names, names used elsewhere on the site, and names from error
+  messages (`scope.guess_parameters`).
+- Active checks: AngularJS client-side template injection, XPath injection, and
+  LDAP injection. XML external entities are also tested on endpoints that
+  normally receive forms or JSON, and entity expansion is reported.
+- Path traversal: payloads for filters that require the expected directory or
+  file name, or that block `..` and `%2f`. Parameters that follow `..` are
+  reported with medium severity when no system file can be read.
+- Endpoints that only take POST are sent a minimal XML document and audited if
+  they accept it (`scope.submit_forms`). Blind XXE probes also use parameter
+  entities, which many parsers leave enabled.
+- Directory listings generated by Node.js, Tomcat, and Jetty are recognised.
+- Concurrent active audit (`execution.parallelism`) with timing-sensitive
+  checks on a serial lane; repeated endpoint/parameter shapes and static
+  assets are audited once.
+- Insertion points for XML elements and attributes, multipart values and file
+  names, nested JSON (objects, arrays, booleans, null), GraphQL string
+  arguments, URL path folders, parameter names, and absent `User-Agent` /
+  `Referer` headers (`header_extended` adds forwarding headers).
+- Payload encoding per insertion-point syntax (query, form, cookie, header,
+  JSON, XML, GraphQL).
+- Crawler: form submission with type-aware values, include/exclude scope
+  regexes, logout avoidance, per-path variant cap, robots.txt paths,
+  JavaScript endpoint discovery, and concurrent fetching (`[scope]`).
+- HTTP: static headers, response size cap, gzip/deflate/br decoding, retries
+  with backoff honouring `Retry-After`, bounded traffic log.
+- Sessions: login-form prefetch with hidden fields, JSON login bodies, token
+  capture from JSON responses, logged-out indicator.
+- Active checks: OS command injection (output and time based), HTTP response
+  header injection, Host header injection, NoSQL operator injection, in-band
+  XXE; broader path traversal and redirect payloads.
+- Passive checks: error/stack-trace disclosure, version banners, private IPs,
+  email addresses, exposed secrets, source maps, directory listings, mixed
+  content, missing Subresource Integrity, vulnerable JavaScript libraries.
+- `vane templates check` reports template-library compatibility (loaded,
+  loaded with ignored keys, skipped, top skip reasons, most-needed missing
+  capabilities) without scanning. Template directories load recursively and
+  duplicate ids are skipped instead of aborting the load.
+- Template engine: `flow` block orchestration (`http(N)`/`http('id')` with
+  `&&`, `||`, parentheses, `;`), redirect options (`redirects`,
+  `host-redirects`, `max-redirects`), response headers and numbered
+  per-request fields (`content_type`, `body_2`) as parts and DSL fields,
+  `internal` matchers and extractors, `kval`/`json`/`dsl` extractors,
+  extractor-only templates, arithmetic and concatenation operators, nested
+  placeholders, stable `randstr_N`, `--var name=value` runtime inputs, and
+  helpers including `compare_versions`, `md5`, `sha1`, `mmh3`, `hmac`,
+  `date_time`, and `rand_text_*`. Public-library compatibility rose from about
+  48% to about 88% of web-application templates (about 96% with `--var`).
+- Accuracy benchmark harness (`bench/`) with expected-findings matrices and a
+  scoring script.
+- Scan output reports when a scan is incomplete (cancelled or stopped by the
+  circuit breaker).
+
 ### Changed
+
+- One problem that appears on many pages is reported once, with a list of the
+  other pages.
+- `crawl_max_pages` defaults to 300 (was 100).
+- The checks most likely to find something serious run first on every page, and
+  URL path segments that are fixed routes are not tested as input.
+- The active audit uses up to 10 parallel sessions, prints its progress and
+  slowest check, tests pages with identical content once, and tests absent
+  headers on a sample of pages.
+- **Scans are fast by default:** up to 40 requests in flight and no rate cap,
+  with automatic back-off when the target struggles. `--speed normal|slow`,
+  `--rate`, and `--concurrency` turn it down. The previous default was 2
+  requests in flight and 10 per second.
+- Templates, host checks, and time-based checks run concurrently; suspected
+  delays are confirmed with all other traffic paused. Identical first requests
+  of templates are sent once, and template libraries load on all cores.
 
 - Documentation cleanup and public repository restructuring: removed legacy
   research exports and internal planning notes from the current tree; rewrote

@@ -189,6 +189,7 @@ impl ProxyConnector {
     pub(crate) fn new(proxy_uri: Uri, auth: Option<HeaderValue>, tunnel_http: bool) -> Self {
         let mut inner = HttpConnector::new();
         inner.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        inner.set_nodelay(true);
         inner.enforce_http(false);
         Self {
             inner,

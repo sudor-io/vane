@@ -77,12 +77,17 @@ impl PartialEq for Request {
     }
 }
 
+/// `Accept` of a browser opening an address.
+const NAVIGATION_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
 impl Request {
     /// Build a GET request for `url` with no extra headers.
+    /// Asks for what a browser opening `url` asks for: many frameworks choose
+    /// the content type from it, and only an HTML answer runs a script.
     pub fn get(url: Url) -> Request {
         let host = host_header(&url);
         let head = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: {NAVIGATION_ACCEPT}\r\nConnection: close\r\n",
             origin_form(&url),
             host
         );

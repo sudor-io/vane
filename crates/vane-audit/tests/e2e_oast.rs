@@ -165,6 +165,7 @@ async fn vuln_server(_oast_http: SocketAddr, oast_dns: SocketAddr) -> String {
                          <a href='/ssrf?url=http://example.com/'>ssrf</a>\
                          <a href='/cmd?c=ping'>cmd</a>\
                          <a href='/log?msg=hello'>log</a>\
+                         <a href='/book'>book</a>\
                          </html>",
                     ),
                     "/ssrf" => {
@@ -210,6 +211,18 @@ async fn vuln_server(_oast_http: SocketAddr, oast_dns: SocketAddr) -> String {
                             fetch(&url).await;
                         }
                         resp_ok("text/plain", "parsed")
+                    }
+                    // Only takes POST, and refuses general external entities.
+                    "/book" if head.starts_with("GET") => {
+                        "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    "/book" => {
+                        let entity = body.split("<!ENTITY % ").nth(1).unwrap_or("");
+                        let url = entity.split('"').nth(1).unwrap_or("");
+                        if url.starts_with("http://") {
+                            fetch(url).await;
+                        }
+                        resp_ok("application/json", "{\"content\":null}")
                     }
                     _ => NOT_FOUND.to_string(),
                 };
@@ -273,6 +286,10 @@ async fn oast_finds_planted_blind_vulnerabilities() {
         "log4shell must be proven by a DNS callback: {:?}",
         log.oast
     );
+
+    let xxe = by_id(1049600).unwrap_or_else(|| panic!("XXE finding missing: {ids:?}"));
+    assert_eq!(xxe.url.path(), "/book");
+    assert!(xxe.oast.iter().any(|i| i.protocol == "http"));
 
     assert!(
         progress.lock().unwrap().iter().any(|m| m.contains("OAST")),

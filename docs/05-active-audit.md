@@ -21,7 +21,11 @@ At a high level, an active scan performs four steps:
 
 1. **Discover requests.** Vane crawls the target, performs login when a session
    is configured, and imports API operations when an OpenAPI or Swagger
-   description is supplied.
+   description is supplied or served by the site. API calls are also read from
+   JavaScript and from GraphQL schemas. Pages that show no parameters are
+   asked for common ones (turn off with `scope.guess_parameters = false`).
+   Endpoints that only take POST are sent a minimal XML document and tested if
+   they accept it (turn off with `scope.submit_forms = false`).
 2. **Identify test locations.** For eligible requests, Vane derives insertion
    points—individual input locations that can be varied without breaking the
    rest of the request.
@@ -233,7 +237,9 @@ results remain attributable.
 | **Server-side template injection** | `A2` / `A3` | Evaluates template expression behavior at `A2`; `A3` adds callback-backed command execution templates when OAST is enabled. |
 | **Expression language injection** | `A2` / `A3` | Proves arithmetic evaluation in common expression-language syntaxes at `A2`; `A3` adds Java object-graph OGNL/SpEL evaluation confirmed through OAST. |
 | **External service interaction (HTTP)** | `A2` | Detects server-initiated HTTP requests to a unique callback URL (SSRF-style behavior). Requires OAST. |
-| **XML external entity injection** | `A2` | Tests XML-capable requests for external entity resolution confirmed by a callback. Requires OAST and an XML request body. |
+| **XML external entity injection** | `A2` | Tests XML requests, and form or JSON requests resent as XML, for external entity resolution. Confirmed by returned file contents or, with OAST, by a callback. |
+| **XPath and LDAP injection** | `A2` | Recognizes the parser's error message when a character with special meaning is added to an input. |
+| **Client-side template injection** | `A2` | Tests whether input is evaluated as an AngularJS expression in the visitor's browser. |
 | **OS command injection** | `A3` | Confirms shell command execution through out-of-band HTTP callbacks. Requires OAST. |
 | **External service interaction (DNS)** | `A3` | Detects Log4Shell-style JNDI lookup evaluation through DNS or HTTP callbacks. Requires OAST. |
 | **Server-side includes injection** | `A3` | Confirms SSI directive execution through HTTP callbacks. Requires OAST. |
@@ -297,9 +303,8 @@ medium_active = true
 intrusive_active = false
 
 [execution]
-parallelism = 4
-max_requests_per_second = 20.0
-per_host_concurrency = 2
+speed = "normal"            # fast (default), normal, or slow
+max_requests_per_second = 20.0  # optional: overrides the pace
 request_timeout = { secs = 20, nanos = 0 }
 crawl_max_depth = 3
 crawl_max_pages = 60
@@ -333,11 +338,12 @@ vane scan https://staging.example.test/ \
 
 | Setting | Default | Tuning guidance |
 |---|---:|---|
-| `execution.parallelism` | `4` | Increase for faster scans on isolated targets; decrease when target resources or local CPU are constrained. |
-| `execution.max_requests_per_second` | `10.0` | Lower for production-like applications; `ci` uses `50.0`. Raise only when target owners have approved higher rates. |
-| `execution.per_host_concurrency` | `2` | Keep low for fragile applications or strict rate limits. |
+| `execution.speed` | `fast` | `normal` or `slow` for fragile, shared, or production targets (also `--speed`). |
+| `execution.parallelism` | `40` | Increase for faster scans on isolated targets; decrease when target resources or local CPU are constrained. |
+| `execution.max_requests_per_second` | none | Set a cap when the target owner has agreed to a specific rate (also `--rate`). |
+| `execution.per_host_concurrency` | `40` | Upper bound; Vane backs off below it by itself (also `--concurrency`). |
 | `execution.request_timeout` | `{ secs = 20, nanos = 0 }` | Increase for slow targets or latency-based checks; lower to fail fast on unreachable hosts. |
-| `execution.crawl_max_pages` | `100` | Raise for large API specs or content-heavy sites within rate limits. |
+| `execution.crawl_max_pages` | `300` | Raise for large API specs or content-heavy sites within rate limits. |
 | `insertion_points.max_per_request` | `120` | Lower on pages with many fields to control probe volume; raise for API requests with many parameters. |
 | `insertion_points.skip_parameters` | `[]` | Exclude login, logout, CSRF, payment, destructive, or noisy parameters from active testing. |
 | `failure_budget.skip_insertion_point_after` | `2` | Failures at a position cause Vane to move on rather than retrying indefinitely; lower for unstable targets, raise when expecting intermittent errors. |
@@ -392,6 +398,8 @@ request with `vane send` or `vane fuzz` using the same transport options.
 
 - Findings with the same rule ID, URL, and parameter are consolidated into one
   result. Evidence from multiple probes and late OAST callbacks is accumulated.
+- One problem that appears on many pages is reported once; the finding lists
+  the other pages.
 - A reflected XSS check may report higher confidence when it demonstrates
   executable context than when it only identifies reflection behavior. Review
   the evidence before escalating.
@@ -475,9 +483,8 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 
 - **Derived input kinds:** Query, form body, cookie, top-level JSON strings,
   selected headers, entire body, and path filename are derived automatically.
-  XML, multipart, and GraphQL-specific input derivation are not automatic; use
-  `vane send`, `vane fuzz` with an explicit body/header position, or custom
-  workflows when needed.
+  XML, multipart, and GraphQL string arguments are derived as well. GraphQL
+  operations are only discovered when the server answers introspection.
 - **JavaScript-heavy applications:** Vane does not execute a headless browser
   or dynamically render JavaScript-driven pages. Content and endpoints that
   appear only after client-side execution may not be discovered; supply an

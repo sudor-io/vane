@@ -31,6 +31,7 @@ pub fn all_checks() -> Vec<Box<dyn Check>> {
         Box::new(UnencryptedCommunications),
     ];
     checks.extend(crate::passive_extra::extra_passive_checks());
+    checks.extend(crate::passive_more::more_passive_checks());
     checks
 }
 

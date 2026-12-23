@@ -32,6 +32,8 @@ use vane_core::issue::{Confidence, Finding};
 use vane_core::task::CheckScope;
 use vane_core::Phase;
 
+/// Probe/control rounds that must all agree before reporting.
+const SMUGGLING_ROUNDS: usize = 2;
 const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -165,30 +167,38 @@ async fn run_timing_probe(
 ) -> Vec<Finding> {
     let url = ctx.exchange.request.url.clone();
     let timeout = probe_timeout(ctx);
-    let Ok(outcome) = ctx.http.send_raw(url.clone(), probe.clone(), timeout).await else {
-        return vec![];
-    };
-    if !(outcome.timed_out && outcome.statuses.is_empty()) {
-        return vec![];
-    }
-
-    // A well-formed control request must complete promptly under the same
-    // timeout; otherwise the stall is generic target slowness, not a framing
-    // discrepancy.
     let control_bytes = control_probe(&origin_form(&url), &authority(&url));
-    let Ok(control) = ctx
-        .http
-        .send_raw(url.clone(), control_bytes.clone(), timeout)
-        .await
-    else {
+    // Two independent rounds: every framing probe must stall and every
+    // interleaved control must complete promptly. A single stall (slow
+    // upstream, transient network loss) cannot satisfy both rounds.
+    let mut outcome = None;
+    let mut control = None;
+    for _round in 0..SMUGGLING_ROUNDS {
+        let Ok(o) = ctx.http.send_raw(url.clone(), probe.clone(), timeout).await else {
+            return vec![];
+        };
+        if !(o.timed_out && o.statuses.is_empty()) {
+            return vec![];
+        }
+        let Ok(c) = ctx
+            .http
+            .send_raw(url.clone(), control_bytes.clone(), timeout)
+            .await
+        else {
+            return vec![];
+        };
+        if c.timed_out || c.statuses.is_empty() {
+            return vec![];
+        }
+        outcome = Some(o);
+        control = Some(c);
+    }
+    let (Some(outcome), Some(control)) = (outcome, control) else {
         return vec![];
     };
-    if control.timed_out || control.statuses.is_empty() {
-        return vec![];
-    }
 
     let detail = format!(
-        "{reason} A well-formed control request to the same URL completed with status {} in {} ms, so the stall is specific to conflicting Content-Length/Transfer-Encoding framing rather than general slowness; the probe waited {} ms without receiving a complete response.",
+        "{reason} A well-formed control request to the same URL completed with status {} in {} ms, so the stall is specific to conflicting Content-Length/Transfer-Encoding framing rather than general slowness; the probe waited {} ms without receiving a complete response, and the probe/control pair reproduced across {SMUGGLING_ROUNDS} rounds.",
         control.statuses[0],
         control.elapsed.as_millis(),
         timeout.as_millis()

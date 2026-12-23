@@ -152,7 +152,14 @@ Configure session behavior in `[session]`:
 | `cookies` | Table of strings | Empty | Pre-seeded cookies (`name = "value"`) added to the cookie jar before the first request. Applied globally to outgoing requests, even when `enabled = false`. |
 | `success_status` | Integer | Not set | Expected HTTP status code for a successful login. |
 | `success_indicator` | String | Not set | Body substring that proves authentication succeeded. Checked against the final login response body. |
-| `reauth` | Boolean | `true` | Re-authenticate once and retry a request when a response returns `401` or `403`, or when redirect handling observes a redirect to the configured login URL. |
+| `reauth` | Boolean | `true` | Re-authenticate once and retry a request when the session looks expired: a `401`, a redirect to the login URL, or a response containing `logged_out_indicator`. A `403` counts only when `check_url` confirms the session is gone, so blocked or forbidden probes never trigger a login. |
+| `reauth_min_interval_secs` | Integer | `10` | Minimum seconds between automatic re-logins, preventing login storms against a target that keeps rejecting the session. |
+| `logged_out_indicator` | String | None | Body substring that only appears when logged out (for example the login form title). |
+| `check_url` | String | None | Authenticated page fetched to confirm a suspected logout before re-authenticating. Uses `success_indicator` when set. Also allows [parallel sessions](#parallel-sessions). |
+| `fetch_login_form` | Boolean | `true` | Fetch the login page first, carry its hidden fields (CSRF tokens, view state) and cookies into the login request, and post to the form's own `action`. |
+| `login_body_format` | String | `"form"` | `"form"` for URL-encoded bodies or `"json"` for JSON login APIs. |
+| `token_json_path` | String | None | Dot path of a token in a JSON login response (`access_token`, `data.token`). The token is sent on every request in `token_header`. |
+| `token_header` / `token_prefix` | String | `Authorization` / `"Bearer "` | Header and prefix used for a captured token. |
 
 > **Note:** Setting `enabled = true` without a valid absolute `login_url` does
 > not perform a form login. The scan prints `session: no login configured` and
@@ -188,6 +195,10 @@ tenant = "security-testing"
 remember = "true"
 ```
 
+> **Note:** per-session CSRF tokens on the login form no longer need to be
+> copied into `extra_fields`: with `fetch_login_form = true` (the default)
+> hidden fields are read from the live login page.
+>
 > **Important:** `extra_fields` values are static configuration values. Vane
 > does not automatically fetch the login page, scrape a per-login CSRF token, or
 > solve MFA challenges. If a required token changes per session, generate a
@@ -428,3 +439,36 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 - [Active Scanning Guide](05-active-audit.md)
 - [CI/CD and SARIF Reporting](09-ci.md)
 - [Troubleshooting Guide](23-troubleshooting.md)
+
+### Token-based API login with static headers
+
+```toml
+[http.headers]
+X-Api-Key = "lab-key"
+
+[session]
+enabled = true
+login_url = "https://api.example.test/auth/login"
+login_body_format = "json"
+username = "scanner"
+password = "change-me"
+token_json_path = "data.access_token"
+logged_out_indicator = "token expired"
+```
+
+The JSON login response's `data.access_token` is sent as
+`Authorization: Bearer <token>` on every request; `X-Api-Key` is added to
+every request that does not set it already.
+
+Configured credentials (static headers, captured tokens, and `[session.cookies]`)
+are only sent to the scan target and to the configured login and check URLs.
+They are never sent to another host, including after a redirect.
+
+### Parallel sessions
+
+Many servers, including PHP with its default session storage, process one
+request per session at a time. With a single login, one slow page then blocks
+the whole scan. When `check_url` is set, Vane logs in up to 10 times and
+spreads the active audit over those sessions. If the application ends the
+first session when a second one begins, Vane notices through `check_url` and
+continues with one. Unauthenticated scans use separate cookie sessions too.

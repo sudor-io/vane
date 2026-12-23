@@ -12,6 +12,7 @@ vane-core = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+getrandom = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true }

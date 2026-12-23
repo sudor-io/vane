@@ -76,6 +76,8 @@ fn probes(family: Family, a: u64, b: u64) -> Vec<Probe> {
             format!("<%={a}*{b}%>"),
             // Velocity: assign then interpolate.
             format!("#set($vane={a}*{b})${{vane}}"),
+            // doT, and engines that print with `=`.
+            format!("{{{{={a}*{b}}}}}"),
         ],
         Family::Expression => vec![
             // JSP EL, Spring EL, Freemarker, Thymeleaf, Mako.
@@ -125,7 +127,8 @@ async fn run_family(
     }
 
     for probe in probes(family, a, b) {
-        let request = ip.build_request(base, &encode_splice(ip, &probe.payload));
+        let value = crate::helpers::keep_argument(ip, &probe.payload);
+        let request = ip.build_request(base, &encode_splice(ip, &value));
         let Ok(response) = ctx.http.send(request.clone()).await else {
             continue;
         };
@@ -232,7 +235,12 @@ mod tests {
         let rendered: Vec<&str> = p.iter().map(|p| p.payload.as_str()).collect();
         assert_eq!(
             rendered,
-            vec!["{{111*222}}", "<%=111*222%>", "#set($vane=111*222)${vane}"]
+            vec![
+                "{{111*222}}",
+                "<%=111*222%>",
+                "#set($vane=111*222)${vane}",
+                "{{=111*222}}"
+            ]
         );
     }
 

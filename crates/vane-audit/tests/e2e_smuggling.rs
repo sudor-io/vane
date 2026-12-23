@@ -165,8 +165,8 @@ async fn smuggling_and_desync_probes_report_once_per_host() {
     );
     assert_eq!(
         probes.load(Ordering::SeqCst),
-        3,
-        "three A5 probes should run once for the host, not once per page"
+        5,
+        "A5 probes should run once for the host, not once per page (CL.TE and TE.CL each confirm over two rounds, plus one desync probe)"
     );
 
     let finding = |id: u32| {

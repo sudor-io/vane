@@ -292,19 +292,20 @@ handling.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `parallelism` | Integer | `4` | Maximum number of concurrent scan work items processed by the runner. |
-| `max_requests_per_second` | Float | `10.0` | Global outbound request rate cap in requests per second. Set a lower value for sensitive targets. |
-| `per_host_concurrency` | Integer | `2` | Maximum concurrent requests allowed to a single host. |
+| `speed` | `fast` \| `normal` \| `slow` | `fast` | Scan pace; sets the four limits below unless they are configured explicitly. |
+| `parallelism` | Integer | `40` | Checks worked on at once. |
+| `max_requests_per_second` | Float | none | Global request rate cap. Unset or `0` means no cap. |
+| `per_host_concurrency` | Integer | `40` | Upper bound on requests in flight per server. The effective limit drops automatically on `429`, `503`, timeouts, and connection failures, and recovers afterwards. |
 | `request_timeout` | Duration table | `{ secs = 20, nanos = 0 }` | Per-request timeout. |
 | `crawl_max_depth` | Integer | `5` | Maximum link-following depth from the start URL. API seed requests are depth `0`. |
-| `crawl_max_pages` | Integer | `100` | Maximum number of distinct pages or API operations fetched in one scan. |
+| `crawl_max_pages` | Integer | `300` | Maximum number of distinct pages or API operations fetched in one scan. The scan says so when the limit is reached. |
 | `crawl_time_limit` | Duration table | `{ secs = 600, nanos = 0 }` | Maximum wall-clock time allowed for crawling before discovery stops. |
 | `javascript_analysis` | Boolean | `true` | Enables the JavaScript analysis stage (`S1`) when `selection.passive` is also `true`. |
 | `redirect` | String | `"follow"` | Scan redirect behavior: `"follow"`, `"never"`, or `"auditonlyfirst"`. Active probe traffic uses first-response auditing regardless of this setting. |
 
 > **Tip:** Built-in `ci` and `deep` presets override crawl bounds and pacing
 > for their intended use cases. For example, `ci` caps crawl depth at `2`,
-> pages at `25`, and rate at `50` requests per second, while `deep` allows depth
+> pages at `25`, while `deep` allows depth
 > `10` and `500` pages with OAST enabled.
 
 > **Note:** `execution.speed`, `execution.accuracy`,
@@ -481,9 +482,7 @@ medium_active = true
 intrusive_active = false
 
 [execution]
-parallelism = 4
-max_requests_per_second = 25.0
-per_host_concurrency = 2
+speed = "normal"
 request_timeout = { secs = 20, nanos = 0 }
 crawl_max_depth = 4
 crawl_max_pages = 80

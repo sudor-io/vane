@@ -1,0 +1,14 @@
+# Expected findings for Damn Vulnerable GraphQL Application.
+target = "http://127.0.0.1:5013/"
+preset = "medium"
+
+[[must]]
+name = "GraphQL introspection enabled"
+id = 9000310
+url = "/graphql"
+
+[[must]]
+name = "OS command injection via importPaste / systemDiagnostics"
+id = 1048832
+url = "/graphql"
+optional = true

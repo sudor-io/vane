@@ -6,6 +6,10 @@
 //! With a [`vane_store::Store`], crawl pages, phase checkpoints, and
 //! intermediate findings are persisted so an interrupted run can be resumed.
 
+mod params;
+mod post_only;
+mod scheduler;
+
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
 use vane_checks::TomlCatalog;
@@ -40,6 +44,10 @@ pub struct ScanOutput {
     pub coverage: Vec<PhaseCoverage>,
     /// Login outcome when `[session] enabled` (None otherwise).
     pub session: Option<vane_http::SessionInfo>,
+    /// Why the scan did not run to completion (cancelled, or the active
+    /// audit stopped because the target became unresponsive). Findings are
+    /// still the partial results gathered before that point.
+    pub incomplete: Option<String>,
 }
 
 /// Result of a store-backed scan: the scan output plus the recorded run,
@@ -180,6 +188,7 @@ async fn run_scan_inner(
 ) -> anyhow::Result<InnerOutput> {
     let catalog = TomlCatalog::embedded();
     let stack = HttpStack::new(&config)?;
+    stack.trust_target(&target);
     let policy = SendPolicy::from_config(&config);
     let limits = CrawlLimits::from_config(&config);
     // API import: turn OpenAPI/Swagger operations into seed requests before
@@ -188,6 +197,17 @@ async fn run_scan_inner(
         Some(path) => {
             let seeds = vane_api::import_openapi_file(std::path::Path::new(path), &target)
                 .map_err(|e| anyhow::anyhow!("loading API spec '{path}': {e:#}"))?;
+            let total = seeds.len();
+            let seeds: Vec<Request> = seeds
+                .into_iter()
+                .filter(|seed| limits.scope.allows_operation(seed))
+                .collect();
+            if seeds.len() < total {
+                on_progress(format!(
+                    "api: {} operation(s) not sent (state-changing in a passive scan, or destructive)",
+                    total - seeds.len()
+                ));
+            }
             on_progress(format!(
                 "api: imported {} operation(s) from {path}",
                 seeds.len()
@@ -253,7 +273,7 @@ async fn run_scan_inner(
 
     // Crawl — or rehydrate archived pages when the crawl phase checkpoint is
     // already present on a resumed run.
-    let result: CrawlResult = match persistence {
+    let mut result: CrawlResult = match persistence {
         Some((store, _)) => {
             let id = run_id.expect("run id in store mode");
             let stored_pages = if store.phase_done(id, "crawl")? {
@@ -273,6 +293,7 @@ async fn run_scan_inner(
                 CrawlResult {
                     sitemap: SiteMap::from_pages(pages),
                     errors: Vec::new(),
+                    unvisited: 0,
                 }
             } else {
                 let result = crawl_target(
@@ -293,6 +314,21 @@ async fn run_scan_inner(
         }
         None => crawl_target(&target, api_seeds, &stack, &policy, &limits, &on_progress).await,
     };
+
+    // A target that never answered was not scanned. Reporting "no findings"
+    // would let a CI gate pass on a target that was down.
+    if !result
+        .sitemap
+        .pages
+        .iter()
+        .any(|p| p.exchange.response.is_some())
+    {
+        let reason = result
+            .errors
+            .first()
+            .map_or("no response", |(_, e)| e.as_str());
+        return Err(anyhow::anyhow!("could not reach {target}: {reason}"));
+    }
 
     // Select checks by phase gating.
     let checks = vane_checks::checks::all_checks();
@@ -350,14 +386,16 @@ async fn run_scan_inner(
                 findings.extend(raised);
             }
         }
+        findings = group_pages(consolidate(findings));
         if let (Some((store, _)), Some(id)) = (persistence, run_id) {
             if !cancel.is_cancelled() {
-                findings = consolidate(findings);
                 store.save_findings(id, &findings)?;
                 store.mark_phase_done(id, "passive")?;
             }
         }
     }
+
+    let mut incomplete: Option<String> = None;
 
     // Active checks: insertion-point fan-out with per-item failure budgets.
     let mut active_checks = vane_checks::active_checks::all_active_checks();
@@ -419,114 +457,255 @@ async fn run_scan_inner(
         probe_policy.redirect = vane_core::RedirectPolicy::AuditOnlyFirst;
         let audit_http = vane_http::StackAuditHttp::new(&stack, probe_policy);
         let ip_cfg = config.insertion_points.clone();
-        let fb_cfg = &config.failure_budget;
-        let no_ips: [vane_core::InsertionPoint; 0] = [];
-        let host_checks: Vec<&dyn vane_core::active::ActiveCheck> = active_selected
+        let fb_cfg = config.failure_budget;
+        let concurrency = config.execution.parallelism.max(1);
+        // One hiccup fails everything in flight at once; that alone must not
+        // look like a dead target.
+        let breaker = scheduler::Breaker::new(match fb_cfg.abort_after_consecutive_failures {
+            0 => 0,
+            n => n.max(concurrency as u32 * 3),
+        });
+        let first = scheduler::FirstResponses::default();
+
+        if config.scope.guess_parameters && !cancel.is_cancelled() {
+            let found = params::discover(&result.sitemap.pages, &audit_http, concurrency).await;
+            if !found.is_empty() {
+                on_progress(format!(
+                    "active audit: found unlinked parameters on {} page(s)",
+                    found.len()
+                ));
+                result.sitemap.pages.extend(found);
+            }
+        }
+        if config.scope.submit_forms && !cancel.is_cancelled() {
+            let found = post_only::discover(
+                &result.sitemap.pages,
+                &limits.scope,
+                &audit_http,
+                concurrency,
+            )
+            .await;
+            if !found.is_empty() {
+                on_progress(format!(
+                    "active audit: {} endpoint(s) that only take POST accept XML",
+                    found.len()
+                ));
+                result.sitemap.pages.extend(found);
+            }
+        }
+
+        // Audit items: one per distinct (method, endpoint, parameter set).
+        // Static assets without parameters and repeated parameter shapes on
+        // the same endpoint (`/item?id=1`, `/item?id=2`, …) are audited once.
+        let mut items = scheduler::build_items(&result.sitemap.pages, &ip_cfg, fb_cfg);
+        if !cancel.is_cancelled() {
+            let fixed =
+                scheduler::drop_fixed_path_points(&mut items, &audit_http, concurrency).await;
+            if fixed > 0 {
+                on_progress(format!(
+                    "active audit: {fixed} URL path segment(s) are fixed routes, not inputs"
+                ));
+            }
+        }
+        let skipped_items = result
+            .sitemap
+            .pages
             .iter()
-            .copied()
-            .filter(|c| c.scope() == vane_core::task::CheckScope::Host)
-            .collect();
-        let mut hosts_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for page in &result.sitemap.pages {
-            if cancel.is_cancelled() {
-                on_progress("cancelled".into());
-                break;
-            }
-            if page.exchange.response.is_none() {
-                continue;
-            }
-            let host_key = format!(
-                "{}://{}:{}",
-                page.exchange.request.url.scheme(),
-                page.exchange.request.url.host_str().unwrap_or(""),
-                page.exchange
-                    .request
-                    .url
-                    .port_or_known_default()
-                    .unwrap_or(0)
-            );
-            if hosts_seen.insert(host_key) {
-                for check in &host_checks {
-                    if cancel.is_cancelled() {
-                        break;
+            .filter(|p| p.exchange.response.is_some())
+            .count()
+            .saturating_sub(items.len());
+        let units = scheduler::build_units(&items, &active_selected);
+        // Host-scope checks (including templates) run once per host.
+        let (alone, hosts): (Vec<_>, Vec<_>) =
+            scheduler::first_page_per_host(&result.sitemap.pages)
+                .into_iter()
+                .flat_map(|page| {
+                    active_selected
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.scope() == vane_core::task::CheckScope::Host)
+                        .map(move |(check, _)| scheduler::Work::Host { page, check })
+                })
+                .partition(|w| match w {
+                    scheduler::Work::Host { check, .. } => {
+                        scheduler::runs_alone(active_selected[*check])
                     }
-                    let ctx = vane_core::active::ActiveCheckContext {
-                        exchange: &page.exchange,
-                        insertion_point: None,
-                        insertion_points: &no_ips,
-                        catalog: &catalog,
-                        http: &audit_http,
-                        oast: oast_handle,
-                        stored: stored_ref,
-                    };
-                    let raised = check.run(&ctx).await;
-                    let entry = per_phase.entry(check.phase()).or_insert((0, 0));
-                    entry.0 += 1;
-                    entry.1 += raised.len();
-                    findings.extend(raised);
-                }
-            }
-            let ips = vane_core::derive_insertion_points(&page.exchange.request, &ip_cfg);
-            let budget = std::cell::RefCell::new(vane_core::task::FailureBudget::new(
-                fb_cfg.skip_insertion_point_after,
-                fb_cfg.fail_item_after,
+                    scheduler::Work::Item(_) => false,
+                });
+        on_progress(format!(
+            "active audit: {} item(s) ({} duplicate/static skipped), {} unit(s), concurrency {}",
+            items.len(),
+            skipped_items,
+            alone.len() + hosts.len() + units.len(),
+            concurrency
+        ));
+
+        let sessions = stack.open_sessions(&target).await;
+        if sessions > 1 {
+            on_progress(format!(
+                "session: auditing with {sessions} parallel sessions"
             ));
-            for check in &active_selected {
-                if cancel.is_cancelled() {
-                    break;
+        } else if config.session.enabled && config.session.check_url.is_none() {
+            on_progress(
+                "session: auditing with one session; set session.check_url to allow parallel sessions, which is much faster on servers that handle one request per session"
+                    .into(),
+            );
+        }
+        let lane = scheduler::Lane::new(sessions);
+        let tracker = scheduler::Tracker::new(lane.work_sessions());
+        let proven = scheduler::ProvenHeaders::default();
+        let total = alone.len() + hosts.len() + units.len();
+
+        let pages = &result.sitemap.pages;
+        let run_work = |work: scheduler::Work| {
+            let (items, active_selected) = (&items, &active_selected);
+            let (catalog, audit_http) = (&catalog, &audit_http);
+            let (breaker, lane, first) = (&breaker, &lane, &first);
+            let (tracker, proven) = (&tracker, &proven);
+            let cancel = &cancel;
+            async move {
+                if cancel.is_cancelled() || breaker.tripped() {
+                    return None;
                 }
-                match check.scope() {
-                    vane_core::task::CheckScope::Request => {
-                        let ctx = vane_core::active::ActiveCheckContext {
-                            exchange: &page.exchange,
-                            insertion_point: None,
-                            insertion_points: &ips,
-                            catalog: &catalog,
-                            http: &audit_http,
-                            oast: oast_handle,
-                            stored: stored_ref,
-                        };
-                        let raised = check.run(&ctx).await;
-                        let entry = per_phase.entry(check.phase()).or_insert((0, 0));
-                        entry.0 += 1;
-                        entry.1 += raised.len();
-                        findings.extend(raised);
-                    }
-                    vane_core::task::CheckScope::InsertionPoint => {
-                        for ip in &ips {
-                            if cancel.is_cancelled() {
-                                break;
-                            }
-                            if budget.borrow().item_failed() {
-                                break;
-                            }
-                            if budget.borrow().insertion_point_should_skip() {
-                                budget.borrow_mut().record_insertion_point_abandoned();
-                                continue;
-                            }
-                            let ctx = vane_core::active::ActiveCheckContext {
-                                exchange: &page.exchange,
-                                insertion_point: Some(ip),
-                                insertion_points: &ips,
-                                catalog: &catalog,
-                                http: &audit_http,
-                                oast: oast_handle,
-                                stored: stored_ref,
-                            };
-                            let raised = check.run(&ctx).await;
-                            budget.borrow_mut().record_success();
-                            let entry = per_phase.entry(check.phase()).or_insert((0, 0));
-                            entry.0 += 1;
-                            entry.1 += raised.len();
-                            findings.extend(raised);
+                let http = scheduler::CountingHttp::new(audit_http, breaker, lane);
+                let (exchange, check, ip, ips, http) = match work {
+                    scheduler::Work::Host { page, check } => (
+                        &pages[page].exchange,
+                        active_selected[check],
+                        None,
+                        &[][..],
+                        http.sharing_first(first),
+                    ),
+                    scheduler::Work::Item(u) => {
+                        let item = &items[u.item];
+                        if !item.should_run(u.ip)
+                            || proven.contains(u.check, u.ip.map(|k| &item.ips[k]))
+                        {
+                            return None;
                         }
+                        (
+                            &item.page.exchange,
+                            active_selected[u.check],
+                            u.ip.map(|k| &item.ips[k]),
+                            &item.ips[..],
+                            http,
+                        )
                     }
-                    vane_core::task::CheckScope::Host => {
-                        // Handled once per host above (first observed page for
-                        // each scheme/host/port authority).
+                };
+                let ctx = vane_core::active::ActiveCheckContext {
+                    exchange,
+                    insertion_point: ip,
+                    insertion_points: ips,
+                    catalog,
+                    http: &http,
+                    oast: oast_handle,
+                    stored: stored_ref,
+                };
+                let running = tracker.start(work);
+                let raised = vane_http::in_session(running.session, check.run(&ctx)).await;
+                drop(running);
+                if let scheduler::Work::Item(u) = work {
+                    items[u.item].record(u.ip, http.sent(), http.failed());
+                    if !raised.is_empty() {
+                        proven.record(u.check, ip);
                     }
+                }
+                Some((work, check.phase(), raised))
+            }
+        };
+
+        use futures::StreamExt;
+        let mut results: Vec<(scheduler::Work, Phase, Vec<vane_core::issue::Finding>)> = Vec::new();
+        let mut done = 0;
+        for work in alone {
+            results.extend(run_work(work).await);
+            done += 1;
+        }
+        let mut finished = futures::stream::iter(
+            hosts
+                .into_iter()
+                .chain(units.into_iter().map(scheduler::Work::Item)),
+        )
+        .map(&run_work)
+        // More checks than request slots: a check waiting for a callback
+        // sends nothing, and must not keep the network idle.
+        .buffer_unordered(concurrency * 4);
+        let mut tick = tokio::time::interval(PROGRESS_INTERVAL);
+        tick.tick().await; // the first tick is immediate
+        let mut before = stack.load(&target);
+        loop {
+            tokio::select! {
+                // Requests in flight are dropped; finished work is reported.
+                _ = cancel.cancelled() => break,
+                next = finished.next() => match next {
+                    Some(result) => {
+                        done += 1;
+                        results.extend(result);
+                    }
+                    None => break,
+                },
+                _ = tick.tick() => {
+                    let slowest = tracker
+                        .slowest()
+                        .filter(|(_, elapsed)| *elapsed >= PROGRESS_INTERVAL)
+                        .map(|(work, elapsed)| {
+                            let (check, url) = match work {
+                                scheduler::Work::Host { page, check } => {
+                                    (check, &pages[page].exchange.request.url)
+                                }
+                                scheduler::Work::Item(u) => {
+                                    (u.check, &items[u.item].page.exchange.request.url)
+                                }
+                            };
+                            format!(
+                                "; slowest: {} on {} ({} s)",
+                                active_selected[check].id(),
+                                url.path(),
+                                elapsed.as_secs()
+                            )
+                        })
+                        .unwrap_or_default();
+                    let traffic = stack.load(&target);
+                    let per_second = (traffic.answered - before.answered) as u64
+                        / PROGRESS_INTERVAL.as_secs().max(1);
+                    let refused = traffic.throttled - before.throttled;
+                    let failed = traffic.failed - before.failed;
+                    before = traffic;
+                    let mut pace = format!("; {per_second} req/s");
+                    if refused > 0 {
+                        pace.push_str(&format!(
+                            ", target refused {refused} as too many, now {} at a time",
+                            traffic.parallel
+                        ));
+                    }
+                    if failed > 0 {
+                        pace.push_str(&format!(", {failed} timed out or failed"));
+                    }
+                    on_progress(format!(
+                        "active audit: {done}/{total} ({}%){pace}{slowest}",
+                        done * 100 / total.max(1)
+                    ));
                 }
             }
+        }
+        drop(finished);
+        if breaker.tripped() {
+            incomplete = Some(format!(
+                "active audit stopped after {} consecutive transport failures",
+                breaker.threshold()
+            ));
+            on_progress(format!(
+                "active audit stopped early: {} consecutive transport failures (target unresponsive, blocking, or rate limiting)",
+                breaker.threshold()
+            ));
+        }
+        // Deterministic order regardless of completion order.
+        results.sort_by_key(|(work, _, _)| work.order());
+        for (_, phase, raised) in results {
+            let entry = per_phase.entry(phase).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += raised.len();
+            findings.extend(raised);
         }
 
         // Second-order pass: re-fetch every discovered page and look for any
@@ -541,6 +720,7 @@ async fn run_scan_inner(
                     &catalog,
                     &cancel,
                     &on_progress,
+                    concurrency,
                 )
                 .await;
                 if !hits.is_empty() {
@@ -569,6 +749,7 @@ async fn run_scan_inner(
     }
 
     if cancel.is_cancelled() {
+        incomplete = Some("scan cancelled before completion; findings are partial".into());
         if let (Some((store, _)), Some(id)) = (persistence, run_id) {
             let state = match store.run(id)? {
                 Some(meta) => format!("run #{id} left unfinished for {}", meta.target),
@@ -596,7 +777,7 @@ async fn run_scan_inner(
         })
         .collect();
 
-    let findings = consolidate(findings);
+    let findings = group_pages(consolidate(findings));
     on_progress(format!("{} findings after consolidation", findings.len()));
 
     let page_count = result.sitemap.pages.len();
@@ -615,6 +796,7 @@ async fn run_scan_inner(
         findings,
         coverage,
         session: session_info,
+        incomplete,
     };
     Ok(InnerOutput {
         scan,
@@ -654,6 +836,12 @@ async fn crawl_target(
         result.sitemap.pages.len(),
         result.errors.len()
     ));
+    if result.unvisited > 0 {
+        on_progress(format!(
+            "crawl stopped at its limit with {} known address(es) not visited; raise execution.crawl_max_pages (now {}) or crawl_time_limit to cover them",
+            result.unvisited, limits.max_pages
+        ));
+    }
     result
 }
 
@@ -728,6 +916,9 @@ fn oast_late_finding(
 /// registered stored marker in an executable position. A hit is reported
 /// against the *injection* URL/parameter (where the fix belongs), with the
 /// injection exchange and the detonation exchange as evidence.
+/// How often a running active audit reports its progress.
+const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn revisit_stored(
     registry: &StoredRegistry,
     pages: &[vane_crawl::CrawledPage],
@@ -735,6 +926,7 @@ async fn revisit_stored(
     catalog: &dyn Catalog,
     cancel: &CancellationToken,
     on_progress: &impl Fn(String),
+    concurrency: usize,
 ) -> Vec<Finding> {
     let probes = registry.probes();
     if probes.is_empty() || pages.is_empty() {
@@ -746,25 +938,38 @@ async fn revisit_stored(
         pages.len()
     ));
 
+    use futures::StreamExt;
     let mut findings = Vec::new();
-    for page in pages {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let request = page.exchange.request.clone();
-        let Ok(response) = http.send(request.clone()).await else {
+    let mut fetched = futures::stream::iter(pages)
+        .map(|page| async move {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let request = page.exchange.request.clone();
+            let response = http.send(request.clone()).await.ok()?;
+            Some((request, response))
+        })
+        .buffered(concurrency);
+    while let Some(fetched) = fetched.next().await {
+        let Some((request, response)) = fetched else {
             continue;
         };
+        // Markup in JSON or plain text is data to a browser, not a page.
+        if !vane_checks::active_checks::renders_as_html(&response) {
+            continue;
+        }
         let page_url = request.url.as_str().to_string();
+        // Most pages carry no marker at all; only parse those that do.
+        let lower = String::from_utf8_lossy(response.body()).to_ascii_lowercase();
         for probe in &probes {
+            if !lower.contains(&probe.marker.to_ascii_lowercase()) {
+                continue;
+            }
             if !vane_checks::reflection::detonates(response.body(), probe.marker.as_bytes()) {
                 continue;
             }
-            // Reflected on the same URL it was injected into: that is the
-            // reflected-XSS check's finding, not a stored one.
-            if probe.reflected_at_injection && page_url == probe.injection_url {
-                continue;
-            }
+            // The revisit request does not carry the marker, so its presence
+            // proves storage, also on the page it was submitted to.
             let Ok(injection_url) = url::Url::parse(&probe.injection_url) else {
                 continue;
             };
@@ -829,6 +1034,74 @@ pub fn consolidate(mut findings: Vec<Finding>) -> Vec<Finding> {
     out
 }
 
+/// Report one problem that shows on many pages once, listing the pages.
+///
+/// Two findings are the same problem when nothing but the page differs: the
+/// same issue with the same text (a header missing everywhere), or the same
+/// issue in the same parameter of the same path, unless another parameter has
+/// a different value there (`?page=a&user=` and `?page=b&user=` may be handled
+/// by different code).
+pub fn group_pages(findings: Vec<Finding>) -> Vec<Finding> {
+    const LISTED: usize = 10;
+    type Others = std::collections::BTreeSet<(String, String)>;
+    // The page and what identifies the problem there, plus the values of the
+    // other parameters.
+    let place = |f: &Finding| -> (String, Others) {
+        let mut url = f.url.clone();
+        url.set_fragment(None);
+        let Some(parameter) = &f.parameter else {
+            let origin = url.origin().ascii_serialization();
+            return (format!("{origin}\n{}", f.detail), Others::new());
+        };
+        let others = url
+            .query_pairs()
+            .filter(|(name, _)| name != parameter.as_str())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        url.set_query(None);
+        (format!("{url}\n{parameter}"), others)
+    };
+    // Issue, severity, and place, with the groups already open there.
+    type Known = HashMap<(u32, &'static str, String), Vec<(usize, Others)>>;
+    let mut known = Known::new();
+    let mut groups: Vec<(Finding, Vec<String>)> = Vec::new();
+    for f in findings {
+        let (key, others) = place(&f);
+        let same = known
+            .entry((f.issue_def_id, f.severity.as_str(), key))
+            .or_default();
+        let at = same
+            .iter()
+            .find(|(_, o)| o.is_subset(&others) || others.is_subset(o))
+            .map(|(at, _)| *at);
+        if let Some(at) = at {
+            let (kept, pages) = &mut groups[at];
+            kept.confidence = kept.confidence.max(f.confidence);
+            pages.push(f.url[url::Position::BeforePath..].to_string());
+        } else {
+            same.push((groups.len(), others));
+            groups.push((f, Vec::new()));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(mut f, others)| {
+            if !others.is_empty() {
+                let more = match others.len().saturating_sub(LISTED) {
+                    0 => String::new(),
+                    n => format!(", and {n} more"),
+                };
+                f.detail.push_str(&format!(
+                    " Also on {} other page(s): {}{more}.",
+                    others.len(),
+                    others[..others.len().min(LISTED)].join(", ")
+                ));
+            }
+            f
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,5 +1147,34 @@ mod tests {
         let a = finding_with("http://t.test/a", Confidence::Firm);
         let b = finding_with("http://t.test/b", Confidence::Firm);
         assert_eq!(consolidate(vec![a, b]).len(), 2);
+    }
+
+    #[test]
+    fn one_problem_on_many_pages_is_one_finding() {
+        let at = |url: &str, parameter: Option<&str>| {
+            let mut f = finding_with(url, Confidence::Firm);
+            f.parameter = parameter.map(String::from);
+            f
+        };
+        let headers = (0..14).map(|n| at(&format!("http://t.test/p{n}"), None));
+        let out = group_pages(headers.collect());
+        assert_eq!(out.len(), 1);
+        assert!(out[0].detail.contains("Also on 13 other page(s): /p1, "));
+        assert!(out[0].detail.contains("and 3 more"), "{}", out[0].detail);
+
+        let out = group_pages(vec![
+            at("http://t.test/i.php?page=a", Some("page")),
+            at("http://t.test/i.php?page=b", Some("page")),
+            at("http://t.test/i.php?page=a&user=x", Some("user")),
+            at("http://t.test/i.php?page=b&user=x", Some("user")),
+        ]);
+        assert_eq!(out.len(), 3, "`user` on two pages may be two bugs");
+        let out2 = group_pages(vec![
+            at("http://t.test/c?cat=a", Some("cat")),
+            at("http://t.test/c?cat=a&term=x", Some("cat")),
+        ]);
+        assert_eq!(out2.len(), 1, "an extra parameter is the same page");
+        // Grouping again changes nothing.
+        assert_eq!(group_pages(out).len(), 3);
     }
 }

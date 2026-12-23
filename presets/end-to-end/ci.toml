@@ -6,9 +6,7 @@ medium_active = false
 intrusive_active = false
 
 [execution]
-speed = "fast"
 accuracy = "minimise_false_positives"
-max_requests_per_second = 50.0
 crawl_max_depth = 2
 crawl_max_pages = 25
 

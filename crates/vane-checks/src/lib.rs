@@ -6,13 +6,17 @@
 
 pub mod active_checks;
 pub mod active_extra;
+pub mod active_more;
 pub mod blind_checks;
 pub mod catalog;
 pub mod checks;
+pub mod diff;
 pub mod helpers;
 pub mod injection;
 pub mod passive_extra;
+pub mod passive_more;
 pub mod reflection;
 pub mod smuggling;
+pub mod timing;
 
 pub use catalog::TomlCatalog;

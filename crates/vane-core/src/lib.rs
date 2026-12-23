@@ -11,6 +11,7 @@ pub mod derive;
 pub mod http;
 pub mod insertion;
 pub mod issue;
+pub mod json_spans;
 pub mod oast;
 pub mod phase;
 pub mod preset;
@@ -22,7 +23,7 @@ pub use check::{Catalog, Check, CheckContext, IssueDef};
 pub use config::{
     ApiConfig, ExecutionConfig, FailureBudgetConfig, InsertionPointConfig, OastConfig, ProxyConfig,
     RedirectPolicy, RewriteConfig, RewriteDirection, RewritePart, RewriteRule, ScanConfig,
-    SelectionConfig, SessionConfig,
+    ScopeConfig, SelectionConfig, SessionConfig,
 };
 pub use derive::derive_insertion_points;
 pub use http::{

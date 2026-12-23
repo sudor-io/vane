@@ -193,7 +193,7 @@ impl Check for NoSniffMissing {
         } else {
             vec![ctx.finding(
                 self.issue_def_id(),
-                format!("Response with Content-Type '{ct}' lacks X-Content-Type-Options: nosniff."),
+                "Response lacks X-Content-Type-Options: nosniff.".to_string(),
                 Confidence::Firm,
             )]
         }

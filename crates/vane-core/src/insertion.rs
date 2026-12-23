@@ -87,6 +87,9 @@ pub struct InsertionPoint {
     /// leave this empty; location-swapping points append `<sep><name>=` to a
     /// location that did not already carry the parameter.
     pub prefix: Vec<u8>,
+    /// Bytes emitted immediately after the payload (e.g. the `\r\n` that
+    /// terminates a synthesised header line).
+    pub suffix: Vec<u8>,
     /// When set, `build_request` introduces a form body (adding a form
     /// `Content-Type` header) so a parameter can be swapped into a request
     /// that had no body to begin with.
@@ -94,6 +97,22 @@ pub struct InsertionPoint {
 }
 
 impl InsertionPoint {
+    /// The original value as text a payload can be appended to. Form encoding
+    /// writes a space as `+`, which would otherwise be taken for a plus sign
+    /// when the payload is encoded; `%XX` escapes are kept as they are. JSON
+    /// strings come without quotes and escapes.
+    pub fn original_text(&self) -> String {
+        let text = String::from_utf8_lossy(&self.base_value).into_owned();
+        match self.kind {
+            InsertionKind::ParamUrl | InsertionKind::ParamBody => text.replace('+', "%20"),
+            InsertionKind::ParamJson => match serde_json::from_str(&text) {
+                Ok(serde_json::Value::String(value)) => value,
+                _ => text,
+            },
+            _ => text,
+        }
+    }
+
     /// An ordinary point: the payload replaces `range`.
     pub fn splice(
         kind: InsertionKind,
@@ -107,6 +126,7 @@ impl InsertionPoint {
             base_value,
             range,
             prefix: Vec::new(),
+            suffix: Vec::new(),
             create_form_body: false,
         }
     }
@@ -126,16 +146,39 @@ impl InsertionPoint {
             base_value: Vec::new(),
             range: position..position,
             prefix,
+            suffix: Vec::new(),
             create_form_body,
+        }
+    }
+
+    /// A synthesised header line: `<prefix><payload><suffix>` inserted at
+    /// `position` (normally the start of the head's terminating CRLF, with
+    /// `suffix = "\r\n"` so the blank line that ends the head survives).
+    pub fn added_header(
+        kind: InsertionKind,
+        name: impl Into<String>,
+        position: usize,
+        prefix: Vec<u8>,
+    ) -> Self {
+        Self {
+            kind,
+            name: name.into(),
+            base_value: Vec::new(),
+            range: position..position,
+            prefix,
+            suffix: b"\r\n".to_vec(),
+            create_form_body: false,
         }
     }
 
     /// Build the payload-bearing request for `base` by splicing `payload`
     /// (with this point's prefix) into its range.
     pub fn build_request(&self, base: &Request, payload: &[u8]) -> Request {
-        let mut injected = Vec::with_capacity(self.prefix.len() + payload.len());
+        let mut injected =
+            Vec::with_capacity(self.prefix.len() + payload.len() + self.suffix.len());
         injected.extend_from_slice(&self.prefix);
         injected.extend_from_slice(payload);
+        injected.extend_from_slice(&self.suffix);
         if self.create_form_body {
             return build_with_form_body(base, &injected);
         }

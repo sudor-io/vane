@@ -62,7 +62,12 @@ impl CookieJar {
     /// Build the `Cookie` header value for `url`, merging any cookie header the
     /// caller already set. Jar cookies win on name collision (the session is
     /// authoritative over caller-supplied defaults).
-    pub fn apply(&self, url: &Url, existing: Option<&str>) -> Option<String> {
+    pub fn apply(
+        &self,
+        url: &Url,
+        existing: Option<&str>,
+        include_globals: bool,
+    ) -> Option<String> {
         let mut pairs: BTreeMap<String, String> = BTreeMap::new();
         if let Some(header) = existing {
             for part in header.split(';') {
@@ -74,7 +79,9 @@ impl CookieJar {
                 }
             }
         }
-        pairs.extend(self.globals.clone());
+        if include_globals {
+            pairs.extend(self.globals.clone());
+        }
 
         if let (Some(host), path) = (url.host_str(), url.path()) {
             let host = host.to_ascii_lowercase();
@@ -238,10 +245,11 @@ mod tests {
         let login = url("http://app.test/login");
         jar.store_set_cookie(&login, "sid=abc; Path=/; HttpOnly");
         assert_eq!(
-            jar.apply(&url("http://app.test/account"), None).as_deref(),
+            jar.apply(&url("http://app.test/account"), None, true)
+                .as_deref(),
             Some("sid=abc")
         );
-        assert_eq!(jar.apply(&url("http://other.test/"), None), None);
+        assert_eq!(jar.apply(&url("http://other.test/"), None, true), None);
     }
 
     #[test]
@@ -249,19 +257,27 @@ mod tests {
         let mut jar = CookieJar::default();
         jar.store_set_cookie(&url("http://app.test/"), "sid=abc; Domain=.test");
         assert_eq!(
-            jar.apply(&url("http://api.app.test/x"), None).as_deref(),
+            jar.apply(&url("http://api.app.test/x"), None, true)
+                .as_deref(),
             Some("sid=abc")
         );
-        assert_eq!(jar.apply(&url("http://badexample.example/"), None), None);
+        assert_eq!(
+            jar.apply(&url("http://badexample.example/"), None, true),
+            None
+        );
     }
 
     #[test]
     fn path_scoping() {
         let mut jar = CookieJar::default();
         jar.store_set_cookie(&url("http://app.test/admin/login"), "a=1; Path=/admin");
-        assert!(jar.apply(&url("http://app.test/admin/x"), None).is_some());
-        assert!(jar.apply(&url("http://app.test/adminx"), None).is_none());
-        assert!(jar.apply(&url("http://app.test/"), None).is_none());
+        assert!(jar
+            .apply(&url("http://app.test/admin/x"), None, true)
+            .is_some());
+        assert!(jar
+            .apply(&url("http://app.test/adminx"), None, true)
+            .is_none());
+        assert!(jar.apply(&url("http://app.test/"), None, true).is_none());
     }
 
     #[test]
@@ -269,14 +285,14 @@ mod tests {
         let mut jar = CookieJar::default();
         jar.store_set_cookie(&url("http://app.test/"), "sid=abc; Path=/");
         jar.store_set_cookie(&url("http://app.test/"), "sid=; Path=/; Max-Age=0");
-        assert!(jar.apply(&url("http://app.test/"), None).is_none());
+        assert!(jar.apply(&url("http://app.test/"), None, true).is_none());
     }
 
     #[test]
     fn secure_cookies_need_https() {
         let mut jar = CookieJar::default();
         jar.store_set_cookie(&url("http://app.test/"), "sid=abc; Secure");
-        assert!(jar.apply(&url("http://app.test/"), None).is_none());
+        assert!(jar.apply(&url("http://app.test/"), None, true).is_none());
     }
 
     #[test]
@@ -285,7 +301,7 @@ mod tests {
         jar.set_global("theme", "dark");
         jar.store_set_cookie(&url("http://app.test/"), "sid=new");
         let merged = jar
-            .apply(&url("http://app.test/"), Some("sid=old; lang=en"))
+            .apply(&url("http://app.test/"), Some("sid=old; lang=en"), true)
             .unwrap();
         assert!(merged.contains("sid=new"), "{merged}");
         assert!(merged.contains("lang=en"), "{merged}");

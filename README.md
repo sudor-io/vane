@@ -15,9 +15,9 @@ seeding, resumable storage, and CI-ready reporting.
 
 **Experimental public preview — v0.1.0 (pre-1.0).**
 
-The repository contains a 13-crate Rust workspace, 60 built-in checks (24
-passive and 36 active) backed by 55 issue definitions, and a workspace test
-suite with 282 tests. The CI workflow runs formatting, clippy, workspace tests,
+The repository contains a 13-crate Rust workspace, 79 built-in checks (34
+passive and 45 active) backed by 72 issue definitions, and a workspace test
+suite with 414 tests. The CI workflow runs formatting, clippy, workspace tests,
 and a release build.
 
 Internal tests and local fixtures verify expected behavior in this repository;
@@ -31,7 +31,7 @@ The CLI, configuration schema, and library APIs may change before 1.0.
 - **Crawling and sessions** — same-origin HTML/robots/sitemap crawling,
   authenticated login and re-authentication, cookie jar, and OpenAPI 3.x /
   Swagger 2.0 (JSON/YAML) API seed requests.
-- **Passive and active auditing** — 60 built-in checks covering header and
+- **Passive and active auditing** — 79 built-in checks covering header and
   cookie hygiene, content security policy, CORS, credentials, JWT, reflected
   and stored XSS, error/boolean/time-based SQL injection, path traversal, open
   redirects, template and expression injection, GraphQL introspection and
@@ -185,10 +185,12 @@ reports locally with the quick-start fixture above.
 - **Platform coverage:** Linux x86_64 is the tested platform; prebuilt v0.1.0
   binaries exist only for Linux x86_64 (glibc 2.34+).
 - **API import:** one OpenAPI 3.x/Swagger 2.0 spec per scan, local `$ref`s only,
-  first server only, and JSON or form-urlencoded bodies. Postman, HAR,
-  WSDL/SOAP, and GraphQL schema import are not implemented.
-- **Browser and JavaScript scope:** no headless DOM execution, static JavaScript
-  endpoint extraction, or dynamic browser rendering.
+  first server only, and JSON or form-urlencoded bodies. Postman, HAR, and
+  WSDL/SOAP import are not implemented. GraphQL operations are read from the
+  server's introspection answer, not from a schema file.
+- **Browser and JavaScript scope:** API calls are read from JavaScript source,
+  but pages are not rendered: there is no headless browser, so DOM-based XSS
+  and content that only appears after scripts run are not covered.
 - **Extensions:** no scripting runtime or WASM check sandbox; Nuclei support
   covers a documented HTTP template subset only.
 - **Operations:** no distributed queue mode, Prometheus metrics export, or

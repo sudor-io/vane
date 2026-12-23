@@ -17,6 +17,8 @@ vane-oast = { path = "../vane-oast" }
 vane-store = { path = "../vane-store" }
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
+futures = "0.3"
+regex = "1"
 anyhow = { workspace = true }
 bytes = { workspace = true }
 url = { workspace = true }

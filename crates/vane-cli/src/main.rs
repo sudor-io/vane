@@ -179,6 +179,9 @@ struct FuzzArgs {
     /// Built-in preset id or TOML path (HTTP policy + insertion derivation).
     #[arg(long)]
     preset: Option<String>,
+    /// Request pace options.
+    #[command(flatten)]
+    pace: PaceArgs,
     /// List derived insertion points and exit (no payloads needed).
     #[arg(long)]
     list_positions: bool,
@@ -248,6 +251,157 @@ struct FuzzArgs {
     rewrite: RewriteArgs,
 }
 
+/// Scan pace. The default is as fast as the target keeps up; these options
+/// only slow it down (or fine-tune it).
+#[derive(Args)]
+struct PaceArgs {
+    /// Scan pace: `fast` (default; 40 requests in flight, no rate cap, backs
+    /// off by itself when the target struggles), `normal` (10 in flight, 50
+    /// requests/second), or `slow` (2 in flight, 10 requests/second).
+    #[arg(long, value_name = "PACE")]
+    speed: Option<vane_core::config::Speed>,
+    /// Cap the request rate at N requests per second (0 = no cap).
+    #[arg(long, value_name = "N")]
+    rate: Option<f64>,
+    /// Maximum requests in flight.
+    #[arg(long, value_name = "N")]
+    concurrency: Option<usize>,
+}
+
+impl PaceArgs {
+    fn apply(&self, cfg: &mut vane_core::ScanConfig) -> anyhow::Result<()> {
+        if let Some(speed) = self.speed {
+            cfg.set_speed(speed);
+        }
+        if let Some(rate) = self.rate {
+            if !rate.is_finite() || rate < 0.0 {
+                anyhow::bail!("--rate must be 0 or a positive number, got {rate}");
+            }
+            cfg.execution.max_requests_per_second = (rate > 0.0).then_some(rate);
+        }
+        if let Some(n) = self.concurrency {
+            if n == 0 {
+                anyhow::bail!("--concurrency must be at least 1");
+            }
+            cfg.execution.parallelism = n;
+            cfg.execution.per_host_concurrency = n;
+            cfg.scope.crawl_concurrency = n;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Subcommand)]
+enum TemplatesAction {
+    /// Load every template under the given files/directories (recursively)
+    /// and report how many are supported, how many load with ignored
+    /// request keys, and the most common reasons the rest are skipped.
+    Check {
+        /// Template files or directories.
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Number of skip reasons / ignored keys to list.
+        #[arg(long, default_value_t = 25)]
+        top: usize,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Template variable `name=value` (repeatable).
+        #[arg(long = "var", value_name = "NAME=VALUE")]
+        vars: Vec<String>,
+        /// Also print every skipped file with its full reason.
+        #[arg(long)]
+        list_skipped: bool,
+    },
+}
+
+/// Parse repeated `--var name=value` arguments.
+fn parse_template_vars(
+    raw: &[String],
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for item in raw {
+        let Some((name, value)) = item.split_once('=') else {
+            anyhow::bail!("--var expects NAME=VALUE, got '{item}'");
+        };
+        let name = name.trim();
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|c| c.is_whitespace() || c == '{' || c == '}')
+        {
+            anyhow::bail!("--var name '{name}' is not a valid variable name");
+        }
+        out.insert(name.to_string(), value.to_string());
+    }
+    Ok(out)
+}
+
+/// The specific missing capability named in a loader error, e.g.
+/// `helper function md5` or `variable body_1`.
+fn missing_capability(reason: &str) -> Option<String> {
+    const MARKERS: &[(&str, &str)] = &[
+        ("unsupported Nuclei helper function '", "helper function"),
+        ("unknown placeholder/variable '", "variable"),
+        ("unsupported Nuclei template feature '", "template feature"),
+        (
+            "unsupported Nuclei matcher/extractor part '",
+            "matcher/extractor part",
+        ),
+        ("unsupported Nuclei extractor type '", "extractor type"),
+        ("unsupported Nuclei matcher type '", "matcher type"),
+    ];
+    for (marker, label) in MARKERS {
+        if let Some(i) = reason.rfind(marker) {
+            let rest = &reason[i + marker.len()..];
+            let item: String = rest.chars().take_while(|c| *c != '\'').collect();
+            return Some(format!("{label} {item}"));
+        }
+    }
+    None
+}
+
+/// Collapse a loader error into a groupable reason: drop the per-file
+/// context prefix and replace quoted specifics with `…`.
+fn skip_reason_bucket(reason: &str) -> String {
+    let core = reason
+        .split(": ")
+        .skip_while(|part| part.starts_with("loading Nuclei template") || part.starts_with('/'))
+        .collect::<Vec<_>>()
+        .join(": ");
+    let core = if core.is_empty() {
+        reason.to_string()
+    } else {
+        core
+    };
+    let mut out = String::with_capacity(core.len());
+    let mut in_quote: Option<char> = None;
+    for ch in core.chars() {
+        match in_quote {
+            Some(q) if ch == q => {
+                out.push('…');
+                out.push(ch);
+                in_quote = None;
+            }
+            Some(_) => {}
+            None if ch == '\'' || ch == '`' || ch == '"' => {
+                out.push(ch);
+                in_quote = Some(ch);
+            }
+            None => out.push(if ch.is_ascii_digit() { '#' } else { ch }),
+        }
+    }
+    let mut collapsed = String::new();
+    for ch in out.chars() {
+        if !(ch == '#' && collapsed.ends_with('#')) {
+            collapsed.push(ch);
+        }
+    }
+    collapsed.chars().take(160).collect()
+}
+
+// Parsed once per process; variant size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
     /// Send one raw HTTP request file through the scoped HTTP stack.
@@ -278,6 +432,11 @@ enum Commands {
     Phases {
         /// Built-in preset id or a TOML path (defaults to the registry default).
         preset: Option<String>,
+    },
+    /// Inspect YAML HTTP template libraries without scanning.
+    Templates {
+        #[command(subcommand)]
+        action: TemplatesAction,
     },
     /// List the built-in named presets (metadata, flags, order, tags, phases).
     Presets {
@@ -319,6 +478,13 @@ enum Commands {
         /// (default: template x-vane-phase or A2).
         #[arg(long = "nuclei-phase", value_name = "PHASE")]
         nuclei_phase: Option<String>,
+        /// Template variable `name=value` (repeatable): supplies inputs such
+        /// as credentials or tokens that templates expect from the user.
+        #[arg(long = "var", value_name = "NAME=VALUE")]
+        template_vars: Vec<String>,
+        /// Scan pace options.
+        #[command(flatten)]
+        pace: PaceArgs,
         /// TLS client options for HTTPS targets.
         #[command(flatten)]
         tls: TlsArgs,
@@ -587,6 +753,7 @@ async fn run_fuzz(args: FuzzArgs) -> Result<()> {
     if !args.follow_redirects {
         cfg.execution.redirect = RedirectPolicy::Never;
     }
+    args.pace.apply(&mut cfg)?;
     args.tls.apply(&mut cfg);
     args.http.apply(&mut cfg)?;
     args.proxy.apply(&mut cfg);
@@ -761,7 +928,10 @@ async fn main() -> Result<()> {
             proxy.apply(&mut cfg);
             rewrite.apply(&mut cfg)?;
             let stack = HttpStack::new(&cfg)?;
-            let policy = SendPolicy::from_config(&cfg);
+            let mut policy = SendPolicy::from_config(&cfg);
+            // One request the user typed: follow it wherever it leads
+            // (configured credentials still stay on the original origin).
+            policy.follow_off_site = true;
             let started = Instant::now();
             let resp = stack.send(request, &policy).await?;
             let total = started.elapsed();
@@ -814,6 +984,108 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Templates {
+            action:
+                TemplatesAction::Check {
+                    paths,
+                    top,
+                    json,
+                    vars,
+                    list_skipped,
+                },
+        } => {
+            let vars = parse_template_vars(&vars)?;
+            let audit = vane_dsl::nuclei::audit_templates_with_vars(&paths, &vars)?;
+            let total = audit.files.len();
+            let loaded = audit.loaded();
+            let exact = audit.loaded_exact();
+            let mut reasons: std::collections::BTreeMap<String, usize> = Default::default();
+            let mut missing: std::collections::BTreeMap<String, usize> = Default::default();
+            let mut ignored: std::collections::BTreeMap<String, usize> = Default::default();
+            for (_, outcome) in &audit.files {
+                match outcome {
+                    vane_dsl::nuclei::TemplateOutcome::Skipped { reason } => {
+                        *reasons.entry(skip_reason_bucket(reason)).or_default() += 1;
+                        if let Some(item) = missing_capability(reason) {
+                            *missing.entry(item).or_default() += 1;
+                        }
+                    }
+                    vane_dsl::nuclei::TemplateOutcome::Loaded { ignored_keys } => {
+                        for k in ignored_keys {
+                            *ignored.entry(k.clone()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            let mut reasons: Vec<(String, usize)> = reasons.into_iter().collect();
+            reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            if list_skipped {
+                for (path, outcome) in &audit.files {
+                    if let vane_dsl::nuclei::TemplateOutcome::Skipped { reason } = outcome {
+                        eprintln!("{}\t{}", path.display(), reason.replace('\n', " "));
+                    }
+                }
+            }
+            let mut missing: Vec<(String, usize)> = missing.into_iter().collect();
+            missing.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let mut ignored: Vec<(String, usize)> = ignored.into_iter().collect();
+            ignored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let pct = |n: usize| {
+                if total == 0 {
+                    0.0
+                } else {
+                    n as f64 * 100.0 / total as f64
+                }
+            };
+            if json {
+                let out = serde_json::json!({
+                    "files": total,
+                    "loaded": loaded,
+                    "loaded_exact": exact,
+                    "loaded_with_ignored_keys": loaded - exact,
+                    "skipped": total - loaded,
+                    "skip_reasons": reasons.iter().take(top).map(|(r, n)| serde_json::json!({"reason": r, "count": n})).collect::<Vec<_>>(),
+                    "missing_capabilities": missing.iter().take(top).map(|(m, n)| serde_json::json!({"item": m, "count": n})).collect::<Vec<_>>(),
+                    "ignored_keys": ignored.iter().take(top).map(|(k, n)| serde_json::json!({"key": k, "count": n})).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("templates: {total}");
+                println!(
+                    "  loaded, fully supported:      {exact:>6} ({:.1}%)",
+                    pct(exact)
+                );
+                println!(
+                    "  loaded, some keys ignored:    {:>6} ({:.1}%)",
+                    loaded - exact,
+                    pct(loaded - exact)
+                );
+                println!(
+                    "  skipped:                      {:>6} ({:.1}%)",
+                    total - loaded,
+                    pct(total - loaded)
+                );
+                if !reasons.is_empty() {
+                    println!("\ntop skip reasons:");
+                    for (r, n) in reasons.iter().take(top) {
+                        println!("  {n:>6}  {r}");
+                    }
+                }
+                if !missing.is_empty() {
+                    println!("\nmost-needed missing capabilities (templates blocked):");
+                    for (m, n) in missing.iter().take(top) {
+                        println!("  {n:>6}  {m}");
+                    }
+                }
+                if !ignored.is_empty() {
+                    println!("\ntop ignored request keys:");
+                    for (k, n) in ignored.iter().take(top) {
+                        println!("  {n:>6}  {k}");
+                    }
+                }
+            }
+            Ok(())
+        }
         Commands::Presets { json } => {
             let registry = vane_core::preset::PresetRegistry::embedded();
             if json {
@@ -857,6 +1129,8 @@ async fn main() -> Result<()> {
             checks,
             nuclei_templates,
             nuclei_phase,
+            template_vars,
+            pace,
             tls,
             http,
             proxy,
@@ -902,9 +1176,21 @@ async fn main() -> Result<()> {
             };
             let mut nuclei_oast = false;
             if !nuclei_templates.is_empty() {
-                let report = vane_dsl::nuclei::load_nuclei_templates_lenient(&nuclei_templates)?;
-                for (path, reason) in &report.skipped {
+                let vars = parse_template_vars(&template_vars)?;
+                let report = vane_dsl::nuclei::load_nuclei_templates_lenient_with_vars(
+                    &nuclei_templates,
+                    &vars,
+                )?;
+                const SHOWN: usize = 5;
+                for (path, reason) in report.skipped.iter().take(SHOWN) {
+                    let reason = reason.lines().next().unwrap_or_default();
                     eprintln!("· skipped Nuclei template {}: {reason}", path.display());
+                }
+                if report.skipped.len() > SHOWN {
+                    eprintln!(
+                        "· skipped {} more template(s); run `vane templates check --list-skipped` for reasons",
+                        report.skipped.len() - SHOWN
+                    );
                 }
                 let loaded = report.checks.len();
                 for check in report.checks {
@@ -928,6 +1214,7 @@ async fn main() -> Result<()> {
                 cfg.oast.enabled = true;
                 eprintln!("· OAST listener enabled for Nuclei interactsh placeholders");
             }
+            pace.apply(&mut cfg)?;
             tls.apply(&mut cfg);
             http.apply(&mut cfg)?;
             proxy.apply(&mut cfg);
@@ -1005,6 +1292,9 @@ async fn main() -> Result<()> {
             );
             if let Some(session) = &output.session {
                 println!("session: {}", session.message);
+            }
+            if let Some(reason) = &output.incomplete {
+                eprintln!("warning: incomplete scan: {reason}");
             }
             for (sev, n) in vane_report::severity_counts(&output.findings) {
                 println!("  {sev}: {n}");

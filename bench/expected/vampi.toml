@@ -1,0 +1,15 @@
+# Expected findings for VAmPI (http://127.0.0.1:5002) seeded from its OpenAPI.
+target = "http://127.0.0.1:5002/"
+preset = "medium"
+openapi = "http://127.0.0.1:5002/openapi.json"
+
+[[must]]
+name = "SQL injection in /users/v1/{username}"
+id = 1049088
+url = "/users/v1/"
+
+[[must]]
+name = "Verbose error / debug output"
+id = 9000400
+url = "."
+optional = true

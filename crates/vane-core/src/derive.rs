@@ -43,6 +43,33 @@ pub fn derive_insertion_points(req: &Request, cfg: &InsertionPointConfig) -> Vec
     if kinds.contains("url_path_filename") {
         derive_path_filename(raw, parsed, &mut ips);
     }
+    if kinds.contains("url_path_folder") {
+        derive_path_folders(raw, parsed, &mut ips);
+    }
+    if kinds.contains("param_name_url") {
+        derive_param_names(raw, parsed, false, &mut ips);
+    }
+    if kinds.contains("param_name_body") {
+        derive_param_names(raw, parsed, true, &mut ips);
+    }
+    if kinds.contains("param_xml") || kinds.contains("param_xml_attr") {
+        derive_xml(
+            raw,
+            parsed,
+            kinds.contains("param_xml"),
+            kinds.contains("param_xml_attr"),
+            &mut ips,
+        );
+    }
+    if kinds.contains("param_multipart") {
+        derive_multipart(raw, parsed, &mut ips);
+    }
+    if kinds.contains("graphql") {
+        derive_graphql(raw, parsed, &mut ips);
+    }
+    if kinds.contains("header") {
+        derive_added_headers(raw, parsed, kinds.contains("header_extended"), &mut ips);
+    }
 
     // Recursive derivation (JSON containing a URL containing a param, …) and
     // cross-location swapping run as transform stages over the derived set.
@@ -192,50 +219,43 @@ fn derive_cookies(raw: &[u8], parsed: &ParsedRequest, ips: &mut Vec<InsertionPoi
 }
 
 fn derive_json(raw: &[u8], parsed: &ParsedRequest, ips: &mut Vec<InsertionPoint>) {
-    let is_json = parsed
-        .headers
-        .iter()
-        .find(|h| h.name == "content-type")
-        .map(|h| h.value.contains("json"))
+    let is_json = header_value(parsed, "content-type")
+        .map(|v| v.contains("json"))
         .unwrap_or(false);
     if !is_json {
         return;
     }
-    let body = &parsed.body;
-    let Ok(body_str) = std::str::from_utf8(&raw[body.start..body.end]) else {
+    let body = parsed.body.clone();
+    if body.end > raw.len() || body.start >= body.end {
         return;
-    };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(body_str)
-    else {
-        return;
-    };
-    for (k, v) in map {
-        let literal: Option<String> = match v {
-            serde_json::Value::String(s) => Some(format!("\"{s}\"")),
-            serde_json::Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        };
-        let Some(literal) = literal else { continue };
-        let needle = format!("\"{k}\"");
-        let Some(kpos) = find_subslice(raw, needle.as_bytes(), body.start) else {
-            continue;
-        };
-        let mut i = kpos + needle.len();
-        while i < body.end && (raw[i] == b' ' || raw[i] == b':') {
-            i += 1;
-        }
-        if raw[i..body.end].starts_with(literal.as_bytes()) {
-            ips.push(InsertionPoint::splice(
-                InsertionKind::ParamJson,
-                k.clone(),
-                literal.clone().into_bytes(),
-                i..i + literal.len(),
-            ));
-        }
+    }
+    for leaf in crate::json_spans::leaves(&raw[body.clone()]) {
+        let range = body.start + leaf.range.start..body.start + leaf.range.end;
+        ips.push(InsertionPoint::splice(
+            InsertionKind::ParamJson,
+            leaf.path,
+            raw[range.clone()].to_vec(),
+            range,
+        ));
     }
 }
 
-const INJECTABLE_HEADERS: &[&str] = &["user-agent", "referer", "x-forwarded-for"];
+fn header_value<'a>(parsed: &'a ParsedRequest, lower_name: &str) -> Option<&'a str> {
+    parsed
+        .headers
+        .iter()
+        .find(|h| h.name == lower_name)
+        .map(|h| h.value.as_str())
+}
+
+const INJECTABLE_HEADERS: &[&str] = &[
+    "user-agent",
+    "referer",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "origin",
+    "accept-language",
+];
 
 fn derive_headers(raw: &[u8], parsed: &ParsedRequest, ips: &mut Vec<InsertionPoint>) {
     let head = &raw[..parsed.head.end.min(raw.len())];
@@ -543,9 +563,13 @@ fn derive_swapped_points(raw: &[u8], parsed: &ParsedRequest, ips: &mut Vec<Inser
     // so the recorded request usually has no `Cookie` line to append to. Fall
     // back to synthesising one at the end of the head; the payload rides inside
     // the header value and the server parses it exactly as a normal cookie.
-    let (cookie_position, cookie_separator) = match cookie_line_end(raw, parsed) {
-        Some(position) => (position, b"; ".to_vec()),
-        None => (parsed.head.end.saturating_sub(2), b"Cookie: ".to_vec()),
+    let (cookie_position, cookie_separator, cookie_synth) = match cookie_line_end(raw, parsed) {
+        Some(position) => (position, b"; ".to_vec(), false),
+        None => (
+            parsed.head.end.saturating_sub(2),
+            b"Cookie: ".to_vec(),
+            true,
+        ),
     };
     spots.push(SwapSpot {
         kind: InsertionKind::ParamCookie,
@@ -591,13 +615,19 @@ fn derive_swapped_points(raw: &[u8], parsed: &ParsedRequest, ips: &mut Vec<Inser
             {
                 continue;
             }
-            added.push(InsertionPoint::appended(
+            let mut point = InsertionPoint::appended(
                 spot.kind,
                 name,
                 spot.position,
                 spot.prefix(&src.name),
                 spot.create_form_body,
-            ));
+            );
+            if spot.kind == InsertionKind::ParamCookie && cookie_synth {
+                // A new header line must end in CRLF, or the blank line that
+                // terminates the head (and with it the body) is lost.
+                point.suffix = b"\r\n".to_vec();
+            }
+            added.push(point);
         }
     }
     ips.extend(added);
@@ -638,6 +668,506 @@ fn find_header_line(head: &[u8], lower_name: &str) -> Option<usize> {
         from = line_start;
     }
     None
+}
+
+// ------------------------------------------------- additional derivations
+
+/// Absolute offset of the request target in the raw bytes.
+fn target_offset(raw: &[u8], parsed: &ParsedRequest) -> usize {
+    let guess = parsed.method.len() + 1;
+    if raw.get(guess..guess + parsed.target.len()) == Some(parsed.target.as_bytes()) {
+        guess
+    } else {
+        find_subslice(raw, parsed.target.as_bytes(), 0).unwrap_or(0)
+    }
+}
+
+/// Each directory segment of the path (REST ids, tenant slugs, locales).
+/// The final segment is the filename point and is not repeated here.
+fn derive_path_folders(raw: &[u8], parsed: &ParsedRequest, ips: &mut Vec<InsertionPoint>) {
+    let path = parsed.target.split('?').next().unwrap_or("");
+    if !path.starts_with('/') {
+        return;
+    }
+    let base = target_offset(raw, parsed);
+    let last_slash = path.rfind('/').unwrap_or(0);
+    let mut pos = 1usize;
+    let mut n = 0usize;
+    while pos <= last_slash {
+        let end = path[pos..].find('/').map(|e| pos + e).unwrap_or(path.len());
+        if end > last_slash {
+            break;
+        }
+        if end > pos {
+            n += 1;
+            let range = base + pos..base + end;
+            if range.end <= raw.len() {
+                ips.push(InsertionPoint::splice(
+                    InsertionKind::UrlPathFolder,
+                    format!("(folder {n})"),
+                    raw[range.clone()].to_vec(),
+                    range,
+                ));
+            }
+        }
+        pos = end + 1;
+    }
+}
+
+/// Parameter *names* in the query string or form body.
+fn derive_param_names(
+    raw: &[u8],
+    parsed: &ParsedRequest,
+    body: bool,
+    ips: &mut Vec<InsertionPoint>,
+) {
+    let (text, start, kind) = if body {
+        let is_form = header_value(parsed, "content-type")
+            .map(|v| v.contains("application/x-www-form-urlencoded"))
+            .unwrap_or(false);
+        if !is_form || parsed.body.end > raw.len() {
+            return;
+        }
+        let Ok(t) = std::str::from_utf8(&raw[parsed.body.clone()]) else {
+            return;
+        };
+        (
+            t.to_string(),
+            parsed.body.start,
+            InsertionKind::ParamNameBody,
+        )
+    } else {
+        let Some(q) = parsed.target.find('?') else {
+            return;
+        };
+        (
+            parsed.target[q + 1..].to_string(),
+            target_offset(raw, parsed) + q + 1,
+            InsertionKind::ParamNameUrl,
+        )
+    };
+    let mut cursor = start;
+    for seg in text.split('&') {
+        let name_len = seg.find('=').unwrap_or(seg.len());
+        if name_len > 0 && cursor + name_len <= raw.len() {
+            let range = cursor..cursor + name_len;
+            ips.push(InsertionPoint::splice(
+                kind,
+                percent_decode(&seg[..name_len]),
+                raw[range.clone()].to_vec(),
+                range,
+            ));
+        }
+        cursor += seg.len() + 1;
+    }
+}
+
+/// XML element text (leaf elements, including CDATA content) and attribute
+/// values. Handles declarations, comments, DOCTYPE (with internal subset),
+/// namespaces, and self-closing tags.
+fn derive_xml(
+    raw: &[u8],
+    parsed: &ParsedRequest,
+    elements: bool,
+    attributes: bool,
+    ips: &mut Vec<InsertionPoint>,
+) {
+    let is_xml = header_value(parsed, "content-type")
+        .map(|v| v.contains("xml"))
+        .unwrap_or(false);
+    let body = parsed.body.clone();
+    if !is_xml || body.start >= body.end || body.end > raw.len() {
+        return;
+    }
+    let b = &raw[body.clone()];
+    struct Open {
+        name: String,
+        has_child: bool,
+        text: Option<std::ops::Range<usize>>,
+    }
+    let mut stack: Vec<Open> = Vec::new();
+    let mut i = 0usize;
+    let trim = |r: std::ops::Range<usize>| -> Option<std::ops::Range<usize>> {
+        let mut s = r.start;
+        let mut e = r.end;
+        while s < e && b[s].is_ascii_whitespace() {
+            s += 1;
+        }
+        while e > s && b[e - 1].is_ascii_whitespace() {
+            e -= 1;
+        }
+        (e > s).then_some(s..e)
+    };
+    while i < b.len() {
+        if b[i] != b'<' {
+            let end = b[i..]
+                .iter()
+                .position(|c| *c == b'<')
+                .map(|p| i + p)
+                .unwrap_or(b.len());
+            if let (Some(top), Some(r)) = (stack.last_mut(), trim(i..end)) {
+                top.text.get_or_insert(r);
+            }
+            i = end;
+            continue;
+        }
+        let rest = &b[i..];
+        if rest.starts_with(b"<?") {
+            i = find_subslice(b, b"?>", i).map(|p| p + 2).unwrap_or(b.len());
+        } else if rest.starts_with(b"<!--") {
+            i = find_subslice(b, b"-->", i)
+                .map(|p| p + 3)
+                .unwrap_or(b.len());
+        } else if rest.starts_with(b"<![CDATA[") {
+            let start = i + 9;
+            let end = find_subslice(b, b"]]>", start).unwrap_or(b.len());
+            if let Some(top) = stack.last_mut() {
+                if end > start {
+                    top.text.get_or_insert(start..end);
+                }
+            }
+            i = (end + 3).min(b.len());
+        } else if rest.starts_with(b"<!") {
+            // DOCTYPE, possibly with an internal subset `[ ... ]`.
+            let close = b[i..].iter().position(|c| *c == b'>').map(|p| i + p);
+            let bracket = b[i..].iter().position(|c| *c == b'[').map(|p| i + p);
+            i = match (bracket, close) {
+                (Some(br), Some(cl)) if br < cl => find_subslice(b, b"]>", br)
+                    .map(|p| p + 2)
+                    .unwrap_or(b.len()),
+                (_, Some(cl)) => cl + 1,
+                _ => b.len(),
+            };
+        } else if rest.starts_with(b"</") {
+            let close = b[i..]
+                .iter()
+                .position(|c| *c == b'>')
+                .map(|p| i + p)
+                .unwrap_or(b.len());
+            if let Some(open) = stack.pop() {
+                if elements && !open.has_child {
+                    if let Some(r) = open.text {
+                        let range = body.start + r.start..body.start + r.end;
+                        ips.push(InsertionPoint::splice(
+                            InsertionKind::ParamXml,
+                            open.name.clone(),
+                            raw[range.clone()].to_vec(),
+                            range,
+                        ));
+                    }
+                }
+            }
+            i = close + 1;
+        } else {
+            // Start tag: name, attributes, optional self-close.
+            let mut j = i + 1;
+            while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' {
+                j += 1;
+            }
+            let name = String::from_utf8_lossy(&b[i + 1..j]).to_string();
+            if let Some(parent) = stack.last_mut() {
+                parent.has_child = true;
+            }
+            // Attributes.
+            loop {
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= b.len() || b[j] == b'>' || b[j] == b'/' {
+                    break;
+                }
+                let an_start = j;
+                while j < b.len() && b[j] != b'=' && !b[j].is_ascii_whitespace() && b[j] != b'>' {
+                    j += 1;
+                }
+                let attr = String::from_utf8_lossy(&b[an_start..j]).to_string();
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= b.len() || b[j] != b'=' {
+                    continue;
+                }
+                j += 1;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let Some(&q) = b.get(j) else { break };
+                if q != b'"' && q != b'\'' {
+                    break;
+                }
+                let v_start = j + 1;
+                let v_end = b[v_start..]
+                    .iter()
+                    .position(|c| *c == q)
+                    .map(|p| v_start + p)
+                    .unwrap_or(b.len());
+                if attributes && !attr.starts_with("xmlns") {
+                    let range = body.start + v_start..body.start + v_end;
+                    ips.push(InsertionPoint::splice(
+                        InsertionKind::ParamXmlAttribute,
+                        format!("{name}@{attr}"),
+                        raw[range.clone()].to_vec(),
+                        range,
+                    ));
+                }
+                j = v_end + 1;
+            }
+            let self_closing = b.get(j) == Some(&b'/');
+            let close = b[j.min(b.len())..]
+                .iter()
+                .position(|c| *c == b'>')
+                .map(|p| j + p)
+                .unwrap_or(b.len());
+            if !self_closing {
+                stack.push(Open {
+                    name,
+                    has_child: false,
+                    text: None,
+                });
+            }
+            i = close + 1;
+        }
+    }
+}
+
+/// `multipart/form-data` part values and file names.
+fn derive_multipart(raw: &[u8], parsed: &ParsedRequest, ips: &mut Vec<InsertionPoint>) {
+    let Some(ct) = header_value(parsed, "content-type") else {
+        return;
+    };
+    if !ct.contains("multipart/") {
+        return;
+    }
+    let Some(boundary) = ct.split(';').find_map(|p| {
+        let p = p.trim();
+        p.strip_prefix("boundary=")
+            .map(|b| b.trim_matches('"').to_string())
+    }) else {
+        return;
+    };
+    let body = parsed.body.clone();
+    if body.end > raw.len() {
+        return;
+    }
+    let delim = format!("--{boundary}");
+    let mut pos = match find_subslice(raw, delim.as_bytes(), body.start) {
+        Some(p) => p,
+        None => return,
+    };
+    loop {
+        let after = pos + delim.len();
+        if raw.get(after..after + 2) == Some(b"--") {
+            break; // closing delimiter
+        }
+        let part_start = after + 2; // CRLF
+        let Some(headers_end) = find_subslice(raw, b"\r\n\r\n", part_start) else {
+            break;
+        };
+        let Some(next) = find_subslice(raw, format!("\r\n{delim}").as_bytes(), headers_end) else {
+            break;
+        };
+        let headers = String::from_utf8_lossy(&raw[part_start..headers_end]).to_string();
+        let disposition = headers
+            .split("\r\n")
+            .find(|l| l.to_ascii_lowercase().starts_with("content-disposition:"));
+        if let Some(line) = disposition {
+            let attr = |key: &str| -> Option<(String, usize, usize)> {
+                let needle = format!("{key}=\"");
+                let lower = line.to_ascii_lowercase();
+                let mut from = 0;
+                while let Some(rel) = lower[from..].find(&needle) {
+                    let at = from + rel;
+                    // `name=` must not match inside `filename=`.
+                    let ok = at == 0 || !lower.as_bytes()[at - 1].is_ascii_alphanumeric();
+                    if ok {
+                        let vs = at + needle.len();
+                        let ve = line[vs..].find('"').map(|e| vs + e)?;
+                        return Some((line[vs..ve].to_string(), vs, ve));
+                    }
+                    from = at + needle.len();
+                }
+                None
+            };
+            let line_off = part_start + headers.find(line).unwrap_or(0);
+            if let Some((name, _, _)) = attr("name") {
+                let vrange = headers_end + 4..next;
+                ips.push(InsertionPoint::splice(
+                    InsertionKind::ParamMultipart,
+                    name.clone(),
+                    raw[vrange.clone()].to_vec(),
+                    vrange,
+                ));
+                if let Some((fname, vs, ve)) = attr("filename") {
+                    let range = line_off + vs..line_off + ve;
+                    ips.push(InsertionPoint::splice(
+                        InsertionKind::ParamMultipart,
+                        format!("{name}.filename"),
+                        fname.into_bytes(),
+                        range,
+                    ));
+                }
+            }
+        }
+        pos = next + 2;
+    }
+}
+
+/// GraphQL string arguments inside a JSON `{"query": "..."}` body. Each
+/// argument literal is a point; the payload is escaped for GraphQL and then
+/// for JSON when spliced (see the `GraphQl` encoding in vane-checks).
+fn derive_graphql(raw: &[u8], parsed: &ParsedRequest, ips: &mut Vec<InsertionPoint>) {
+    let is_json = header_value(parsed, "content-type")
+        .map(|v| v.contains("json"))
+        .unwrap_or(false);
+    let body = parsed.body.clone();
+    if !is_json || body.end > raw.len() || body.start >= body.end {
+        return;
+    }
+    for leaf in crate::json_spans::leaves(&raw[body.clone()]) {
+        if !(leaf.path == "query" || leaf.path.ends_with(".query")) {
+            continue;
+        }
+        let lit_start = body.start + leaf.range.start + 1; // after opening quote
+        let lit_end = body.start + leaf.range.end - 1;
+        if lit_end <= lit_start {
+            continue;
+        }
+        let (text, map) = json_unescape_with_map(&raw[lit_start..lit_end]);
+        let t = text.as_bytes();
+        let mut i = 0;
+        let mut last_ident = String::new();
+        while i < t.len() {
+            match t[i] {
+                b'#' => {
+                    while i < t.len() && t[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'"' if t[i..].starts_with(b"\"\"\"") => {
+                    i = find_subslice(t, b"\"\"\"", i + 3)
+                        .map(|p| p + 3)
+                        .unwrap_or(t.len());
+                }
+                b'"' => {
+                    let s = i + 1;
+                    let mut j = s;
+                    while j < t.len() && t[j] != b'"' {
+                        j += if t[j] == b'\\' { 2 } else { 1 };
+                    }
+                    let e = j.min(t.len());
+                    if e >= s && !last_ident.is_empty() {
+                        let rs = lit_start + map.get(s).copied().unwrap_or(lit_end - lit_start);
+                        let re = lit_start + map.get(e).copied().unwrap_or(lit_end - lit_start);
+                        if re >= rs {
+                            ips.push(InsertionPoint::splice(
+                                InsertionKind::GraphQl,
+                                last_ident.clone(),
+                                raw[rs..re].to_vec(),
+                                rs..re,
+                            ));
+                        }
+                    }
+                    i = e + 1;
+                }
+                c if c.is_ascii_alphabetic() || c == b'_' => {
+                    let s = i;
+                    while i < t.len() && (t[i].is_ascii_alphanumeric() || t[i] == b'_') {
+                        i += 1;
+                    }
+                    let ident = String::from_utf8_lossy(&t[s..i]).to_string();
+                    let mut k = i;
+                    while k < t.len() && t[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if t.get(k) == Some(&b':') {
+                        last_ident = ident;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+}
+
+/// Unescape JSON string content, mapping each decoded byte to the raw offset
+/// (relative to `raw`) where its escape or character started. `map` has one
+/// extra trailing entry for the end position.
+fn json_unescape_with_map(raw: &[u8]) -> (String, Vec<usize>) {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut map = Vec::with_capacity(raw.len() + 1);
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            let start = i;
+            let decoded: Vec<u8> = match raw[i + 1] {
+                b'n' => vec![b'\n'],
+                b't' => vec![b'\t'],
+                b'r' => vec![b'\r'],
+                b'b' => vec![8],
+                b'f' => vec![12],
+                b'u' if i + 6 <= raw.len() => {
+                    let hex = std::str::from_utf8(&raw[i + 2..i + 6]).unwrap_or("0");
+                    let c = u32::from_str_radix(hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .unwrap_or('?');
+                    i += 4;
+                    c.to_string().into_bytes()
+                }
+                other => vec![other],
+            };
+            i += 2;
+            for byte in decoded {
+                out.push(byte);
+                map.push(start);
+            }
+        } else {
+            out.push(raw[i]);
+            map.push(i);
+            i += 1;
+        }
+    }
+    map.push(raw.len());
+    (String::from_utf8_lossy(&out).into_owned(), map)
+}
+
+/// Header points for commonly processed headers the request does not carry
+/// (`User-Agent`, `Referer`; with `header_extended` also the forwarding and
+/// routing headers). Each synthesises a full header line.
+fn derive_added_headers(
+    raw: &[u8],
+    parsed: &ParsedRequest,
+    extended: bool,
+    ips: &mut Vec<InsertionPoint>,
+) {
+    let end = parsed.head.end;
+    if end < 4 || raw.get(end - 4..end) != Some(b"\r\n\r\n") {
+        return;
+    }
+    let mut names: Vec<&str> = vec!["User-Agent", "Referer"];
+    if extended {
+        names.extend([
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "X-Forwarded-Proto",
+            "X-Real-IP",
+            "Origin",
+            "X-Original-URL",
+            "True-Client-IP",
+        ]);
+    }
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        if parsed.headers.iter().any(|h| h.name == lower) {
+            continue;
+        }
+        ips.push(InsertionPoint::added_header(
+            InsertionKind::Header,
+            name,
+            end - 2,
+            format!("{name}: ").into_bytes(),
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -950,5 +1480,145 @@ mod tests {
             "cookie swap did not append: {}",
             String::from_utf8_lossy(built.raw())
         );
+    }
+
+    fn values(r: &Request, ips: &[InsertionPoint]) -> Vec<(InsertionKind, String, String)> {
+        ips.iter()
+            .map(|ip| {
+                (
+                    ip.kind,
+                    ip.name.clone(),
+                    String::from_utf8_lossy(&r.raw()[ip.range.clone()]).to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nested_json_bodies_are_fully_walked() {
+        let body = r#"{"user":{"id":7,"name":"a\"b"},"tags":["x"],"ok":true}"#;
+        let r = req(&format!(
+            "POST /api HTTP/1.1\r\nHost: t.test\r\nContent-Type: application/json\r\n\r\n{body}"
+        ));
+        let ips = derive_insertion_points(&r, &cfg(&["param_json"]));
+        assert_roundtrip(&r, &ips);
+        let names: Vec<String> = ips.iter().map(|i| i.name.clone()).collect();
+        assert_eq!(names, vec!["user.id", "user.name", "tags.0", "ok"]);
+    }
+
+    #[test]
+    fn xml_elements_and_attributes() {
+        let body = "<?xml version=\"1.0\"?><!-- c --><order id=\"42\"><item sku='A1'>Widget</item><note><![CDATA[hi]]></note><empty/></order>";
+        let r = req(&format!(
+            "POST /x HTTP/1.1\r\nHost: t.test\r\nContent-Type: application/xml\r\n\r\n{body}"
+        ));
+        let ips = derive_insertion_points(&r, &cfg(&["param_xml", "param_xml_attr"]));
+        assert_roundtrip(&r, &ips);
+        let got = values(&r, &ips);
+        assert!(got.contains(&(
+            InsertionKind::ParamXmlAttribute,
+            "order@id".into(),
+            "42".into()
+        )));
+        assert!(got.contains(&(
+            InsertionKind::ParamXmlAttribute,
+            "item@sku".into(),
+            "A1".into()
+        )));
+        assert!(got.contains(&(InsertionKind::ParamXml, "item".into(), "Widget".into())));
+        assert!(got.contains(&(InsertionKind::ParamXml, "note".into(), "hi".into())));
+        assert!(
+            !got.iter().any(|(_, n, _)| n == "order"),
+            "non-leaf element"
+        );
+    }
+
+    #[test]
+    fn multipart_values_and_filenames() {
+        let body = "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--XyZ\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nfile body\r\n--XyZ--\r\n";
+        let r = req(&format!(
+            "POST /up HTTP/1.1\r\nHost: t.test\r\nContent-Type: multipart/form-data; boundary=XyZ\r\n\r\n{body}"
+        ));
+        let ips = derive_insertion_points(&r, &cfg(&["param_multipart"]));
+        assert_roundtrip(&r, &ips);
+        let got = values(&r, &ips);
+        assert_eq!(
+            got,
+            vec![
+                (
+                    InsertionKind::ParamMultipart,
+                    "title".into(),
+                    "hello".into()
+                ),
+                (
+                    InsertionKind::ParamMultipart,
+                    "doc".into(),
+                    "file body".into()
+                ),
+                (
+                    InsertionKind::ParamMultipart,
+                    "doc.filename".into(),
+                    "a.txt".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn graphql_string_arguments() {
+        let body =
+            r#"{"query":"query { user(name: \"bob\", role: \"admin\") { id } }","variables":{}}"#;
+        let r = req(&format!(
+            "POST /graphql HTTP/1.1\r\nHost: t.test\r\nContent-Type: application/json\r\n\r\n{body}"
+        ));
+        let ips = derive_insertion_points(&r, &cfg(&["graphql"]));
+        assert_roundtrip(&r, &ips);
+        let got = values(&r, &ips);
+        assert_eq!(
+            got,
+            vec![
+                (InsertionKind::GraphQl, "name".into(), "bob".into()),
+                (InsertionKind::GraphQl, "role".into(), "admin".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn path_folders_and_param_names() {
+        let r = req("GET /api/v1/users/42?id=1&sort=asc HTTP/1.1\r\nHost: t.test\r\n\r\n");
+        let ips = derive_insertion_points(&r, &cfg(&["url_path_folder", "param_name_url"]));
+        assert_roundtrip(&r, &ips);
+        let got: Vec<String> = values(&r, &ips).into_iter().map(|v| v.2).collect();
+        assert_eq!(got, vec!["api", "v1", "users", "id", "sort"]);
+    }
+
+    #[test]
+    fn added_headers_keep_the_head_terminator() {
+        let r = req("POST /f HTTP/1.1\r\nHost: t.test\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\na=1");
+        let ips = derive_insertion_points(&r, &cfg(&["header"]));
+        let ua = ips
+            .iter()
+            .find(|i| i.name == "User-Agent")
+            .expect("added UA point");
+        let built = ua.build_request(&r, b"PAYLOAD");
+        let text = String::from_utf8_lossy(built.raw()).to_string();
+        assert!(text.ends_with("User-Agent: PAYLOAD\r\n\r\na=1"), "{text}");
+        assert_eq!(built.header("user-agent"), Some("PAYLOAD"));
+        assert_eq!(&built.raw()[built.parsed().body.clone()], b"a=1");
+    }
+
+    #[test]
+    fn synthesised_cookie_swap_keeps_the_body() {
+        let r = req("POST /f?tenant=x HTTP/1.1\r\nHost: t.test\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\na=1");
+        let mut c = cfg(&["param_url", "param_body"]);
+        c.use_location_swapping = true;
+        let ips = derive_insertion_points(&r, &c);
+        let cookie = ips
+            .iter()
+            .find(|i| i.kind == InsertionKind::ParamCookie)
+            .expect("swapped cookie point");
+        let built = cookie.build_request(&r, b"P");
+        assert_eq!(&built.raw()[built.parsed().body.clone()], b"a=1");
+        assert!(built.header("cookie").is_some_and(|c| c.ends_with("=P")));
     }
 }

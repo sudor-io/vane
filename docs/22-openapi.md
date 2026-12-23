@@ -266,6 +266,12 @@ same-origin pages.
   request rate limits, per-host concurrency slots, timeouts, cookies, proxy
   settings, TLS/HTTP2 controls, rewrite rules, traffic logging, and error
   handling are shared with crawled pages.
+- Operations that cannot be turned into a request are skipped with a warning;
+  the import fails only when none is usable.
+- A description the site serves itself, linked or at a usual address such as
+  `/openapi.json` or `/v3/api-docs`, is imported without `--openapi`. Active
+  scans send its `GET` and `POST` operations; `PUT`, `PATCH`, and `DELETE`
+  need `avoid_destructive = false`.
 - Imported operations count as pages against `execution.crawl_max_pages` and
   `execution.crawl_time_limit`. Raise `crawl_max_pages` for large specifications.
 - Same-origin scope enforcement applies to seeds.
@@ -552,3 +558,10 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 - [Rewrite Rules Guide](21-rewrite.md)
 - [Fuzzing Guide](13-fuzz.md)
 - [Troubleshooting Guide](23-troubleshooting.md)
+
+## State-changing operations
+
+Passive scans send only `GET`, `HEAD`, and `OPTIONS` operations from a spec.
+Active scans also send writes, except `DELETE` and operations whose path names
+a destructive action; set `avoid_destructive = false` under `[scope]` to
+include those.

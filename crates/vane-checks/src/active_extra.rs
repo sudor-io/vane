@@ -6,8 +6,6 @@
 //! field-suggestion checks. All requests go through the scoped `AuditHttp`
 //! interface.
 
-use std::time::Duration;
-
 use base64::Engine;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -112,12 +110,83 @@ fn with_origin(base: &Request, origin: &str) -> Request {
 }
 
 // --------------------------------------------------------- SQL injection
+//
+// Boolean inference: the page for a TRUE condition must be equivalent to the
+// unmodified page while the page for a FALSE condition must be materially
+// different — measured with the response-diff engine against a baseline built
+// from repeated fresh loads (so CSRF tokens, timestamps, and other dynamic
+// content never decide the outcome). A second, independent TRUE/FALSE pair
+// with different literals must reproduce the same split before reporting.
 
-fn bool_payload_pairs(orig: &str) -> [(String, String); 2] {
-    [
-        (format!("{orig}' AND '1'='1"), format!("{orig}' AND '1'='2")),
-        (format!("{orig} AND 1=1"), format!("{orig} AND 1=2")),
-    ]
+/// One boolean syntax family: builds (true, false) payloads from the original
+/// value and two distinct literals.
+struct BoolFamily {
+    label: &'static str,
+    build: fn(&str, &str, &str) -> (String, String),
+}
+
+const BOOL_FAMILIES: &[BoolFamily] = &[
+    BoolFamily {
+        label: "single-quoted string",
+        build: |o, a, b| {
+            (
+                format!("{o}' AND '{a}'='{a}"),
+                format!("{o}' AND '{a}'='{b}"),
+            )
+        },
+    },
+    BoolFamily {
+        label: "double-quoted string",
+        build: |o, a, b| {
+            (
+                format!("{o}\" AND \"{a}\"=\"{a}"),
+                format!("{o}\" AND \"{a}\"=\"{b}"),
+            )
+        },
+    },
+    BoolFamily {
+        label: "numeric",
+        build: |o, a, b| {
+            let (x, y) = (literal_number(a), literal_number(b));
+            (format!("{o} AND {x}={x}"), format!("{o} AND {x}={y}"))
+        },
+    },
+    BoolFamily {
+        label: "single-quoted string with comment",
+        build: |o, a, b| {
+            (
+                format!("{o}' AND '{a}'='{a}'-- -"),
+                format!("{o}' AND '{a}'='{b}'-- -"),
+            )
+        },
+    },
+    BoolFamily {
+        label: "parenthesised numeric",
+        build: |o, a, b| {
+            let (x, y) = (literal_number(a), literal_number(b));
+            (format!("{o}) AND ({x}={x}"), format!("{o}) AND ({x}={y}"))
+        },
+    },
+];
+
+/// Stable small integer derived from a literal (numeric families).
+fn literal_number(s: &str) -> u32 {
+    s.bytes()
+        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
+        % 9000
+        + 1000
+}
+
+/// Two-letter literal pairs: the first pair builds the probe, the second the
+/// confirmation, so a coincidental page difference cannot reproduce.
+const LITERALS: [(&str, &str); 2] = [("vq", "vz"), ("kw", "kx")];
+
+async fn fingerprint(
+    http: &dyn vane_core::AuditHttp,
+    request: &Request,
+) -> Option<(crate::diff::Fingerprint, vane_core::http::Response)> {
+    let resp = http.send(request.clone()).await.ok()?;
+    Some((crate::diff::Fingerprint::of(&resp), resp))
 }
 
 struct SqliBoolean;
@@ -140,52 +209,117 @@ impl ActiveCheck for SqliBoolean {
         ctx: &'a ActiveCheckContext<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Finding>> + Send + 'a>> {
         Box::pin(async move {
+            use crate::diff::{encoding_residue, payload_tokens, Baseline};
             let Some(ip) = ctx.insertion_point else {
                 return vec![];
             };
-            let Some(base_resp) = ctx.exchange.response.as_ref() else {
-                return vec![];
-            };
             let base = &ctx.exchange.request;
-            let base_status = base_resp.status();
-            if !(200..400).contains(&base_status) {
-                return vec![];
-            }
-            let base_body = base_resp.body().to_vec();
-            let orig = String::from_utf8_lossy(&ip.base_value).into_owned();
+            let orig = ip.original_text();
+            let orig = orig.trim_matches('"').to_string();
             let orig = if orig.is_empty() {
                 "1".to_string()
             } else {
                 orig
             };
 
-            for (true_payload, false_payload) in bool_payload_pairs(&orig) {
-                let true_req = ip.build_request(base, &encode_splice(ip, &true_payload));
-                let false_req = ip.build_request(base, &encode_splice(ip, &false_payload));
-                let Ok(true_resp) = ctx.http.send(true_req.clone()).await else {
-                    continue;
-                };
-                let Ok(false_resp) = ctx.http.send(false_req.clone()).await else {
-                    continue;
-                };
-                if true_resp.status() != base_status || false_resp.status() != base_status {
+            // Fresh baseline: two loads of the unmodified request (plus the
+            // crawl-time response) expose dynamic content.
+            let mut samples = Vec::new();
+            if let Some(r) = ctx.exchange.response.as_ref() {
+                samples.push(crate::diff::Fingerprint::of(r));
+            }
+            for _ in 0..2 {
+                if let Some((fp, _)) = fingerprint(ctx.http, base).await {
+                    samples.push(fp);
+                }
+            }
+            if samples.len() < 2 {
+                return vec![];
+            }
+            let Some(baseline) = Baseline::from_samples(&samples) else {
+                return vec![]; // status flaps between loads: not diffable
+            };
+            if baseline.reference.status >= 500 {
+                return vec![];
+            }
+
+            for family in BOOL_FAMILIES {
+                let mut rounds = Vec::new();
+                let mut ok = true;
+                let mut quiet = None;
+                let mut baseline = baseline.clone();
+                for (round, (a, b)) in LITERALS.into_iter().enumerate() {
+                    // The confirming round runs with all other scan traffic
+                    // paused, against a baseline measured the same way: other
+                    // checks changing the application's state between two
+                    // loads must not look like a query condition.
+                    if round == 1 {
+                        let http = quiet.insert(ctx.http.quiet().await);
+                        let mut samples = Vec::new();
+                        for _ in 0..2 {
+                            samples
+                                .extend(fingerprint(http.as_ref(), base).await.map(|(fp, _)| fp));
+                        }
+                        match Baseline::from_samples(&samples) {
+                            Some(fresh) if samples.len() == 2 => baseline = fresh,
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    let http = quiet.as_deref().unwrap_or(ctx.http);
+                    let (t_payload, f_payload) = (family.build)(&orig, a, b);
+                    let mut ignore = baseline
+                        .ignore_with(&payload_tokens([t_payload.as_str(), f_payload.as_str()]));
+                    ignore.extend(encoding_residue());
+                    let t_req = ip.build_request(base, &encode_splice(ip, &t_payload));
+                    let f_req = ip.build_request(base, &encode_splice(ip, &f_payload));
+                    let Some((t_fp, t_resp)) = fingerprint(http, &t_req).await else {
+                        ok = false;
+                        break;
+                    };
+                    if !baseline.equivalent(&t_fp, &ignore) {
+                        ok = false;
+                        break;
+                    }
+                    let Some((f_fp, f_resp)) = fingerprint(http, &f_req).await else {
+                        ok = false;
+                        break;
+                    };
+                    if !baseline.different(&f_fp, &ignore) {
+                        ok = false;
+                        break;
+                    }
+                    // Re-load TRUE after FALSE: the split must not be an
+                    // artefact of ordering or of the target changing state.
+                    let Some((t2_fp, _)) = fingerprint(http, &t_req).await else {
+                        ok = false;
+                        break;
+                    };
+                    if !baseline.equivalent(&t2_fp, &ignore) {
+                        ok = false;
+                        break;
+                    }
+                    rounds.push((t_payload, f_payload, t_req, t_resp, f_req, f_resp));
+                }
+                if !ok || rounds.len() != LITERALS.len() {
                     continue;
                 }
-                let true_body = true_resp.body();
-                let false_body = false_resp.body();
-                if true_body == false_body {
-                    continue;
-                }
-                let true_matches_base = true_body == base_body.as_slice();
-                let false_matches_base = false_body == base_body.as_slice();
-                if true_matches_base == false_matches_base {
-                    continue;
-                }
+                let (t_payload, f_payload, t_req, t_resp, f_req, f_resp) = rounds.remove(0);
+                let (t2, f2, ..) = &rounds[0];
                 let mut f = ctx.finding(
                     self.issue_def_id(),
                     format!(
-                        "Parameter '{}' returned a baseline-matching body for boolean-true payload '{}' but a different body for boolean-false payload '{}' (same status {}).",
-                        ip.name, true_payload, false_payload, base_status
+                        "Parameter '{}' behaves as a {} SQL boolean condition: the boolean-true payload '{}' returned a page equivalent to the baseline while the boolean-false payload '{}' returned a materially different page (status {}). An independent pair ('{}' / '{}') reproduced the split with no other scan traffic running; the baseline was measured over {} fresh loads with dynamic content excluded.",
+                        ip.name,
+                        family.label,
+                        t_payload,
+                        f_payload,
+                        baseline.reference.status,
+                        t2,
+                        f2,
+                        samples.len()
                     ),
                     Confidence::Firm,
                 );
@@ -193,8 +327,8 @@ impl ActiveCheck for SqliBoolean {
                 f.parameter = Some(ip.name.clone());
                 f.evidence = vec![
                     ctx.exchange.clone(),
-                    HttpExchange::observed(true_req, true_resp),
-                    HttpExchange::observed(false_req, false_resp),
+                    HttpExchange::observed(t_req, t_resp),
+                    HttpExchange::observed(f_req, f_resp),
                 ];
                 return vec![f];
             }
@@ -203,14 +337,56 @@ impl ActiveCheck for SqliBoolean {
     }
 }
 
-fn time_payloads(orig: &str) -> [String; 4] {
-    [
-        format!("{orig}' AND SLEEP(1)-- "),
-        format!("{orig} AND SLEEP(1)"),
-        format!("{orig}'; SELECT pg_sleep(1)-- "),
-        format!("{orig}'; WAITFOR DELAY '0:0:1'-- "),
-    ]
+// ------------------------------------------------------- SQLi (time-based)
+//
+// A delay is only attributed to injection when it *scales with the requested
+// delay*: a short-delay probe, a zero-delay control, and a long-delay probe
+// must each land where the baseline jitter says they should. Single slow
+// responses (network spikes, cold caches, GC pauses) cannot satisfy all three.
+
+struct TimeTemplate {
+    dbms: &'static str,
+    build: fn(&str, u32) -> String,
 }
+
+const TIME_TEMPLATES: &[TimeTemplate] = &[
+    TimeTemplate {
+        dbms: "MySQL",
+        build: |o, d| format!("{o}' AND SLEEP({d})-- -"),
+    },
+    TimeTemplate {
+        dbms: "MySQL",
+        build: |o, d| format!("{o} AND SLEEP({d})"),
+    },
+    TimeTemplate {
+        dbms: "MySQL",
+        build: |o, d| format!("{o}' AND (SELECT 1 FROM (SELECT SLEEP({d}))x)-- -"),
+    },
+    TimeTemplate {
+        dbms: "PostgreSQL",
+        build: |o, d| format!("{o}'; SELECT pg_sleep({d})-- -"),
+    },
+    TimeTemplate {
+        dbms: "PostgreSQL",
+        build: |o, d| format!("{o}' AND 1=(SELECT 1 FROM pg_sleep({d}))-- -"),
+    },
+    TimeTemplate {
+        dbms: "PostgreSQL",
+        build: |o, d| format!("{o} AND 1=(SELECT 1 FROM pg_sleep({d}))"),
+    },
+    TimeTemplate {
+        dbms: "Microsoft SQL Server",
+        build: |o, d| format!("{o}'; WAITFOR DELAY '0:0:{d}'-- -"),
+    },
+    TimeTemplate {
+        dbms: "Microsoft SQL Server",
+        build: |o, d| format!("{o}; WAITFOR DELAY '0:0:{d}'-- -"),
+    },
+    TimeTemplate {
+        dbms: "Oracle",
+        build: |o, d| format!("{o}' AND 1=DBMS_PIPE.RECEIVE_MESSAGE('vn',{d})-- -"),
+    },
+];
 
 struct SqliTime;
 impl ActiveCheck for SqliTime {
@@ -235,54 +411,49 @@ impl ActiveCheck for SqliTime {
             let Some(ip) = ctx.insertion_point else {
                 return vec![];
             };
-            let base = &ctx.exchange.request;
-            let base_elapsed = ctx
-                .exchange
-                .response
-                .as_ref()
-                .and_then(|r| r.meta.elapsed)
-                .unwrap_or(Duration::ZERO);
-            let threshold = Duration::from_millis(800).max(base_elapsed.saturating_mul(3));
-            let orig = String::from_utf8_lossy(&ip.base_value).into_owned();
+            let orig = ip.original_text();
+            let orig = orig.trim_matches('"').to_string();
             let orig = if orig.is_empty() {
                 "1".to_string()
             } else {
                 orig
             };
 
-            for payload in time_payloads(&orig) {
-                let probe = ip.build_request(base, &encode_splice(ip, &payload));
-                let Ok(resp) = ctx.http.send(probe.clone()).await else {
-                    continue;
-                };
-                let Some(elapsed) = resp.meta.elapsed else {
-                    continue;
-                };
-                if elapsed < threshold {
-                    continue;
-                }
-                if !(200..500).contains(&resp.status()) {
-                    continue;
-                }
+            let found =
+                crate::timing::find_delay(ctx, ip, TIME_TEMPLATES, |t, d| (t.build)(&orig, d))
+                    .await;
+            if let Some((index, proof, timing)) = found {
                 let mut f = ctx.finding(
                     self.issue_def_id(),
                     format!(
-                        "Parameter '{}' with time-delay payload '{}' responded in {} ms (baseline {} ms; threshold {} ms), consistent with a database time-delay injection.",
+                        "Parameter '{}' accepted {} time-delay syntax: {}, consistent with server-side SQL execution.",
                         ip.name,
-                        payload,
-                        elapsed.as_millis(),
-                        base_elapsed.as_millis(),
-                        threshold.as_millis()
+                        TIME_TEMPLATES[index].dbms,
+                        proof.describe(timing)
                     ),
                     Confidence::Firm,
                 );
                 f.severity = Severity::High;
                 f.parameter = Some(ip.name.clone());
-                f.evidence = vec![ctx.exchange.clone(), HttpExchange::observed(probe, resp)];
+                f.evidence = proof.evidence;
                 return vec![f];
             }
             vec![]
         })
+    }
+}
+
+#[cfg(test)]
+mod sqli_tests {
+    use super::*;
+
+    #[test]
+    fn boolean_families_differ_only_in_the_comparison() {
+        for fam in BOOL_FAMILIES {
+            let (t, f) = (fam.build)("7", "vq", "vz");
+            assert_ne!(t, f);
+            assert!(t.starts_with('7') && f.starts_with('7'));
+        }
     }
 }
 
@@ -696,7 +867,7 @@ impl ActiveCheck for HttpPutEnabled {
                 format!("OPTIONS response advertises PUT as allowed: Allow: {allow}"),
                 Confidence::Firm,
             );
-            f.severity = Severity::High;
+            f.severity = Severity::Info;
             f.evidence = vec![ctx.exchange.clone(), HttpExchange::observed(probe, resp)];
             vec![f]
         })
@@ -704,6 +875,47 @@ impl ActiveCheck for HttpPutEnabled {
 }
 
 // ------------------------------------------------------ disclosure probes
+
+/// Whether the server gives a page like `hit` for names that cannot exist
+/// either: an application that answers everything, or one whose route takes
+/// any text in this position (`/level/easy` and so `/level/easy.bak`).
+async fn answers_made_up_names(
+    http: &dyn vane_core::AuditHttp,
+    url: &url::Url,
+    path: &str,
+    variant: &str,
+    hit: &vane_core::http::Response,
+) -> bool {
+    use crate::diff::{payload_tokens, Baseline, Fingerprint};
+    let dir = &path[..=path.rfind('/').unwrap_or(0)];
+    let suffix = &variant[path.len()..];
+    let hit = Fingerprint::of(hit);
+    for made_up in [format!("{path}.vaneq7"), format!("{dir}vaneq7x{suffix}")] {
+        let mut control = url.clone();
+        control.set_path(&made_up);
+        let mut samples = Vec::new();
+        for _ in 0..2 {
+            let Some((fp, _)) = fingerprint(http, &Request::get(control.clone())).await else {
+                break;
+            };
+            if fp.status != 200 {
+                break;
+            }
+            samples.push(fp);
+        }
+        if samples.len() < 2 {
+            continue;
+        }
+        let Some(baseline) = Baseline::from_samples(&samples) else {
+            continue;
+        };
+        let ignore = baseline.ignore_with(&payload_tokens([variant, made_up.as_str()]));
+        if baseline.equivalent(&hit, &ignore) {
+            return true;
+        }
+    }
+    false
+}
 
 struct DisclosureBackup;
 impl ActiveCheck for DisclosureBackup {
@@ -758,6 +970,9 @@ impl ActiveCheck for DisclosureBackup {
                 }
                 if !base_body.is_empty() && resp.body() == base_body.as_slice() {
                     continue;
+                }
+                if answers_made_up_names(ctx.http, &probe_url, path, &variant, &resp).await {
+                    return vec![];
                 }
                 let mut f = ctx.finding(
                     self.issue_def_id(),
@@ -877,7 +1092,12 @@ impl ActiveCheck for DisclosureSource {
                     ),
                     Confidence::Firm,
                 );
-                f.severity = Severity::Low;
+                // The rest of a repository can be downloaded once its metadata
+                // is public; an environment file is the secrets themselves.
+                f.severity = match path {
+                    "/.env" => Severity::High,
+                    _ => Severity::Medium,
+                };
                 f.url = probe_url;
                 f.parameter = None;
                 f.evidence = vec![ctx.exchange.clone(), HttpExchange::observed(probe, resp)];
@@ -1049,14 +1269,13 @@ mod tests {
 
     #[test]
     fn payload_helpers_and_source_signatures() {
-        let pairs = bool_payload_pairs("1");
-        assert!(pairs[0].0.contains("'1'='1"));
-        assert!(pairs[0].1.contains("'1'='2"));
-        assert!(pairs[1].0.ends_with("AND 1=1"));
-        let times = time_payloads("1");
-        assert!(times.iter().any(|t| t.contains("SLEEP(1)")));
-        assert!(times.iter().any(|t| t.contains("pg_sleep(1)")));
-        assert!(times.iter().any(|t| t.contains("WAITFOR DELAY")));
+        let (t, f) = (BOOL_FAMILIES[0].build)("1", "vq", "vz");
+        assert_eq!(t, "1' AND 'vq'='vq");
+        assert_eq!(f, "1' AND 'vq'='vz");
+        let times: Vec<String> = TIME_TEMPLATES.iter().map(|t| (t.build)("1", 2)).collect();
+        assert!(times.iter().any(|t| t.contains("SLEEP(2)")));
+        assert!(times.iter().any(|t| t.contains("pg_sleep(2)")));
+        assert!(times.iter().any(|t| t.contains("WAITFOR DELAY '0:0:2'")));
 
         assert!(looks_like_env("APP_ENV=prod\nDB_PASSWORD=hunter2\n"));
         assert!(!looks_like_env("<html>hello</html>"));

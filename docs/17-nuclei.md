@@ -12,8 +12,9 @@ map to Vane reports, and how to troubleshoot template validation or execution.
 
 > **Scope:** Only HTTP templates within the documented compatibility subset are
 > supported. Templates using DNS, TCP, network, SSL, WebSocket, file, code,
-> JavaScript, headless, WHOIS, workflows, or flow features are rejected or
-> skipped with clear messages.
+> JavaScript, headless, WHOIS, workflows, or script `flow` features are
+> rejected or skipped with clear messages. Run `vane templates check <dir>` to
+> see exactly what loads.
 
 ---
 
@@ -83,15 +84,35 @@ interaction attached to the callback template's finding.
 
 ---
 
+## Checking a template library
+
+Before scanning with a large template collection, measure what Vane can run:
+
+```sh
+vane templates check ~/templates/http --top 20
+vane templates check ~/templates/http --json > compat.json
+```
+
+The report counts templates that load fully supported, templates that load
+but use request keys Vane ignores (for example redirect settings), and
+templates that are skipped. It then lists the most common skip reasons and the
+most-needed missing capabilities (template features, helper functions,
+variables, matcher parts, extractor types). Nothing is sent to any target.
+
 ## Loading behavior
 
 ### Files and directories
 
+Directories are walked recursively (hidden folders such as `.git` are
+skipped), so a whole template library can be passed as one path. When two
+templates share an id, the first is kept and the rest are reported as skipped.
+
 - Each `--nuclei-templates <path>` may be a file or a directory.
-- Directories load `*.yaml` and `*.yml` files in sorted order.
+- Directories load `*.yaml` and `*.yml` files recursively, in sorted order.
 - Templates are parsed as YAML; multi-document files separated by `---` are
   accepted.
-- Duplicate template `id` values across loaded files are rejected.
+- Duplicate template `id` values: the lenient directory loader keeps the first
+  and skips the rest; explicitly listed files with duplicate ids are rejected.
 - The CLI prints skip reasons to standard error for templates in a directory
   that cannot be loaded. Explicitly supplied invalid files fail loading with an
   error rather than being skipped.
@@ -144,10 +165,34 @@ The following top-level keys are rejected with a clear error:
 
 - `dns`, `network`, `tcp`, `ssl`, `websocket`
 - `file`, `code`, `javascript`, `headless`, `whois`
-- `workflows`, `flow`
+- `workflows`
 
 Because only HTTP templates are supported, non-HTTP template types are skipped
 when encountered inside directories and rejected when explicitly loaded.
+
+### `flow`
+
+`flow` is supported for block orchestration: `http(N)` (1-based block index)
+or `http('id')` (a block's `id`), combined with `&&`, `||`, parentheses, and
+`;` sequencing. Evaluation short-circuits, so a gate block that does not match
+prevents later blocks from being sent. `http(N)` is true when that block's
+matchers matched (for an extractor-only block, when it extracted a value).
+Script flows (loops, `set`, `iterate`, `javascript(...)`, `tcp(...)`) are
+rejected with a clear message.
+
+### Request-block options
+
+| Key | Behavior |
+|---|---|
+| `redirects` | Follow redirects on the same host. |
+| `host-redirects` | Follow redirects. During a scan, redirects that leave the scan target are not followed. |
+| `max-redirects` | Hop limit for either option (default 10, capped at 20). |
+| `id` | Block name for `flow` references. |
+| `req-condition` | Accepted; numbered per-request fields are always available. |
+| `cookie-reuse` | Accepted; the scan's cookie jar always carries cookies between requests. |
+
+Other block keys (for example `unsafe`, `threads`, `max-size`) are accepted
+but ignored; `vane templates check` lists them.
 
 ### Severity and metadata mapping
 
@@ -266,8 +311,12 @@ Each matcher supports:
 | `size` | `size: [123]` | Matches when the response body byte length is in the list. |
 | `word` | `words: [...]`, optional `case-insensitive` | Substring match in the selected part. Placeholders in words are interpolated at match time. |
 | `regex` | `regex: [...]` | Regular expression match in the selected part. Placeholders in patterns are interpolated at match time. |
-| `dsl` | `dsl: [...]` | Evaluates safe Nuclei-style DSL expressions to truthy values. |
-| `binary` | `binary: [base64...]` | Base64-decoded byte needle presence in the selected part. |
+| `dsl` | `dsl: [...]` | Evaluates safe Nuclei-style DSL expressions to truthy values. The list is combined with `condition` (default `or`). |
+| `binary` | `binary: ["504B0304"]` | Hex-encoded byte needle presence in the selected part. Text that is not hex is read as base64. |
+
+Any matcher can set `internal: true`: it still decides whether the block
+matched (for `flow` and `matchers-condition`) but never produces a finding on
+its own.
 
 ### Supported `part` values
 
@@ -278,6 +327,9 @@ Each matcher supports:
 | `all`, `raw` | Full response bytes. |
 | `status_code`, `status` | Response status value. |
 | `interactsh_protocol`, `interactsh_request`, `interactsh_response` | OAST interaction fields for probes that received callbacks; empty without a callback. |
+| `response` | Same as `all`. |
+| Any header name in snake case (`content_type`, `location`, `server`, `set_cookie`) | That response header's value. |
+| `<part>_<N>` (`body_1`, `header_2`, `location_3`) | The part of the N-th response in this template run. |
 
 ### Matcher DSL subset
 
@@ -285,14 +337,12 @@ The DSL matcher supports:
 
 - Boolean operators: `&&`, `||`, `!`.
 - Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=`.
+- Arithmetic: `+`, `-`, `*`, `/`, `%`; `+` concatenates when either side is a
+  string (`username + ":" + password`).
 - Parentheses and string, number, and boolean literals.
 - Template variables, payload variables, extractor variables, and response
   fields.
-- Supported helper functions: `contains`, `icontains`, `contains_any`,
-  `contains_all`, `starts_with`, `ends_with`, `equals`, `regex`, `len`,
-  `to_lower`, `to_upper`, `trim`, `concat`, `replace`, `url_encode`, `base64`,
-  `base64_decode`, `sha256`, `hex_encode`, `rand_base`, `randstr`, `rand_int`,
-  `unix_time`, and `to_number`.
+- Supported helper functions: see [Expression helpers](#expression-helpers).
 
 Available response fields in DSL expressions:
 
@@ -304,30 +354,61 @@ Available response fields in DSL expressions:
 - `raw`, `all` — raw/full response.
 - `interactsh_protocol`, `interactsh_request`, `interactsh_response` — callback
   interaction fields for probes with callbacks.
-- Any template, payload, or named extractor variables.
+- Every response header by snake-case name (`content_type`, `server`,
+  `location`, `set_cookie`); absent headers read as an empty string.
+- Numbered fields of earlier requests in the same run: `status_code_N`,
+  `body_N`, `header_N`, `all_headers_N`, `raw_N`, `content_length_N`,
+  `duration_N`, and `<header>_N`.
+- Any template, payload, `--var`, or named extractor variables.
 
-> **Important:** Unknown variables/fields and unsupported functions fail
-> template validation at load time. The DSL subset does not include a ternary
-> operator or arithmetic operators.
+> **Important:** Unsupported functions and unknown names (for example DNS data
+> such as `cname`) fail template validation at load time.
+> The DSL subset does not include a ternary operator.
 
 ---
 
 ## Extractors and expression interpolation
 
-### Regex extractors
+### Extractors
 
-Only `type: regex` extractors are supported.
+| Type | Fields | Behavior |
+|---|---|---|
+| `regex` | `regex: [...]`, `group` | First matching regex; `group` defaults to `0` and is validated against the pattern. |
+| `kval` | `kval: [content_type, x_app_server]` | Response header values (and cookie values set by the response) by key; `-` and `_` are equivalent. |
+| `json` | `json: [".data.token", ".items[].id"]` | `jq`-style paths: `.key`, `["odd key"]`, `[N]`, `[]`, and `|` between paths. Filters and functions are not supported. |
+| `dsl` | `dsl: [...]` | Expressions evaluated against the response; non-empty results are extracted. |
 
-| Extractor field | Behavior |
-|---|---|
-| `name` | Variable name that receives the captured value. Optional; unnamed extractors are ignored. |
-| `part` | Region to search; defaults to `body`. |
-| `regex` | List of regular expressions. |
-| `group` | Capture group index; defaults to `0`. Validated against the static number of capture groups in the regex. |
+Common fields: `name` stores the first value as a variable for later requests
+and blocks (`{{name}}`); `part` selects the region (default `body`, `header`
+for `kval`); `internal: true` keeps values out of findings.
 
-The first matching regex stores its capture group into the named variable. That
-variable is then available to subsequent requests and blocks through
-`{{name}}` interpolation.
+Templates without any reporting (non-internal) matcher, such as technology
+and version detection templates, report a finding whenever a non-internal
+extractor produces a value, with the values in the finding detail. In
+templates that do have matchers, extractors only feed variables to later
+requests, and extracted values are appended to matched findings.
+
+### Payload files
+
+A payload given as a path to a `.txt`, `.csv`, or `.lst` file loads one value
+per line. The path must be relative and inside the template library: next to
+the template, in a parent folder up to the path you passed, or in the
+library's `helpers/` folder. Anything else is rejected, because templates are
+third-party content and payloads are sent to the target.
+
+### Runtime variables
+
+Templates that expect user input (`{{username}}`, `{{password}}`,
+`{{token}}`) load when the values are supplied:
+
+```sh
+vane scan https://app.example.test --preset medium \
+  --nuclei-templates ~/templates/http \
+  --var username=scanner --var password=change-me
+```
+
+`--var` values override a template's own `variables` defaults. The same
+option works with `vane templates check`.
 
 ### Built-in placeholders
 
@@ -349,6 +430,7 @@ Built-in placeholders include:
 | `{{File}}` | File component where applicable. |
 | `{{unix_time}}` | Current Unix timestamp. |
 | `{{randstr}}` | Random string value. |
+| `{{randstr_1}}` … `{{randstr_5}}` | Random strings that stay stable for the whole template run. |
 | `{{interactsh-url}}` | OAST callback URL for the current probe. |
 | `{{interactsh_domain}}` | OAST callback domain for the current probe. |
 | `{{interactsh-id}}` | OAST payload identifier for the current probe. |
@@ -359,16 +441,23 @@ Built-in placeholders include:
 
 ### Expression helpers
 
-The following helpers are available in interpolation expressions:
+The following helpers are available in interpolation and DSL expressions:
 
-`rand_base`, `randstr`, `rand_int`, `url_encode`, `base64`, `base64_decode`,
-`sha256`, `hex_encode`, `to_lower`, `to_upper`, `trim`, `replace`, `concat`,
-`len`, `unix_time`, `contains`, `icontains`, `contains_any`, `contains_all`,
-`starts_with`, `ends_with`, `equals`, `regex`, and `to_number`.
+| Group | Helpers |
+|---|---|
+| Strings | `to_lower`/`tolower`, `to_upper`/`toupper`, `trim`, `trim_space`, `trim_left`, `trim_right`, `trim_prefix`, `trim_suffix`, `replace`, `replace_regex`, `concat`, `join`, `len`, `substr`, `repeat`, `padding`, `reverse`, `remove_bad_chars`, `to_string` |
+| Tests | `contains`, `icontains`, `contains_any`, `contains_all`, `starts_with`, `ends_with`, `equals`, `regex`, `compare_versions` |
+| Encoding | `url_encode`, `url_decode`, `base64`, `base64_decode`, `base64_py`, `hex_encode`, `hex_decode`, `html_escape`, `html_unescape` |
+| Hashing | `md5`, `sha1`, `sha256`, `sha512`, `mmh3`, `hmac` (`sha1`, `sha256`) |
+| Numbers | `to_number`, `dec_to_hex`, `hex_to_dec`, `rand_int` |
+| Random and time | `rand_base`, `randstr`, `rand_text_alpha`, `rand_text_alphanumeric`, `rand_text_numeric`, `rand_char`, `unix_time`, `date_time` |
 
-Helper syntax and variable names are validated at load time. Expressions use
-the documented subset only; unsupported helper functions, variables, or
-arbitrary scripting fail validation.
+`compare_versions(version, '< 2.0.0', '>= 1.4')` is true when every
+constraint holds. Placeholders may be nested (`{{md5({{num}})}}`).
+
+Helper syntax and variable names are validated at load time. Unsupported
+helpers (for example `generate_jwt`, `aes_gcm`, `zip`, `wait_for`) fail
+validation, and `vane templates check` reports them.
 
 ---
 
@@ -537,32 +626,29 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 
 ## Current Nuclei compatibility limitations
 
+Measured with `vane templates check` against the public HTTP template
+library: about 88% of web-application templates load fully supported with no
+inputs, and about 95% when credentials and tokens are supplied with `--var`.
+The remaining gaps:
+
 - **HTTP templates only:** DNS, network, TCP, SSL, WebSocket, file, code,
-  JavaScript, headless, WHOIS, workflows, and flow templates are rejected or
-  skipped.
-- **No request chaining `flow`:** Templates using top-level `flow` request
-  orchestration are rejected; sequential HTTP blocks with extractors are
+  JavaScript, headless, WHOIS, and workflow templates are rejected or skipped.
+- **No DNS data:** templates that compare DNS records, which includes nearly all
+  subdomain-takeover templates, are skipped.
+- **Scan target only:** templates cannot send requests to other hosts, so
+  templates that query third-party services find nothing. A request line that
+  names another URL (an open-proxy test) is sent to the target as written.
+- **Script flows:** `flow` supports block calls with `&&`, `||`, parentheses,
+  and `;` only; loops, `set`, `iterate`, and protocol calls other than `http`
+  are rejected.
+- **Extractors and matchers:** XPath extractors and XPath/XML/JQ matchers are
+  not supported. JSON extractors support paths only, not `jq` filters or
+  functions.
+- **Helpers:** JWT generation, encryption (`aes_*`), compression (`zip`),
+  `wait_for`, Java gadget generation, and the ternary operator are not
   supported.
-- **Unsupported request-block keys are ignored:** Keys such as `req-condition`,
-  `cookie-reuse`, `redirects`, `max-redirects`, and `race` are silently ignored,
-  not rejected, so a template using them may behave differently than intended.
-- **No `req-condition` expression language:** Advanced cross-request condition
-  expressions are not supported.
-- **No `cookie-reuse` session handling:** Reusing cookies between template
-  requests is not implemented; scan-level sessions can still provide session
-  cookies to probes.
-- **Redirect controls not supported:** Template-level redirect following and
-  max-redirect settings are not available; probes observe the first response in
-  the active scan context.
-- **No `race` or self-contained templates:** Concurrency race features and
-  self-contained template packaging are not supported.
-- **Regex extractors only:** JSON, key-value, XPath, DSL, and other extractor
-  types are not supported.
-- **Subset matcher types:** Status, size, word, regex, DSL, and binary matchers
-  are supported; XPath, XML, JQ, and other matcher types are not.
-- **Limited expression language:** Template helpers and DSL expressions cover
-  the documented subset only; no ternary operator, arithmetic, or arbitrary
-  JavaScript/Go template execution is available.
+- **Ignored block keys:** `unsafe`, `threads`, `max-size`, `race`, and similar
+  keys are accepted but have no effect.
 - **Limited metadata rendering:** `info.reference` and `info.tags` are accepted
   but not displayed in finding metadata.
 - **Late OAST callbacks:** Callbacks arriving after the block wait window may be

@@ -27,6 +27,56 @@ pub struct ScanConfig {
     pub proxy: ProxyConfig,
     pub rewrite: RewriteConfig,
     pub api: ApiConfig,
+    pub scope: ScopeConfig,
+}
+
+/// Crawl scope and discovery behaviour.
+///
+/// `include` / `exclude` are regexes matched against the full URL. When
+/// `include` is non-empty a URL must match at least one pattern; any
+/// `exclude` match removes it. The start URL is always fetched.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ScopeConfig {
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    /// Never request URLs that look like logout / sign-out endpoints, which
+    /// would destroy the authenticated session mid-scan.
+    pub avoid_logout: bool,
+    /// Never request links or submit forms that look destructive (delete,
+    /// remove, deactivate, unsubscribe, …), judged by URL path and the label
+    /// of the button that would be pressed.
+    pub avoid_destructive: bool,
+    /// Submit discovered HTML forms with type-appropriate values so POST
+    /// endpoints and their parameters are discovered and audited. Only
+    /// applies when an active tier is selected: passive scans never submit.
+    pub submit_forms: bool,
+    /// Maximum distinct query-string variants crawled per method + path
+    /// (calendars, pagination, faceted search otherwise exhaust the budget).
+    pub max_variants_per_path: usize,
+    /// Extract endpoint paths from JavaScript (files and inline scripts).
+    pub js_discovery: bool,
+    /// Look for parameters that pages accept but nothing on the site
+    /// mentions, by trying common names. Active scans only.
+    pub guess_parameters: bool,
+    /// Concurrent crawl requests in flight.
+    pub crawl_concurrency: usize,
+}
+
+impl Default for ScopeConfig {
+    fn default() -> Self {
+        Self {
+            include: Vec::new(),
+            exclude: Vec::new(),
+            avoid_logout: true,
+            avoid_destructive: true,
+            submit_forms: true,
+            max_variants_per_path: 20,
+            js_discovery: true,
+            guess_parameters: true,
+            crawl_concurrency: 20,
+        }
+    }
 }
 
 /// API description import settings.
@@ -147,6 +197,20 @@ pub struct HttpConfig {
     /// Send HTTP/2 with prior knowledge (h2c) to cleartext `http://` targets.
     /// Requires `http2 = true`.
     pub h2c: bool,
+    /// Headers added to every request that does not already carry them
+    /// (API keys, `Authorization: Bearer …`, tenant headers).
+    pub headers: BTreeMap<String, String>,
+    /// Maximum response body bytes kept per response (after decompression).
+    /// Longer bodies are truncated; the read stops at the limit.
+    pub max_response_bytes: usize,
+    /// Decode `gzip`, `deflate`, and `br` response bodies (bounded by
+    /// `max_response_bytes`, so compression bombs cannot exhaust memory).
+    pub decompress: bool,
+    /// Retries for transport failures and `429`/`503` responses, with
+    /// exponential backoff (honouring `Retry-After` up to 30 s).
+    pub retries: u32,
+    /// Most recent exchanges kept in the in-memory traffic log.
+    pub traffic_log_limit: usize,
 }
 
 impl Default for HttpConfig {
@@ -154,6 +218,11 @@ impl Default for HttpConfig {
         Self {
             http2: true,
             h2c: false,
+            headers: BTreeMap::new(),
+            max_response_bytes: 10 * 1024 * 1024,
+            decompress: true,
+            retries: 2,
+            traffic_log_limit: 2_000,
         }
     }
 }
@@ -209,9 +278,30 @@ pub struct SessionConfig {
     pub success_status: Option<u16>,
     /// Body substring that proves login succeeded (checked when set).
     pub success_indicator: Option<String>,
-    /// Re-login and retry once when a response is 401/403 or redirects to the
-    /// login URL.
+    /// Re-login and retry once when the session looks expired: a `401`, a
+    /// redirect to the login URL, or (when set) a response matching
+    /// `logged_out_indicator`. A `403` alone is treated as an authorization
+    /// decision, not an expired session, unless `check_url` confirms it.
     pub reauth: bool,
+    /// Login body encoding: `"form"` (default) or `"json"`.
+    pub login_body_format: String,
+    /// Fetch the login page first and carry its hidden form fields (CSRF
+    /// tokens, view state) and cookies into the login request.
+    pub fetch_login_form: bool,
+    /// Dot path of a token in a JSON login response (`access_token`,
+    /// `data.token`). When set, the token is sent on every request in
+    /// `token_header` with `token_prefix`.
+    pub token_json_path: Option<String>,
+    pub token_header: String,
+    pub token_prefix: String,
+    /// Substring that only appears when logged out (login form, "Sign in").
+    pub logged_out_indicator: Option<String>,
+    /// Authenticated page used to verify a suspected logout before
+    /// re-authenticating. Paired with `success_indicator` (or a non-401,
+    /// non-login-redirect response) to decide the session is still valid.
+    pub check_url: Option<String>,
+    /// Minimum seconds between automatic re-logins (login storm guard).
+    pub reauth_min_interval_secs: u64,
 }
 
 impl Default for SessionConfig {
@@ -229,6 +319,14 @@ impl Default for SessionConfig {
             success_status: None,
             success_indicator: None,
             reauth: true,
+            login_body_format: "form".into(),
+            fetch_login_form: true,
+            token_json_path: None,
+            token_header: "Authorization".into(),
+            token_prefix: "Bearer ".into(),
+            logged_out_indicator: None,
+            check_url: None,
+            reauth_min_interval_secs: 10,
         }
     }
 }
@@ -293,12 +391,46 @@ impl Default for SelectionConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Scan pace. `fast` is the default: Vane sends as quickly as the target
+/// keeps up and backs off by itself on `429`/`503`, timeouts, and connection
+/// failures. The other paces are for fragile or shared targets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Speed {
+    /// Up to 40 requests in flight, no rate cap.
+    #[default]
+    #[serde(alias = "thorough")]
     Fast,
+    /// Up to 10 requests in flight, at most 50 per second.
     Normal,
-    Thorough,
+    /// Up to 2 requests in flight, at most 10 per second.
+    Slow,
+}
+
+impl Speed {
+    /// (audit parallelism, per-host concurrency, requests/second, crawl
+    /// concurrency)
+    fn limits(self) -> (usize, usize, Option<f64>, usize) {
+        match self {
+            Speed::Fast => (40, 40, None, 20),
+            Speed::Normal => (10, 10, Some(50.0), 8),
+            Speed::Slow => (4, 2, Some(10.0), 2),
+        }
+    }
+}
+
+impl std::str::FromStr for Speed {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fast" => Ok(Speed::Fast),
+            "normal" => Ok(Speed::Normal),
+            "slow" => Ok(Speed::Slow),
+            other => Err(format!(
+                "invalid speed '{other}' (expected fast|normal|slow)"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,9 +461,10 @@ pub struct ExecutionConfig {
     pub javascript_analysis: bool,
     /// Concurrent audit items in flight.
     pub parallelism: usize,
-    /// Global request rate cap (requests per second), None = uncapped.
+    /// Global request rate cap (requests per second). Unset or `0` = no cap.
     pub max_requests_per_second: Option<f64>,
-    /// Per-host concurrent request cap.
+    /// Per-host concurrent request cap. The effective limit adapts below this
+    /// when the target shows signs of overload.
     pub per_host_concurrency: usize,
     /// Per-request timeout.
     pub request_timeout: Duration,
@@ -346,18 +479,18 @@ pub struct ExecutionConfig {
 impl Default for ExecutionConfig {
     fn default() -> Self {
         Self {
-            speed: Speed::Normal,
+            speed: Speed::Fast,
             accuracy: Accuracy::Balanced,
             redirect: RedirectPolicy::Follow,
             skip_ineffective_checks: true,
             javascript_analysis: true,
-            parallelism: 4,
-            max_requests_per_second: Some(10.0),
-            per_host_concurrency: 2,
+            parallelism: 40,
+            max_requests_per_second: None,
+            per_host_concurrency: 40,
             request_timeout: Duration::from_secs(20),
             crawl_time_limit: Some(Duration::from_secs(600)),
             crawl_max_depth: 5,
-            crawl_max_pages: 100,
+            crawl_max_pages: 300,
         }
     }
 }
@@ -389,6 +522,11 @@ impl Default for InsertionPointConfig {
                 "header",
                 "entire_body",
                 "url_path_filename",
+                "url_path_folder",
+                "param_xml",
+                "param_xml_attr",
+                "param_multipart",
+                "graphql",
             ]
             .into_iter()
             .map(String::from)
@@ -406,8 +544,15 @@ impl Default for InsertionPointConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FailureBudgetConfig {
+    /// Consecutive check runs on one insertion point whose every request
+    /// failed at the transport level before that point is abandoned.
     pub skip_insertion_point_after: u32,
+    /// Abandoned insertion points on one item before the item is abandoned.
     pub fail_item_after: u32,
+    /// Consecutive transport failures across the whole audit after which the
+    /// target is considered unresponsive (down, blocking, or rate limiting)
+    /// and the remaining active work is skipped. `0` disables the breaker.
+    pub abort_after_consecutive_failures: u32,
 }
 
 impl Default for FailureBudgetConfig {
@@ -415,6 +560,7 @@ impl Default for FailureBudgetConfig {
         Self {
             skip_insertion_point_after: 2,
             fail_item_after: 2,
+            abort_after_consecutive_failures: 40,
         }
     }
 }
@@ -524,6 +670,10 @@ impl ScanConfig {
         if f.fail_item_after != fd.fail_item_after {
             out.failure_budget.fail_item_after = f.fail_item_after;
         }
+        if f.abort_after_consecutive_failures != fd.abort_after_consecutive_failures {
+            out.failure_budget.abort_after_consecutive_failures =
+                f.abort_after_consecutive_failures;
+        }
 
         let o = &overlay.oast;
         let od_oast = &od.oast;
@@ -578,6 +728,32 @@ impl ScanConfig {
             out.session.success_indicator = sess.success_indicator.clone();
         }
         pick!(out.session.reauth, sess.reauth, sd_sess.reauth);
+        if sess.login_body_format != sd_sess.login_body_format {
+            out.session.login_body_format = sess.login_body_format.clone();
+        }
+        pick!(
+            out.session.fetch_login_form,
+            sess.fetch_login_form,
+            sd_sess.fetch_login_form
+        );
+        if sess.token_json_path != sd_sess.token_json_path {
+            out.session.token_json_path = sess.token_json_path.clone();
+        }
+        if sess.token_header != sd_sess.token_header {
+            out.session.token_header = sess.token_header.clone();
+        }
+        if sess.token_prefix != sd_sess.token_prefix {
+            out.session.token_prefix = sess.token_prefix.clone();
+        }
+        if sess.logged_out_indicator != sd_sess.logged_out_indicator {
+            out.session.logged_out_indicator = sess.logged_out_indicator.clone();
+        }
+        if sess.check_url != sd_sess.check_url {
+            out.session.check_url = sess.check_url.clone();
+        }
+        if sess.reauth_min_interval_secs != sd_sess.reauth_min_interval_secs {
+            out.session.reauth_min_interval_secs = sess.reauth_min_interval_secs;
+        }
 
         let t = &overlay.tls;
         let td = &od.tls;
@@ -602,6 +778,51 @@ impl ScanConfig {
         let hd = &od.http;
         pick!(out.http.http2, h.http2, hd.http2);
         pick!(out.http.h2c, h.h2c, hd.h2c);
+        if !h.headers.is_empty() {
+            out.http.headers = h.headers.clone();
+        }
+        if h.max_response_bytes != hd.max_response_bytes {
+            out.http.max_response_bytes = h.max_response_bytes;
+        }
+        pick!(out.http.decompress, h.decompress, hd.decompress);
+        if h.retries != hd.retries {
+            out.http.retries = h.retries;
+        }
+        if h.traffic_log_limit != hd.traffic_log_limit {
+            out.http.traffic_log_limit = h.traffic_log_limit;
+        }
+
+        let sc = &overlay.scope;
+        let scd = &od.scope;
+        if !sc.include.is_empty() {
+            out.scope.include = sc.include.clone();
+        }
+        if !sc.exclude.is_empty() {
+            out.scope.exclude = sc.exclude.clone();
+        }
+        pick!(out.scope.avoid_logout, sc.avoid_logout, scd.avoid_logout);
+        pick!(
+            out.scope.avoid_destructive,
+            sc.avoid_destructive,
+            scd.avoid_destructive
+        );
+        pick!(out.scope.submit_forms, sc.submit_forms, scd.submit_forms);
+        pick!(
+            out.scope.max_variants_per_path,
+            sc.max_variants_per_path,
+            scd.max_variants_per_path
+        );
+        pick!(out.scope.js_discovery, sc.js_discovery, scd.js_discovery);
+        pick!(
+            out.scope.guess_parameters,
+            sc.guess_parameters,
+            scd.guess_parameters
+        );
+        pick!(
+            out.scope.crawl_concurrency,
+            sc.crawl_concurrency,
+            scd.crawl_concurrency
+        );
 
         let px = &overlay.proxy;
         let pxd = &od.proxy;
@@ -623,8 +844,40 @@ impl ScanConfig {
     }
 
     pub fn from_toml_str(s: &str) -> Result<Self, toml::de::Error> {
-        // toml is re-exported via serde only; caller-facing parse helper
-        toml::from_str(s)
+        let mut cfg: Self = toml::from_str(s)?;
+        cfg.fill_pace();
+        Ok(cfg)
+    }
+
+    /// Set the pace and every limit that belongs to it.
+    pub fn set_speed(&mut self, speed: Speed) {
+        let (parallelism, per_host, rps, crawl) = speed.limits();
+        self.execution.speed = speed;
+        self.execution.parallelism = parallelism;
+        self.execution.per_host_concurrency = per_host;
+        self.execution.max_requests_per_second = rps;
+        self.scope.crawl_concurrency = crawl;
+    }
+
+    /// Apply `execution.speed` to the limits the file left at their defaults,
+    /// so explicitly configured numbers win over the pace.
+    fn fill_pace(&mut self) {
+        let default = Self::default();
+        let mut paced = default.clone();
+        paced.set_speed(self.execution.speed);
+        let (e, d, pe) = (&mut self.execution, &default.execution, &paced.execution);
+        if e.parallelism == d.parallelism {
+            e.parallelism = pe.parallelism;
+        }
+        if e.per_host_concurrency == d.per_host_concurrency {
+            e.per_host_concurrency = pe.per_host_concurrency;
+        }
+        if e.max_requests_per_second.is_none() {
+            e.max_requests_per_second = pe.max_requests_per_second;
+        }
+        if self.scope.crawl_concurrency == default.scope.crawl_concurrency {
+            self.scope.crawl_concurrency = paced.scope.crawl_concurrency;
+        }
     }
 }
 
@@ -922,6 +1175,76 @@ parallelism = 8
         assert!(!c.selection.light_active);
         assert_eq!(c.execution.parallelism, 8);
         // untouched defaults survive
-        assert_eq!(c.execution.per_host_concurrency, 2);
+        assert_eq!(c.execution.per_host_concurrency, 40);
+    }
+
+    #[test]
+    fn new_sections_parse_and_overlay() {
+        let text = r#"
+            [http]
+            max_response_bytes = 2048
+            retries = 0
+            [http.headers]
+            Authorization = "Bearer abc"
+            [session]
+            login_body_format = "json"
+            token_json_path = "data.token"
+            fetch_login_form = false
+            [scope]
+            exclude = ["/admin"]
+            avoid_logout = false
+            crawl_concurrency = 8
+            [failure_budget]
+            abort_after_consecutive_failures = 5
+        "#;
+        let preset = ScanConfig::from_toml_str(text).unwrap();
+        let merged = ScanConfig::default().overlay(&preset);
+        assert_eq!(merged.http.max_response_bytes, 2048);
+        assert_eq!(merged.http.retries, 0);
+        assert_eq!(merged.http.headers["Authorization"], "Bearer abc");
+        assert_eq!(merged.session.login_body_format, "json");
+        assert_eq!(
+            merged.session.token_json_path.as_deref(),
+            Some("data.token")
+        );
+        assert!(!merged.session.fetch_login_form);
+        assert_eq!(merged.scope.exclude, vec!["/admin".to_string()]);
+        assert!(!merged.scope.avoid_logout);
+        assert_eq!(merged.scope.crawl_concurrency, 8);
+        assert_eq!(merged.failure_budget.abort_after_consecutive_failures, 5);
+        // Untouched defaults survive.
+        assert!(merged.http.decompress);
+        assert!(merged.scope.submit_forms);
+    }
+
+    #[test]
+    fn benchmark_presets_parse() {
+        let cfg =
+            ScanConfig::from_toml_str(include_str!("../../../bench/presets/dvwa.toml")).unwrap();
+        assert!(cfg.session.enabled);
+        assert_eq!(cfg.session.cookies["security"], "low");
+        assert_eq!(cfg.scope.exclude.len(), 3);
+    }
+
+    #[test]
+    fn default_pace_is_fast_and_slower_paces_are_opt_in() {
+        let d = ScanConfig::default();
+        assert_eq!(d.execution.speed, Speed::Fast);
+        assert_eq!(d.execution.max_requests_per_second, None);
+        let mut fast = d.clone();
+        fast.set_speed(Speed::Fast);
+        assert_eq!(fast, d, "defaults are exactly the fast pace");
+
+        let slow = ScanConfig::from_toml_str("[execution]\nspeed = \"slow\"").unwrap();
+        assert_eq!(slow.execution.max_requests_per_second, Some(10.0));
+        assert_eq!(slow.execution.per_host_concurrency, 2);
+        // Explicit numbers win over the pace.
+        let mixed = ScanConfig::from_toml_str(
+            "[execution]\nspeed = \"slow\"\nper_host_concurrency = 5\nmax_requests_per_second = 3.0",
+        )
+        .unwrap();
+        assert_eq!(mixed.execution.per_host_concurrency, 5);
+        assert_eq!(mixed.execution.max_requests_per_second, Some(3.0));
+        assert!("warp".parse::<Speed>().is_err());
     }
 }

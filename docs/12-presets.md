@@ -333,9 +333,7 @@ medium_active = true
 intrusive_active = false
 
 [execution]
-parallelism = 4
-max_requests_per_second = 20.0
-per_host_concurrency = 2
+speed = "normal"
 request_timeout = { secs = 20, nanos = 0 }
 crawl_max_depth = 4
 crawl_max_pages = 80
@@ -383,6 +381,33 @@ enabled = true
 > credential-bearing presets in protected files or generate them at runtime from
 > a secret store in your pipeline.
 
+### Scan speed
+
+Vane scans as fast as the target keeps up. The pace is only ever something you
+turn down:
+
+| `--speed` | Requests in flight | Rate cap | Use for |
+|---|---:|---:|---|
+| `fast` (default) | 40 | none | Test, staging, and robust targets |
+| `normal` | 10 | 50/s | Shared environments |
+| `slow` | 2 | 10/s | Production or fragile targets |
+
+```sh
+vane scan https://app.example.test                    # fast
+vane scan https://app.example.test --speed slow
+vane scan https://app.example.test --rate 25          # at most 25 requests/second
+vane scan https://app.example.test --concurrency 5    # at most 5 in flight
+```
+
+At every pace, Vane halves its own concurrency when the target answers `429`
+or `503`, times out, or refuses connections, and speeds up again once it
+recovers. Rate-limited requests are repeated until answered, so throttling
+costs time, not findings. In a preset, set `execution.speed`; explicit limits
+such as `max_requests_per_second` take precedence over the pace.
+
+> **Note:** `fast` puts real load on the target. Use `--speed slow` or `--rate`
+> where you have not agreed on a load with the owner.
+
 ### Configuration sections available to custom presets
 
 | Section | Optional settings |
@@ -390,11 +415,12 @@ enabled = true
 | `[selection]` | Tier flags controlling enabled active phases. |
 | `[execution]` | Concurrency, request rate, per-host limits, timeout, crawl depth/pages/time, redirect behavior. |
 | `[insertion_points]` | Kinds, per-request cap, nested depth, location swapping, skipped parameters. |
-| `[failure_budget]` | Consecutive failure thresholds. |
+| `[failure_budget]` | Per-insertion-point and per-item failure thresholds, and the scan-wide circuit breaker (`abort_after_consecutive_failures`). |
 | `[oast]` | Listener enablement, zone, advertised host, wait window, bind addresses. |
-| `[session]` | Login flow, credentials/fields, pre-seeded cookies, reauth. |
+| `[session]` | Login flow (form or JSON), login-form prefetch, token capture, credentials/fields, pre-seeded cookies, logged-out detection, reauth. |
 | `[tls]` | Insecure mode, CA file, client certificate/key, min/max TLS versions. |
-| `[http]` | HTTP/2 and h2c settings. |
+| `[http]` | HTTP/2 and h2c, static headers (API keys, bearer tokens), response size cap, decompression, retries, traffic log size. |
+| `[scope]` | Include/exclude URL regexes, logout avoidance, destructive-action avoidance (`avoid_destructive`), form submission (active tiers only), JavaScript endpoint discovery, per-path variant cap, crawl concurrency. |
 | `[proxy]` | Proxy URL and `no_proxy` entries. |
 | `[rewrite]` | Ordered request/response rewrite rules. |
 | `[api]` | OpenAPI/Swagger description path. |

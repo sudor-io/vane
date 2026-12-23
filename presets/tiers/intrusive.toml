@@ -10,7 +10,6 @@ use_nested = true
 use_location_swapping = true
 
 [execution]
-speed = "thorough"
 accuracy = "minimise_false_negatives"
 
 [oast]

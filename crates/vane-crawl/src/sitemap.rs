@@ -16,6 +16,30 @@ pub fn sitemap_urls(robots_url: &url::Url, robots_body: &str) -> Vec<url::Url> {
         .collect()
 }
 
+/// `Disallow:` / `Allow:` paths from robots.txt as crawlable URLs. Wildcard
+/// patterns are truncated at the first `*` or `$` (the literal prefix is a
+/// real path); empty and root-only rules are skipped.
+pub fn robots_paths(robots_url: &url::Url, robots_body: &str) -> Vec<url::Url> {
+    let mut out: Vec<url::Url> = robots_body
+        .lines()
+        .filter_map(|l| {
+            let l = l.split('#').next().unwrap_or("").trim();
+            let lower = l.to_ascii_lowercase();
+            let rest = lower
+                .strip_prefix("disallow:")
+                .or_else(|| lower.strip_prefix("allow:"))?;
+            let offset = l.len() - rest.len();
+            let path = l[offset..].trim();
+            let path = path.split(['*', '$']).next().unwrap_or("").trim();
+            (path.starts_with('/') && path.len() > 1).then(|| path.to_string())
+        })
+        .filter_map(|p| robots_url.join(&p).ok())
+        .collect();
+    out.sort_by_key(|u| u.to_string());
+    out.dedup_by(|a, b| a.as_str() == b.as_str());
+    out
+}
+
 /// Extract `<loc>` URLs from a sitemap.xml (or sitemap index) body,
 /// resolving relative references against `sitemap_url`.
 pub fn sitemap_locations(sitemap_url: &url::Url, xml_body: &str) -> Vec<url::Url> {
@@ -38,6 +62,17 @@ pub fn sitemap_locations(sitemap_url: &url::Url, xml_body: &str) -> Vec<url::Url
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn robots_disallow_paths_become_urls() {
+        let base: url::Url = "http://t.test/robots.txt".parse().unwrap();
+        let body = "User-agent: *\nDisallow: /admin/\nDisallow: /private*.php\nDisallow: /\nAllow: /api/public # ok\nDisallow:\n";
+        let got: Vec<String> = robots_paths(&base, body)
+            .iter()
+            .map(|u| u.path().to_string())
+            .collect();
+        assert_eq!(got, vec!["/admin/", "/api/public", "/private"]);
+    }
 
     #[test]
     fn parses_robots_sitemap_lines_with_relative_resolution() {

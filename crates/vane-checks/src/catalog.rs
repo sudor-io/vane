@@ -35,6 +35,10 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         "smuggling.toml",
         include_str!("../../../issue-defs/smuggling.toml"),
     ),
+    (
+        "disclosure.toml",
+        include_str!("../../../issue-defs/disclosure.toml"),
+    ),
 ];
 
 impl TomlCatalog {
@@ -126,13 +130,13 @@ mod tests {
     fn built_in_corpus_has_at_least_sixty_checks() {
         let passive = crate::checks::all_checks().len();
         let active = crate::active_checks::all_active_checks().len();
-        assert_eq!(passive, 24);
-        assert_eq!(active, 36);
+        assert_eq!(passive, 34);
+        assert_eq!(active, 45);
         assert!(
             passive + active >= 60,
             "expected >= 60 built-in checks, got {passive} passive + {active} active"
         );
-        assert_eq!(TomlCatalog::embedded().all().len(), 55);
+        assert_eq!(TomlCatalog::embedded().all().len(), 72);
     }
 
     #[test]

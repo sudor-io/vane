@@ -58,7 +58,7 @@ typical_severity = "high"
 cwe = ["CWE-345"]
 phase = "A1"
 summary = "The service accepts tokens signed with the 'none' algorithm (or an unsigned token), so anyone can mint valid tokens for any claims."
-references = ["https://portswigger.net/web-security/jwt"]
+references = ["https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/06-Session_Management_Testing/10-Testing_JSON_Web_Tokens"]
 
 [[def]]
 id = 1052800
@@ -88,7 +88,7 @@ typical_severity = "high"
 cwe = ["CWE-321"]
 phase = "A1"
 summary = "The token's HMAC signature verifies against a trivially guessable secret, allowing tokens to be forged for any identity the claims carry."
-references = ["https://portswigger.net/web-security/jwt/algorithm-confusion"]
+references = ["https://www.rfc-editor.org/rfc/rfc8725"]
 
 [[def]]
 id = 1051648
@@ -158,7 +158,7 @@ typical_severity = "high"
 cwe = ["CWE-347"]
 phase = "A1"
 summary = "The service accepts a JWT whose payload has been altered while its signature is invalid. If token signatures are not verified, an attacker can rewrite claims such as subject or role and assume another identity."
-references = ["https://portswigger.net/web-security/jwt"]
+references = ["https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/06-Session_Management_Testing/10-Testing_JSON_Web_Tokens"]
 
 [[def]]
 id = 9000305
@@ -168,7 +168,7 @@ typical_severity = "medium"
 cwe = ["CWE-942"]
 phase = "A1"
 summary = "The endpoint reflects an attacker-chosen sibling subdomain into Access-Control-Allow-Origin with credentials, implying every subdomain of the parent domain is trusted. A compromise or dangling record on any subdomain then allows reading authenticated responses across origins."
-references = ["https://portswigger.net/web-security/cors"]
+references = ["https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/11-Client-side_Testing/07-Testing_Cross_Origin_Resource_Sharing"]
 
 [[def]]
 id = 9000306
@@ -178,16 +178,16 @@ typical_severity = "high"
 cwe = ["CWE-942"]
 phase = "A1"
 summary = "The endpoint reflects the literal Origin: null into Access-Control-Allow-Origin together with credentials. Sandboxed iframes and data: documents send a null origin and can therefore read authenticated responses from this resource."
-references = ["https://portswigger.net/web-security/cors"]
+references = ["https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/11-Client-side_Testing/07-Testing_Cross_Origin_Resource_Sharing"]
 
 [[def]]
 id = 9000307
 slug = "http-put-enabled"
 name = "HTTP PUT method enabled"
-typical_severity = "high"
+typical_severity = "info"
 cwe = ["CWE-650"]
 phase = "A2"
-summary = "An OPTIONS response advertises the PUT method as allowed on the endpoint. When uploads are not authenticated or validated, clients can create or overwrite server-side resources and potentially deploy script content."
+summary = "An OPTIONS response advertises the PUT method as allowed on the endpoint. APIs commonly use PUT for updates, so this alone is not a vulnerability; check that it is authenticated and validated, because otherwise clients can create or overwrite server-side resources and potentially deploy script content."
 references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods/PUT"]
 
 [[def]]
@@ -229,3 +229,73 @@ cwe = ["CWE-200"]
 phase = "A2"
 summary = "An invalid GraphQL query returned field-name suggestions. Suggestion messages let attackers enumerate schema fields even when introspection is disabled."
 references = ["https://graphql.org/learn/introspection/"]
+
+[[def]]
+id = 9000420
+slug = "http-response-header-injection"
+name = "HTTP response header injection"
+typical_severity = "medium"
+cwe = ["CWE-113"]
+phase = "A2"
+summary = "Input is copied into a response header without removing carriage-return/line-feed sequences. An attacker can add arbitrary response headers (for example Set-Cookie or caching directives) or split the response, enabling session fixation, cache poisoning, and cross-site scripting."
+references = ["https://owasp.org/www-community/attacks/HTTP_Response_Splitting"]
+
+[[def]]
+id = 9000421
+slug = "host-header-injection"
+name = "Host header injection"
+typical_severity = "medium"
+cwe = ["CWE-20"]
+phase = "A2"
+summary = "The application builds absolute URLs or redirects from the client-supplied Host header (or a forwarding header such as X-Forwarded-Host). Attackers can poison shared caches or have password-reset and other emailed links point at a domain they control."
+references = ["https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/07-Input_Validation_Testing/17-Testing_for_Host_Header_Injection"]
+
+[[def]]
+id = 9000423
+slug = "nosql-injection"
+name = "NoSQL injection"
+typical_severity = "high"
+cwe = ["CWE-943"]
+phase = "A2"
+summary = "Input is interpreted as part of a NoSQL query: operator objects such as {\"$ne\": …} change which records match, or query syntax produces database errors. Attackers can bypass authentication checks and read or modify data outside their authorisation."
+references = ["https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/07-Input_Validation_Testing/05.6-Testing_for_NoSQL_Injection"]
+
+[[def]]
+id = 9000424
+slug = "xml-entity-expansion"
+name = "XML entities declared in requests are expanded"
+typical_severity = "low"
+cwe = ["CWE-776"]
+phase = "A2"
+summary = "The endpoint parses XML with document type definitions enabled and expands entities declared by the client. This is the precondition for external entity injection (reading files, reaching internal hosts) and for denial of service through nested entities. Disable DTD processing in the XML parser."
+references = ["https://cheatsheetseries.owasp.org/cheatsheets/XML_External_Entity_Prevention_Cheat_Sheet.html"]
+
+[[def]]
+id = 9000425
+slug = "client-side-template-injection"
+name = "Client-side template injection"
+typical_severity = "high"
+cwe = ["CWE-1336", "CWE-79"]
+phase = "A2"
+summary = "Input is written into markup that a client-side template framework compiles. Expressions in the input are evaluated in the visitor's browser, which leads to cross-site scripting even where HTML characters are escaped."
+references = ["https://owasp.org/www-community/attacks/xss/"]
+
+[[def]]
+id = 9000426
+slug = "xpath-injection"
+name = "XPath injection"
+typical_severity = "high"
+cwe = ["CWE-643"]
+phase = "A2"
+summary = "Input is concatenated into an XPath expression. An attacker can change which nodes are selected, bypass checks built on the query, and read the whole XML document."
+references = ["https://owasp.org/www-community/attacks/XPATH_Injection"]
+
+[[def]]
+id = 9000427
+slug = "ldap-injection"
+name = "LDAP injection"
+typical_severity = "high"
+cwe = ["CWE-90"]
+phase = "A2"
+summary = "Input is concatenated into an LDAP search filter. An attacker can change which directory entries match, bypass authentication built on the search, and read directory data."
+references = ["https://owasp.org/www-community/attacks/LDAP_Injection"]

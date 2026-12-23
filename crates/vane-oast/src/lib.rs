@@ -18,9 +18,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -54,6 +53,10 @@ struct Inner {
 
 impl Inner {
     fn record(&self, id: &str, protocol: &str, remote: String, detail: String) {
+        // Recursive resolvers may randomise label case (DNS 0x20); ids are
+        // lowercase hex.
+        let id_lower = id.to_ascii_lowercase();
+        let id = id_lower.as_str();
         if !is_payload_id(id) {
             return;
         }
@@ -169,22 +172,25 @@ impl OastServer {
 
 impl Oast for OastServer {
     fn mint(&self, spec: OastSpec) -> OastPayload {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        // 8 hex time bits + 4 hex sequence bits → collision-resistant, and
-        // always a legal DNS label.
-        let id = format!("{:08x}{:04x}", nanos, (n & 0xffff) as u32);
+        // 128 bits from the OS CSPRNG: ids are unguessable, so a third party
+        // (link previewer, URL scanner, attacker) cannot forge a callback for
+        // a payload it has not seen, and concurrent probes never collide.
+        let id = random_payload_id();
         let domain = format!("{id}.{}", self.inner.zone);
 
         let (url, authority) = match &self.inner.advertised {
-            Some(host) => {
+            // A literal IP cannot carry the id in a hostname (there is no
+            // DNS zone to resolve `<id>.<zone>`), so the id travels in the
+            // path, exactly like loopback mode.
+            Some(host) if advertised_is_ip(host) => {
                 let (bare, port) =
                     split_host_port(host).unwrap_or((host.as_str(), self.inner.http_port));
-                let _ = bare;
+                let authority = format!("{bare}:{port}");
+                (format!("http://{authority}/{id}"), authority)
+            }
+            Some(host) => {
+                let (_, port) =
+                    split_host_port(host).unwrap_or((host.as_str(), self.inner.http_port));
                 (
                     format!("http://{domain}:{port}/"),
                     format!("{domain}:{port}"),
@@ -262,8 +268,24 @@ fn split_host_port(host: &str) -> Option<(&str, u16)> {
     Some((h, port))
 }
 
+/// Length of a payload id in hex characters (128 bits).
+const PAYLOAD_ID_LEN: usize = 32;
+
 fn is_payload_id(s: &str) -> bool {
-    s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.len() == PAYLOAD_ID_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn random_payload_id() -> String {
+    let mut bytes = [0u8; PAYLOAD_ID_LEN / 2];
+    getrandom::getrandom(&mut bytes).expect("OS random number generator available");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// True when the advertised host (optionally `host:port`) is an IP literal.
+fn advertised_is_ip(host: &str) -> bool {
+    let bare = split_host_port(host).map(|(h, _)| h).unwrap_or(host);
+    let bare = bare.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>().is_ok()
 }
 
 // ------------------------------------------------------------------- DNS
@@ -560,5 +582,28 @@ mod tests {
         let resp = noerror_response(&q, qend);
         assert_eq!(&resp[..2], &[0x00, 0x07]);
         assert_eq!(&resp[2..4], &[0x81, 0x80]);
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_128_bit_random_hex() {
+        let a = random_payload_id();
+        let b = random_payload_id();
+        assert_eq!(a.len(), 32);
+        assert!(is_payload_id(&a));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn ip_advertised_hosts_are_detected() {
+        assert!(advertised_is_ip("203.0.113.7"));
+        assert!(advertised_is_ip("203.0.113.7:8080"));
+        assert!(advertised_is_ip("[2001:db8::1]:8080"));
+        assert!(!advertised_is_ip("oast.example.com"));
+        assert!(!advertised_is_ip("oast.example.com:8080"));
     }
 }

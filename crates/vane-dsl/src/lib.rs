@@ -277,7 +277,7 @@ impl ActiveCheck for DslCheck {
                 return vec![];
             }
             let base = &ctx.exchange.request;
-            let original = String::from_utf8_lossy(&ip.base_value).into_owned();
+            let original = ip.original_text();
             let mut findings = Vec::new();
             let mut pending: Vec<PendingOast> = Vec::new();
 

@@ -9,7 +9,7 @@ typical_severity = "high"
 cwe = ["CWE-444"]
 phase = "A5"
 summary = "The front-end and back-end HTTP parsers disagree about whether Content-Length or Transfer-Encoding: chunked frames a request. Conflicting framing headers can let an attacker hide a second request inside one message, poisoning a shared connection so another user receives the wrong response or the attacker's request is executed under their session."
-references = ["https://owasp.org/www-community/attacks/HTTP_Request_Smuggling", "https://portswigger.net/web-security/request-smuggling"]
+references = ["https://owasp.org/www-community/attacks/HTTP_Request_Smuggling", "https://www.rfc-editor.org/rfc/rfc9112#section-6.3"]
 
 [[def]]
 id = 9000201
@@ -19,7 +19,7 @@ typical_severity = "high"
 cwe = ["CWE-444"]
 phase = "A5"
 summary = "The front-end trusts Transfer-Encoding: chunked while the back-end trusts Content-Length on the same message. A chunked body that ends before the declared Content-Length can leave the back-end waiting for (or misreading) bytes belonging to the next request, enabling request smuggling across connection pools."
-references = ["https://owasp.org/www-community/attacks/HTTP_Request_Smuggling", "https://portswigger.net/web-security/request-smuggling"]
+references = ["https://owasp.org/www-community/attacks/HTTP_Request_Smuggling", "https://www.rfc-editor.org/rfc/rfc9112#section-6.3"]
 
 [[def]]
 id = 9000202
@@ -29,4 +29,4 @@ typical_severity = "high"
 cwe = ["CWE-444"]
 phase = "A5"
 summary = "A server accepts a request body but responds without consuming it (or otherwise leaves body bytes on a persistent connection), so a client — including a victim's browser — can be tricked into sending a body that is parsed as a second HTTP request on the reused connection."
-references = ["https://portswigger.net/web-security/request-smuggling/exploiting", "https://owasp.org/www-community/attacks/HTTP_Request_Smuggling"]
+references = ["https://www.rfc-editor.org/rfc/rfc9112#section-6.3", "https://owasp.org/www-community/attacks/HTTP_Request_Smuggling"]

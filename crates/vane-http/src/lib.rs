@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use vane_core::SessionConfig;
 use vane_core::{RedirectPolicy, ScanConfig};
 
 pub mod cookie;
+mod gate;
 mod proxy;
 mod rewrite;
 
@@ -56,14 +57,34 @@ pub enum StackInitError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
+    /// The connection could not be established: the request was never sent.
+    #[error("connection/transport error: {0}")]
+    Connect(String),
     #[error("connection/transport error: {0}")]
     Transport(String),
+    /// The request could not be built (bad URI or header): nothing was sent.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    /// The request is addressed to a host outside the scan target: refused.
+    #[error("out of scope: {0} is not the scan target")]
+    OffSite(String),
     #[error("timeout after {0:?}")]
     Timeout(Duration),
+    /// Still rate limited after every retry. The response says nothing about
+    /// the probe, so checks must not interpret it.
+    #[error("rate limited by the target (429)")]
+    Throttled,
     #[error("too many redirects (>{0})")]
     TooManyRedirects(usize),
     #[error("scheme not supported: {0}")]
     UnsupportedScheme(String),
+}
+
+impl SendError {
+    /// Refused before anything was sent; says nothing about the target.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::InvalidRequest(_) | Self::OffSite(_))
+    }
 }
 
 /// Per-send policy. The audit context derives this from the scan config;
@@ -74,6 +95,9 @@ pub struct SendPolicy {
     pub timeout: Duration,
     /// Max redirect hops when following.
     pub max_redirects: usize,
+    /// Follow redirects that leave the target's origin. Off for scans: a
+    /// third party the target links to is not in scope.
+    pub follow_off_site: bool,
     pub label: String,
 }
 
@@ -83,6 +107,7 @@ impl SendPolicy {
             redirect: cfg.execution.redirect,
             timeout: cfg.execution.request_timeout,
             max_redirects: 8,
+            follow_off_site: false,
             label: "scan".to_string(),
         }
     }
@@ -96,9 +121,10 @@ pub struct LoggedExchange {
     pub at: Instant,
 }
 
+/// Bounded ring of recent exchanges: memory stays flat on large scans.
 #[derive(Default)]
 struct TrafficLog {
-    entries: Vec<LoggedExchange>,
+    entries: std::collections::VecDeque<LoggedExchange>,
 }
 
 /// Outcome of the pre-scan login (also exposed for CLI progress).
@@ -117,6 +143,32 @@ struct SessionRuntime {
 
 type DirectClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 type ProxyClient = Client<HttpsConnector<ProxyConnector>, Full<Bytes>>;
+
+/// Parallel sessions opened for the active audit at most.
+const MAX_SESSIONS: usize = 10;
+
+tokio::task_local! {
+    static SESSION_SLOT: usize;
+}
+
+/// Run `work` with every request it sends in session `slot`, so a sequence of
+/// requests (token, then submit) stays in one session.
+pub async fn in_session<F: Future>(slot: usize, work: F) -> F::Output {
+    SESSION_SLOT.scope(slot, work).await
+}
+
+/// One client session on the target.
+#[derive(Default)]
+struct SessionSlot {
+    cookies: Mutex<CookieJar>,
+    /// Incremented after every completed login; lets concurrent callers detect
+    /// that someone else already re-authenticated since their request failed.
+    login_epoch: AtomicU64,
+    /// When the last automatic re-login happened (login storm guard).
+    last_reauth: Mutex<Option<Instant>>,
+    /// When the session was last given up because a request hung in it.
+    left: Mutex<Option<Instant>>,
+}
 
 /// The scoped HTTP stack.
 pub struct HttpStack {
@@ -138,22 +190,78 @@ pub struct HttpStack {
     tls_config: Arc<rustls::ClientConfig>,
     /// Global rate limiter: minimum interval between sends.
     min_interval: Option<Duration>,
-    last_send: Mutex<Option<Instant>>,
-    /// Per-host concurrency permits (counting semaphore, hand-rolled to stay
-    /// dependency-light; swap for tower::limit later if needed).
-    host_permits: Mutex<HashMap<String, usize>>,
+    /// Earliest instant the next rate-limited send may start.
+    next_send: Mutex<Option<Instant>>,
+    /// Adaptive per-host concurrency gates.
+    gates: Mutex<HashMap<String, Arc<gate::HostGate>>>,
     per_host_concurrency: usize,
+    counters: Counters,
     log: Arc<Mutex<TrafficLog>>,
     /// Session cookies, applied to every send (crawl, passive, active, login).
-    cookies: Mutex<CookieJar>,
+    ///
+    /// Many servers handle one request per session at a time (PHP locks its
+    /// session file), so the audit spreads work over several sessions. Slot 0
+    /// is the crawl's; see [`in_session`].
+    slots: Vec<SessionSlot>,
+    /// Slots in use.
+    open_slots: AtomicUsize,
     /// Login configuration when a session is enabled.
     session: Option<SessionRuntime>,
     session_info: Mutex<Option<SessionInfo>>,
     /// Serialises concurrent re-authentication attempts.
     login_lock: tokio::sync::Mutex<()>,
-    /// Incremented after every completed login; lets concurrent callers detect
-    /// that someone else already re-authenticated since their request failed.
-    login_epoch: AtomicU64,
+    /// Static headers added to every request to a trusted origin.
+    static_headers: Vec<(String, String)>,
+    /// Origins that may receive configured credentials (static headers,
+    /// session token, pre-seeded cookies) and count as on-site for
+    /// redirects. Empty: the origin each request was first addressed to.
+    trusted: Mutex<Vec<url::Url>>,
+    /// Token captured from a JSON login response: (header name, value).
+    auth_token: Mutex<Option<(String, String)>>,
+    limits: BodyLimits,
+}
+
+#[derive(Default)]
+struct Counters {
+    answered: AtomicUsize,
+    throttled: AtomicUsize,
+    failed: AtomicUsize,
+}
+
+/// Requests made so far, see [`HttpStack::load`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    /// Requests answered, including throttled ones.
+    pub answered: usize,
+    /// Answers refusing the request for load reasons (429, 503).
+    pub throttled: usize,
+    /// Timeouts and connection failures.
+    pub failed: usize,
+    /// Requests currently allowed in flight to the asked-about server.
+    pub parallel: usize,
+}
+
+/// Attempts granted to rate-limited requests unless retries are disabled.
+const THROTTLE_RETRIES: u32 = 6;
+
+/// Response handling limits.
+#[derive(Debug, Clone, Copy)]
+struct BodyLimits {
+    max_response_bytes: usize,
+    decompress: bool,
+    retries: u32,
+    traffic_log_limit: usize,
+}
+
+impl BodyLimits {
+    fn from_config(http: &HttpConfig) -> Self {
+        Self {
+            max_response_bytes: http.max_response_bytes.max(1024),
+            decompress: http.decompress,
+            retries: http.retries,
+            traffic_log_limit: http.traffic_log_limit.max(1),
+        }
+    }
 }
 
 impl HttpStack {
@@ -176,11 +284,12 @@ impl HttpStack {
             rewrite,
         );
         if !cfg.session.cookies.is_empty() {
-            stack
-                .cookies
-                .lock()
-                .unwrap()
-                .set_globals(&cfg.session.cookies);
+            for slot in &stack.slots {
+                slot.cookies
+                    .lock()
+                    .unwrap()
+                    .set_globals(&cfg.session.cookies);
+            }
         }
         if cfg.session.enabled {
             if let Some(login) = cfg
@@ -219,6 +328,7 @@ impl HttpStack {
     ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
+        connector.set_nodelay(true);
         connector.enforce_http(false);
         let direct_https = https_connector(connector, &tls_config, http.http2);
         let client = build_client(direct_https.clone());
@@ -259,15 +369,24 @@ impl HttpStack {
             http_h2c,
             tls_config: Arc::new(tls_config),
             min_interval,
-            last_send: Mutex::new(None),
-            host_permits: Mutex::new(HashMap::new()),
+            next_send: Mutex::new(None),
+            counters: Counters::default(),
+            gates: Mutex::new(HashMap::new()),
             per_host_concurrency: per_host_concurrency.max(1),
             log: Arc::new(Mutex::new(TrafficLog::default())),
-            cookies: Mutex::new(CookieJar::default()),
+            slots: (0..MAX_SESSIONS).map(|_| SessionSlot::default()).collect(),
+            open_slots: AtomicUsize::new(1),
             session: None,
             session_info: Mutex::new(None),
             login_lock: tokio::sync::Mutex::new(()),
-            login_epoch: AtomicU64::new(0),
+            static_headers: http
+                .headers
+                .iter()
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .collect(),
+            auth_token: Mutex::new(None),
+            trusted: Mutex::new(Vec::new()),
+            limits: BodyLimits::from_config(http),
         }
     }
 
@@ -281,11 +400,40 @@ impl HttpStack {
         }
     }
 
-    fn release_host(&self, host: &str) {
-        let mut permits = self.host_permits.lock().unwrap();
-        if let Some(used) = permits.get_mut(host) {
-            *used = used.saturating_sub(1);
+    /// Restrict configured credentials and redirect following to `target`
+    /// (plus the configured login and session-check origins).
+    pub fn trust_target(&self, target: &url::Url) {
+        let mut trusted = self.trusted.lock().unwrap();
+        trusted.push(target.clone());
+        if let Some(session) = &self.session {
+            trusted.push(session.login_url.clone());
+            trusted.extend(
+                session
+                    .cfg
+                    .check_url
+                    .as_ref()
+                    .and_then(|u| url::Url::parse(u).ok()),
+            );
         }
+    }
+
+    /// Once bound to a target, the stack refuses every other destination, so
+    /// no check or template can make the scanner contact a third party.
+    fn check_scope(&self, dest: &url::Url) -> Result<(), SendError> {
+        let trusted = self.trusted.lock().unwrap();
+        if trusted.is_empty() || trusted.iter().any(|t| same_site(dest, t)) {
+            return Ok(());
+        }
+        Err(SendError::OffSite(dest.host_str().unwrap_or("?").into()))
+    }
+
+    /// Whether `dest` is on-site for a request first addressed to `home`.
+    fn is_trusted(&self, dest: &url::Url, home: &url::Url) -> bool {
+        let trusted = self.trusted.lock().unwrap();
+        if trusted.is_empty() {
+            return same_site(dest, home);
+        }
+        trusted.iter().any(|t| same_site(dest, t))
     }
 
     fn log_exchange(&self, request: &Request, response: Option<Response>, label: &str) {
@@ -297,7 +445,11 @@ impl HttpStack {
             label: label.to_string(),
             at: Instant::now(),
         };
-        self.log.lock().unwrap().entries.push(entry);
+        let mut log = self.log.lock().unwrap();
+        while log.entries.len() >= self.limits.traffic_log_limit {
+            log.entries.pop_front();
+        }
+        log.entries.push_back(entry);
     }
 
     /// Send `request` under `policy`. Redirect handling, session cookies,
@@ -306,12 +458,18 @@ impl HttpStack {
     pub async fn send(&self, request: Request, policy: &SendPolicy) -> Result<Response, SendError> {
         let mut reauthed = false;
         loop {
-            let epoch = self.login_epoch.load(Ordering::Relaxed);
-            let (response, redirected_to_login) = self.walk(request.clone(), policy).await?;
-            let unauthenticated = matches!(response.status(), 401 | 403) || redirected_to_login;
+            let epoch = self.slot().login_epoch.load(Ordering::Relaxed);
+            let started = Instant::now();
+            let (response, redirected_to_login) = match self.walk(request.clone(), policy).await {
+                Err(e @ SendError::Timeout(_)) => {
+                    self.leave_session(started, epoch).await;
+                    return Err(e);
+                }
+                other => other?,
+            };
             if !reauthed
-                && unauthenticated
                 && self.session.is_some()
+                && self.looks_logged_out(&response, redirected_to_login).await
                 && self.try_reauth(epoch).await
             {
                 reauthed = true;
@@ -321,6 +479,141 @@ impl HttpStack {
         }
     }
 
+    /// Continue in a new session after a request timed out. The server may
+    /// still be working on it, and many (PHP by default) make every other
+    /// request of the same session wait until it is done.
+    ///
+    /// Requests of the old session that time out later (they `started` before
+    /// the change) do not trigger another one.
+    async fn leave_session(&self, started: Instant, epoch: u64) {
+        let slot = self.slot();
+        {
+            let mut left = slot.left.lock().unwrap();
+            if left.is_some_and(|t| t >= started) {
+                return;
+            }
+            // Logging in again has to be possible first.
+            if self.session.as_ref().is_some_and(|r| !r.cfg.reauth) {
+                return;
+            }
+            *left = Some(Instant::now());
+            *slot.cookies.lock().unwrap() = CookieJar::default();
+        }
+        if self.session.is_some() {
+            self.try_reauth(epoch).await;
+        }
+    }
+
+    /// Session-expiry detection. `401`, a redirect to the login URL, or the
+    /// configured logged-out indicator mean "logged out". A `403` is normally
+    /// an authorization decision (WAF block, CSRF rejection, forbidden
+    /// resource) and only counts when the configured `check_url` confirms the
+    /// session is gone — otherwise every blocked probe would trigger a login.
+    async fn looks_logged_out(&self, response: &Response, redirected_to_login: bool) -> bool {
+        let Some(runtime) = &self.session else {
+            return false;
+        };
+        if response.status() == 401 || redirected_to_login {
+            return true;
+        }
+        if let Some(indicator) = &runtime.cfg.logged_out_indicator {
+            if !indicator.is_empty() && response.body_contains(indicator.as_bytes()) {
+                return true;
+            }
+        }
+        if response.status() == 403 {
+            return !self.session_still_valid().await.unwrap_or(true);
+        }
+        false
+    }
+
+    /// The session of the current [`in_session`] scope (slot 0 outside one).
+    fn slot(&self) -> &SessionSlot {
+        let open = self.open_slots.load(Ordering::Relaxed);
+        let slot = SESSION_SLOT.try_with(|s| *s).unwrap_or(0);
+        &self.slots[if slot < open { slot } else { 0 }]
+    }
+
+    /// Open parallel sessions on `target` for the active audit and return how
+    /// many are usable with [`in_session`].
+    ///
+    /// Authenticated scans log in once per session. Some applications allow
+    /// one session per user and end the first when a second begins, so this
+    /// needs `session.check_url` to prove that the first one survived;
+    /// without it, or with a token session (which has no session state on the
+    /// server to wait for), the scan stays on one.
+    pub async fn open_sessions(&self, target: &url::Url) -> usize {
+        let wanted = MAX_SESSIONS.min(self.per_host_concurrency);
+        if let Some(runtime) = &self.session {
+            let logged_in = self.session_info().is_some_and(|info| info.authenticated);
+            if !logged_in
+                || runtime.cfg.check_url.is_none()
+                || runtime.cfg.token_json_path.is_some()
+            {
+                return 1;
+            }
+        }
+        for slot in 1..wanted {
+            self.open_slots.store(slot + 1, Ordering::Relaxed);
+            let opened = in_session(slot, async {
+                if self.session.is_some() {
+                    matches!(self.login().await, Ok(info) if info.authenticated)
+                } else {
+                    // Receive the initial cookies before any probe is judged.
+                    let policy = SendPolicy {
+                        redirect: RedirectPolicy::Follow,
+                        timeout: Duration::from_secs(20),
+                        max_redirects: 8,
+                        follow_off_site: false,
+                        label: "session-open".into(),
+                    };
+                    self.walk(Request::get(target.clone()), &policy)
+                        .await
+                        .is_ok()
+                }
+            })
+            .await;
+            let first_alive = slot > 1
+                || self.session.is_none()
+                || self.session_still_valid().await == Some(true);
+            if !opened || !first_alive {
+                self.open_slots.store(slot, Ordering::Relaxed);
+                if !first_alive {
+                    let _ = self.login().await;
+                }
+                return slot;
+            }
+        }
+        wanted.max(1)
+    }
+
+    /// Probe the configured `check_url`. `None` when no check URL is set.
+    async fn session_still_valid(&self) -> Option<bool> {
+        let runtime = self.session.as_ref()?;
+        let url = runtime.cfg.check_url.as_ref()?;
+        let url = url::Url::parse(url).ok()?;
+        let policy = SendPolicy {
+            redirect: RedirectPolicy::Follow,
+            timeout: Duration::from_secs(20),
+            max_redirects: 8,
+            follow_off_site: true,
+            label: "session-check".into(),
+        };
+        let (resp, to_login) = self.walk(Request::get(url), &policy).await.ok()?;
+        if to_login || resp.status() == 401 || resp.status() == 403 {
+            return Some(false);
+        }
+        if let Some(out) = &runtime.cfg.logged_out_indicator {
+            if !out.is_empty() && resp.body_contains(out.as_bytes()) {
+                return Some(false);
+            }
+        }
+        if let Some(ok) = &runtime.cfg.success_indicator {
+            return Some(resp.body_contains(ok.as_bytes()));
+        }
+        Some(true)
+    }
+
     /// Follow redirects for one request. Returns the final response and whether
     /// any hop redirected to the login URL (a session-expiry signal).
     async fn walk(
@@ -328,13 +621,14 @@ impl HttpStack {
         request: Request,
         policy: &SendPolicy,
     ) -> Result<(Response, bool), SendError> {
+        let home = request.url.clone();
         let mut current = request;
         let mut login_redirect = false;
         for depth in 0..=policy.max_redirects {
             if depth == policy.max_redirects {
                 return Err(SendError::TooManyRedirects(policy.max_redirects));
             }
-            let response = self.send_once(&current, policy).await?;
+            let response = self.send_with_retry(&current, policy, &home).await?;
 
             let redirect_target = match policy.redirect {
                 RedirectPolicy::Never | RedirectPolicy::AuditOnlyFirst => None,
@@ -344,6 +638,9 @@ impl HttpStack {
                 Some(next_url) => {
                     if self.is_login_url(&next_url) {
                         login_redirect = true;
+                    }
+                    if !policy.follow_off_site && !self.is_trusted(&next_url, &home) {
+                        return Ok((response, login_redirect));
                     }
                     current = Request::get(next_url);
                 }
@@ -364,7 +661,7 @@ impl HttpStack {
 
     /// Cookie names currently held (never values).
     pub fn cookie_names(&self) -> Vec<String> {
-        self.cookies.lock().unwrap().names()
+        self.slot().cookies.lock().unwrap().names()
     }
 
     /// Perform the configured login and store the resulting cookies.
@@ -373,19 +670,56 @@ impl HttpStack {
             return Ok(SessionInfo {
                 authenticated: false,
                 login_status: None,
-                cookie_count: self.cookies.lock().unwrap().len(),
+                cookie_count: self.slot().cookies.lock().unwrap().len(),
                 message: "no login configured".into(),
             });
         };
-        let request = build_login_request(&runtime.cfg, &runtime.login_url)?;
         let policy = SendPolicy {
             redirect: RedirectPolicy::Follow,
             timeout: Duration::from_secs(20),
             max_redirects: 8,
+            follow_off_site: true,
             label: "session-login".into(),
         };
+        // Pre-login fetch: collect the login form's hidden fields (CSRF
+        // tokens, view state, nonces) and any pre-session cookies, and post
+        // to the form's own action when it has one.
+        let mut prefill = LoginForm::default();
+        let is_post = !runtime.cfg.login_method.trim().eq_ignore_ascii_case("GET");
+        if runtime.cfg.fetch_login_form && is_post {
+            let get = SendPolicy {
+                label: "session-login-form".into(),
+                ..policy.clone()
+            };
+            if let Ok((page, _)) = self
+                .walk(Request::get(runtime.login_url.clone()), &get)
+                .await
+            {
+                if page.status() < 400 {
+                    prefill = extract_login_form(
+                        &String::from_utf8_lossy(page.body()),
+                        &runtime.login_url,
+                        &runtime.cfg.password_field,
+                    );
+                }
+            }
+        }
+        let request = build_login_request(&runtime.cfg, &runtime.login_url, &prefill)?;
         let (response, _) = self.walk(request, &policy).await?;
         let status = response.status();
+        // Token-based sessions: capture the token from the JSON response.
+        let mut token_ok = true;
+        if let Some(path) = runtime.cfg.token_json_path.as_deref() {
+            match json_token(response.body(), path) {
+                Some(token) => {
+                    *self.auth_token.lock().unwrap() = Some((
+                        runtime.cfg.token_header.clone(),
+                        format!("{}{}", runtime.cfg.token_prefix, token),
+                    ));
+                }
+                None => token_ok = false,
+            }
+        }
 
         let status_ok = runtime
             .cfg
@@ -398,9 +732,9 @@ impl HttpStack {
             .as_ref()
             .map(|needle| response.body_contains(needle.as_bytes()))
             .unwrap_or(true);
-        let authenticated = status_ok && indicator_ok;
+        let authenticated = status_ok && indicator_ok && token_ok;
 
-        let cookie_count = self.cookies.lock().unwrap().len();
+        let cookie_count = self.slot().cookies.lock().unwrap().len();
         let message = if authenticated {
             format!("login succeeded (status {status}, {cookie_count} cookie(s))")
         } else {
@@ -414,7 +748,7 @@ impl HttpStack {
         };
         *self.session_info.lock().unwrap() = Some(info.clone());
         if authenticated {
-            self.login_epoch.fetch_add(1, Ordering::Relaxed);
+            self.slot().login_epoch.fetch_add(1, Ordering::Relaxed);
         }
         Ok(info)
     }
@@ -430,8 +764,21 @@ impl HttpStack {
             return false;
         }
         let _guard = self.login_lock.lock().await;
-        if self.login_epoch.load(Ordering::Relaxed) != epoch_before {
+        if self.slot().login_epoch.load(Ordering::Relaxed) != epoch_before {
             return true;
+        }
+        // Login storm guard: a target that keeps answering "logged out"
+        // (broken session handling, lockout) is not re-logged-in on every
+        // request.
+        let min_gap = Duration::from_secs(runtime.cfg.reauth_min_interval_secs);
+        {
+            let mut last = self.slot().last_reauth.lock().unwrap();
+            if let Some(t) = *last {
+                if t.elapsed() < min_gap {
+                    return false;
+                }
+            }
+            *last = Some(Instant::now());
         }
         matches!(self.login().await, Ok(info) if info.authenticated)
     }
@@ -443,10 +790,58 @@ impl HttpStack {
         })
     }
 
+    /// [`Self::send_once`] with retries and exponential backoff (250 ms,
+    /// 500 ms, …), honouring a `Retry-After` delay of up to 30 s.
+    ///
+    /// A request that may already have been processed is only repeated when
+    /// its method is safe: re-sending a `POST` after a timeout could submit an
+    /// order or a message twice. Requests that provably were not processed
+    /// (connection never established, `429`) are retried for every method.
+    /// Timeouts are not retried: what took the server that long once will take
+    /// it again, while occupying one of its workers.
+    /// Rate limiting gets extra attempts: the adaptive gate is slowing down
+    /// meanwhile, and giving up would silently skip a check.
+    async fn send_with_retry(
+        &self,
+        request: &Request,
+        policy: &SendPolicy,
+        home: &url::Url,
+    ) -> Result<Response, SendError> {
+        let method = request.parsed().method.to_ascii_uppercase();
+        let safe = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
+        let mut attempt = 0u32;
+        loop {
+            let result = self.send_once(request, policy, home).await;
+            let retryable = match &result {
+                Err(SendError::Connect(_)) => true,
+                Err(SendError::Transport(_)) => safe,
+                Ok(resp) => resp.status() == 429 || (safe && resp.status() == 503),
+                Err(_) => false,
+            };
+            let throttled = matches!(&result, Ok(resp) if resp.status() == 429);
+            let retries = if throttled && self.limits.retries > 0 {
+                self.limits.retries.max(THROTTLE_RETRIES)
+            } else {
+                self.limits.retries
+            };
+            if !retryable || attempt >= retries {
+                return result;
+            }
+            let backoff = Duration::from_millis(250u64 << attempt.min(6));
+            let wait = match &result {
+                Ok(resp) => retry_after(resp).unwrap_or(backoff),
+                Err(_) => backoff,
+            };
+            tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
+            attempt += 1;
+        }
+    }
+
     async fn send_once(
         &self,
         request: &Request,
         policy: &SendPolicy,
+        home: &url::Url,
     ) -> Result<Response, SendError> {
         self.supports(&request.url)?;
         // Request rewrite rules run before hyper builds the outbound message;
@@ -457,14 +852,17 @@ impl HttpStack {
             .as_ref()
             .map(|runtime| runtime.rewrite_request(request));
         let request = rewritten_request.as_ref().unwrap_or(request);
-        let host = request
-            .url
-            .host_str()
-            .ok_or_else(|| SendError::Transport("URL has no host".into()))?
-            .to_string();
+        if request.url.host_str().is_none() {
+            return Err(SendError::InvalidRequest("URL has no host".into()));
+        }
+        if !policy.follow_off_site {
+            self.check_scope(&request.url)?;
+        }
 
-        // Reserve our politeness slots (global interval + host slot).
-        self.politeness_wait(&host).await;
+        // Host slot, then rate slot; the permit is held until the response
+        // body has been read.
+        let permit = self.gate(&request.url).acquire().await;
+        self.rate_wait().await;
 
         let started = Instant::now();
         let result = tokio::time::timeout(policy.timeout, async {
@@ -476,9 +874,9 @@ impl HttpStack {
             // URI are percent-encoded (servers decode; existing % left alone).
             let target = request.parsed().target.clone();
             let absolute_uri = absolute_uri_from_target(&request.url, &target)?;
-            let uri: hyper::Uri = absolute_uri.parse().map_err(|e| {
-                SendError::Transport(format!("invalid request URI '{absolute_uri}': {e}"))
-            })?;
+            let uri: hyper::Uri = absolute_uri
+                .parse()
+                .map_err(|e| SendError::InvalidRequest(format!("URI '{absolute_uri}': {e}")))?;
             let proxied = self
                 .proxy
                 .as_ref()
@@ -492,11 +890,38 @@ impl HttpStack {
             } else {
                 None
             };
-            let cookie_header = self
-                .cookies
-                .lock()
-                .unwrap()
-                .apply(&request.url, request.header("cookie"));
+            // Judge trust on the URL actually connected to: an absolute-form
+            // request target can point away from `request.url`.
+            let dest = url::Url::parse(&absolute_uri).unwrap_or_else(|_| request.url.clone());
+            let trusted = self.is_trusted(&dest, home);
+            // An absolute-form target naming another host asks *this* server
+            // to act as a proxy for it. Connect to the server under test and
+            // send the target as written; never contact the named host.
+            let as_proxy = if !target.starts_with('/') && !same_site(&dest, &request.url) {
+                if dest.scheme() != "http" || request.url.scheme() != "http" || self.proxy.is_some()
+                {
+                    return Err(SendError::InvalidRequest(format!(
+                        "absolute-form target '{target}' can only be sent directly over http"
+                    )));
+                }
+                let origin = request.url[..url::Position::BeforePath]
+                    .parse()
+                    .map_err(|e| SendError::InvalidRequest(format!("target origin: {e}")))?;
+                let connector = ProxyConnector::new(origin, None, false);
+                Some(build_client(https_connector(
+                    connector,
+                    &self.tls_config,
+                    false,
+                )))
+            } else {
+                None
+            };
+            let cookie_header =
+                self.slot()
+                    .cookies
+                    .lock()
+                    .unwrap()
+                    .apply(&dest, request.header("cookie"), trusted);
             let mut parts = hyper::http::Request::builder()
                 .method(request.parsed().method.as_str())
                 .uri(uri);
@@ -515,14 +940,33 @@ impl HttpStack {
             if let Some(cookie) = &cookie_header {
                 parts = parts.header("cookie", cookie);
             }
+            // Session token, static headers, and content negotiation are
+            // only added when the request does not carry its own value, so
+            // probes that deliberately set these headers are never altered.
+            let has = |name: &str| request.header(name).is_some();
+            if let Some((name, value)) = self.auth_token.lock().unwrap().clone() {
+                if trusted && !has(&name) {
+                    parts = parts.header(name.as_str(), value.as_str());
+                }
+            }
+            for (name, value) in &self.static_headers {
+                if trusted && !has(name) {
+                    parts = parts.header(name.as_str(), value.as_str());
+                }
+            }
+            if self.limits.decompress && !has("accept-encoding") {
+                parts = parts.header("accept-encoding", "gzip, deflate, br");
+            }
             if let Some(auth) = proxy_auth {
                 parts = parts.header("proxy-authorization", auth);
             }
             let body_bytes = raw.slice(request.parsed().body.start.min(raw.len())..);
             let req = parts
                 .body(Full::new(body_bytes))
-                .map_err(|e| SendError::Transport(e.to_string()))?;
-            let resp = if proxied {
+                .map_err(|e| SendError::InvalidRequest(e.to_string()))?;
+            let resp = if let Some(client) = &as_proxy {
+                client.request(req).await
+            } else if proxied {
                 if is_http {
                     if self.http_h2c {
                         self.client_proxy_h2c
@@ -561,13 +1005,24 @@ impl HttpStack {
                         ));
                     }
                     let status = resp.status();
-                    let headers = resp.headers().clone();
-                    let body = resp
-                        .into_body()
-                        .collect()
-                        .await
-                        .map_err(|e| SendError::Transport(error_chain(&e)))?
-                        .to_bytes();
+                    let mut headers = resp.headers().clone();
+                    let limit = self.limits.max_response_bytes;
+                    let mut body_in = resp.into_body();
+                    let mut raw_body: Vec<u8> = Vec::new();
+                    let mut truncated = false;
+                    while let Some(frame) = body_in.frame().await {
+                        let frame = frame.map_err(|e| SendError::Transport(error_chain(&e)))?;
+                        if let Ok(data) = frame.into_data() {
+                            let room = limit.saturating_sub(raw_body.len());
+                            if data.len() > room {
+                                raw_body.extend_from_slice(&data[..room]);
+                                truncated = true;
+                                break; // stop reading: the rest is discarded
+                            }
+                            raw_body.extend_from_slice(&data);
+                        }
+                    }
+                    let body = finish_body(&mut headers, raw_body, truncated, &self.limits);
                     let response = Response::from_raw(
                         serialize_response(
                             status.as_u16(),
@@ -587,29 +1042,46 @@ impl HttpStack {
                         None => response,
                     })
                 }
+                Err(e) if e.is_connect() => Err(SendError::Connect(error_chain(&e))),
                 Err(e) => Err(SendError::Transport(error_chain(&e))),
             }
         })
         .await;
 
         let response = match result {
-            Ok(Ok(resp)) => resp,
+            Ok(Ok(resp)) => {
+                self.counters.answered.fetch_add(1, Ordering::Relaxed);
+                if matches!(resp.status(), 429 | 503) {
+                    self.counters.throttled.fetch_add(1, Ordering::Relaxed);
+                    if resp.status() == 429 {
+                        permit.refused();
+                    } else {
+                        permit.overloaded();
+                    }
+                } else {
+                    permit.succeeded();
+                }
+                resp
+            }
             Ok(Err(e)) => {
-                self.release_host(&host);
+                if matches!(e, SendError::Connect(_) | SendError::Transport(_)) {
+                    self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                    permit.overloaded();
+                }
                 self.log_exchange(request, None, &policy.label);
                 return Err(e);
             }
             Err(_) => {
-                self.release_host(&host);
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                permit.overloaded();
                 self.log_exchange(request, None, &policy.label);
                 return Err(SendError::Timeout(policy.timeout));
             }
         };
-        self.release_host(&host);
         // Store session cookies before logging: every hop (including login and
         // redirect legs) contributes its Set-Cookie to the jar.
         {
-            let mut jar = self.cookies.lock().unwrap();
+            let mut jar = self.slot().cookies.lock().unwrap();
             for set_cookie in response.headers_all("set-cookie") {
                 jar.store_set_cookie(&request.url, set_cookie);
             }
@@ -618,41 +1090,48 @@ impl HttpStack {
         Ok(response)
     }
 
-    async fn politeness_wait(&self, host: &str) {
-        // Global interval spacing.
-        if let Some(interval) = self.min_interval {
-            loop {
-                let wait = {
-                    let mut last = self.last_send.lock().unwrap();
-                    let now = Instant::now();
-                    match *last {
-                        Some(t) if now.duration_since(t) < interval => {
-                            Some(interval - now.duration_since(t))
-                        }
-                        _ => {
-                            *last = Some(now);
-                            None
-                        }
-                    }
-                };
-                match wait {
-                    None => break,
-                    Some(d) => tokio::time::sleep(d).await,
-                }
-            }
+    /// Requests made so far, and how many `dest`'s server is trusted with at
+    /// a time right now.
+    pub fn load(&self, dest: &url::Url) -> Load {
+        let count = |c: &AtomicUsize| c.load(Ordering::Relaxed);
+        Load {
+            answered: count(&self.counters.answered),
+            throttled: count(&self.counters.throttled),
+            failed: count(&self.counters.failed),
+            parallel: self.gate(dest).limit().max(1),
         }
-        // Per-host slot acquisition (cooperative).
-        loop {
-            {
-                let mut permits = self.host_permits.lock().unwrap();
-                let used = permits.entry(host.to_string()).or_insert(0);
-                if *used < self.per_host_concurrency {
-                    *used += 1;
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(3)).await;
-        }
+    }
+
+    /// The gate of `dest`'s server. Ports are separate servers: a refused
+    /// connection to a closed port says nothing about the scanned one.
+    fn gate(&self, dest: &url::Url) -> Arc<gate::HostGate> {
+        let key = format!(
+            "{}:{}",
+            dest.host_str().unwrap_or("").to_ascii_lowercase(),
+            dest.port_or_known_default().unwrap_or(0)
+        );
+        let mut gates = self.gates.lock().unwrap();
+        Arc::clone(
+            gates
+                .entry(key)
+                .or_insert_with(|| gate::HostGate::new(self.per_host_concurrency)),
+        )
+    }
+
+    /// Wait for this send's slot under the global rate cap (if any). Slots
+    /// are reserved up front, so concurrent callers are spaced exactly.
+    async fn rate_wait(&self) {
+        let Some(interval) = self.min_interval else {
+            return;
+        };
+        let at = {
+            let mut next = self.next_send.lock().unwrap();
+            let now = Instant::now();
+            let at = next.map_or(now, |t| t.max(now));
+            *next = Some(at + interval);
+            at
+        };
+        tokio::time::sleep_until(at.into()).await;
     }
 
     /// Send raw request bytes over a fresh TCP connection to `url` and read
@@ -667,6 +1146,7 @@ impl HttpStack {
         read_timeout: Duration,
     ) -> Result<RawProbeOutcome, SendError> {
         self.supports(url)?;
+        self.check_scope(url)?;
         let secure = url.scheme() == "https";
         let host = url
             .host_str()
@@ -684,7 +1164,8 @@ impl HttpStack {
             }
             None => false,
         };
-        self.politeness_wait(&host).await;
+        let permit = self.gate(url).acquire().await;
+        self.rate_wait().await;
         let outcome = self
             .send_raw_inner(
                 &host,
@@ -695,7 +1176,7 @@ impl HttpStack {
                 use_proxy.then_some(self.proxy.as_ref()).flatten(),
             )
             .await;
-        self.release_host(&host);
+        drop(permit);
         outcome
     }
 
@@ -806,7 +1287,7 @@ impl HttpStack {
 
     /// Snapshot of recorded traffic (evidence for findings and reports).
     pub fn traffic(&self) -> Vec<LoggedExchange> {
-        self.log.lock().unwrap().entries.clone()
+        self.log.lock().unwrap().entries.iter().cloned().collect()
     }
 }
 
@@ -1098,6 +1579,22 @@ impl ServerCertVerifier for AcceptAnyServerCert {
     }
 }
 
+/// Same scheme, host, and port; an upgrade from default-port `http` to
+/// default-port `https` on the same host also counts. A downgrade never does.
+fn same_site(dest: &url::Url, home: &url::Url) -> bool {
+    let same_host = match (dest.host_str(), home.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    let (dp, hp) = (dest.port_or_known_default(), home.port_or_known_default());
+    same_host
+        && ((dest.scheme() == home.scheme() && dp == hp)
+            || (home.scheme() == "http"
+                && dest.scheme() == "https"
+                && hp == Some(80)
+                && dp == Some(443)))
+}
+
 fn redirect_location(response: &Response, base: &url::Url) -> Option<url::Url> {
     if !(300..400).contains(&response.status())
         || response.status() == 304
@@ -1111,28 +1608,130 @@ fn redirect_location(response: &Response, base: &url::Url) -> Option<url::Url> {
 
 /// Build the configured login request. Credentials are form-encoded and sent
 /// exactly once per login; they never enter the traffic log as a finding.
-fn build_login_request(cfg: &SessionConfig, login_url: &url::Url) -> Result<Request, SendError> {
+/// Hidden fields and action of the login form found on the login page.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct LoginForm {
+    fields: Vec<(String, String)>,
+    action: Option<url::Url>,
+}
+
+/// Locate the form holding the password field (by name, else any
+/// `type=password` input) and collect its pre-filled fields: hidden inputs
+/// and any other named input that carries a value (submit buttons, tenant
+/// selectors). Credential inputs are left to the configured values.
+fn extract_login_form(html: &str, page_url: &url::Url, password_field: &str) -> LoginForm {
+    let doc = scraper::Html::parse_document(html);
+    let form_sel = scraper::Selector::parse("form").expect("static selector");
+    let input_sel =
+        scraper::Selector::parse("input, button[name], select[name]").expect("static selector");
+    let mut chosen = None;
+    for form in doc.select(&form_sel) {
+        let has_password = form.select(&input_sel).any(|i| {
+            let v = i.value();
+            v.attr("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+                || v.attr("name") == Some(password_field)
+        });
+        if has_password {
+            chosen = Some(form);
+            break;
+        }
+    }
+    let Some(form) = chosen else {
+        return LoginForm::default();
+    };
+    let mut fields = Vec::new();
+    for input in form.select(&input_sel) {
+        let v = input.value();
+        let Some(name) = v.attr("name").filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let ty = v.attr("type").unwrap_or("text").to_ascii_lowercase();
+        if ty == "password"
+            || matches!(ty.as_str(), "checkbox" | "radio") && v.attr("checked").is_none()
+        {
+            continue;
+        }
+        match v.attr("value") {
+            Some(value) => fields.push((name.to_string(), value.to_string())),
+            None if ty == "hidden" => fields.push((name.to_string(), String::new())),
+            None => {}
+        }
+    }
+    let action = form
+        .value()
+        .attr("action")
+        .filter(|a| !a.trim().is_empty())
+        .and_then(|a| page_url.join(a.trim()).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"));
+    LoginForm { fields, action }
+}
+
+/// Resolve a dot path (`data.token`, `tokens.0.value`) in a JSON body to a
+/// string (numbers are rendered).
+fn json_token(body: &[u8], path: &str) -> Option<String> {
+    let mut cur: serde_json::Value = serde_json::from_slice(body).ok()?;
+    for seg in path.split('.').filter(|s| !s.is_empty()) {
+        cur = match cur {
+            serde_json::Value::Object(mut m) => m.remove(seg)?,
+            serde_json::Value::Array(mut a) => {
+                let i: usize = seg.parse().ok()?;
+                if i < a.len() {
+                    a.swap_remove(i)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+    }
+    match cur {
+        serde_json::Value::String(s) if !s.is_empty() => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Build the configured login request. Field precedence (later wins):
+/// pre-filled form fields, then credentials, then `extra_fields`.
+fn build_login_request(
+    cfg: &SessionConfig,
+    login_url: &url::Url,
+    prefill: &LoginForm,
+) -> Result<Request, SendError> {
     let mut fields: Vec<(String, String)> = Vec::new();
+    let mut set = |k: &str, v: &str| {
+        if let Some(slot) = fields.iter_mut().find(|(n, _)| n == k) {
+            slot.1 = v.to_string();
+        } else {
+            fields.push((k.to_string(), v.to_string()));
+        }
+    };
+    for (k, v) in &prefill.fields {
+        set(k, v);
+    }
     if let Some(user) = &cfg.username {
-        fields.push((cfg.username_field.clone(), user.clone()));
+        set(&cfg.username_field, user);
     }
     if let Some(pass) = &cfg.password {
-        fields.push((cfg.password_field.clone(), pass.clone()));
+        set(&cfg.password_field, pass);
     }
     for (k, v) in &cfg.extra_fields {
-        fields.push((k.clone(), v.clone()));
+        set(k, v);
     }
-    let encoded = {
-        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in &fields {
-            serializer.append_pair(k, v);
-        }
-        serializer.finish()
-    };
+    let target = prefill.action.as_ref().unwrap_or(login_url);
+    let json = cfg.login_body_format.trim().eq_ignore_ascii_case("json");
 
     let method = cfg.login_method.trim().to_ascii_uppercase();
     let raw = if method == "GET" {
-        let mut url = login_url.clone();
+        let encoded = {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in &fields {
+                serializer.append_pair(k, v);
+            }
+            serializer.finish()
+        };
+        let mut url = target.clone();
         if !encoded.is_empty() {
             let query = match url.query() {
                 Some(existing) => format!("{existing}&{encoded}"),
@@ -1147,14 +1746,30 @@ fn build_login_request(cfg: &SessionConfig, login_url: &url::Url) -> Result<Requ
         );
         Request::from_raw(url, Bytes::from(head.into_bytes()))
     } else {
+        let (content_type, body) = if json {
+            let map: serde_json::Map<String, serde_json::Value> = fields
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect();
+            (
+                "application/json",
+                serde_json::Value::Object(map).to_string(),
+            )
+        } else {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in &fields {
+                serializer.append_pair(k, v);
+            }
+            ("application/x-www-form-urlencoded", serializer.finish())
+        };
         let head = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            origin_form(login_url),
-            host_header(login_url),
-            encoded.len(),
-            encoded
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            origin_form(target),
+            host_header(target),
+            body.len(),
+            body
         );
-        Request::from_raw(login_url.clone(), Bytes::from(head.into_bytes()))
+        Request::from_raw(target.clone(), Bytes::from(head.into_bytes()))
     };
     Ok(raw)
 }
@@ -1205,6 +1820,72 @@ fn absolute_uri_from_target(base: &url::Url, target: &str) -> Result<String, Sen
         })
         .collect();
     Ok(format!("{}://{authority}{encoded}", base.scheme()))
+}
+
+/// `Retry-After` in delta-seconds form (HTTP-date form is ignored).
+fn retry_after(resp: &Response) -> Option<Duration> {
+    let v = resp.header("retry-after")?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(v))
+}
+
+/// Decode `Content-Encoding` (bounded) and fix framing headers so checks see
+/// the entity body exactly as a browser would.
+fn finish_body(
+    headers: &mut hyper::http::HeaderMap,
+    raw: Vec<u8>,
+    truncated: bool,
+    limits: &BodyLimits,
+) -> Bytes {
+    let encoding = headers
+        .get(hyper::http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase());
+    let mut body = raw;
+    let mut truncated = truncated;
+    if limits.decompress {
+        if let Some(enc) = encoding.as_deref() {
+            if let Some((decoded, cut)) = decode_body(enc, &body, limits.max_response_bytes) {
+                body = decoded;
+                truncated |= cut;
+                headers.remove(hyper::http::header::CONTENT_ENCODING);
+            }
+        }
+    }
+    if truncated {
+        headers.insert(
+            "x-vane-truncated",
+            hyper::http::HeaderValue::from_static("1"),
+        );
+    }
+    if headers.contains_key(hyper::http::header::CONTENT_LENGTH) || truncated {
+        headers.insert(
+            hyper::http::header::CONTENT_LENGTH,
+            hyper::http::HeaderValue::from(body.len()),
+        );
+    }
+    headers.remove(hyper::http::header::TRANSFER_ENCODING);
+    Bytes::from(body)
+}
+
+/// Decode one content coding into at most `limit` bytes. Returns `None` for
+/// unknown codings or corrupt data (the raw body is then kept as-is).
+fn decode_body(encoding: &str, data: &[u8], limit: usize) -> Option<(Vec<u8>, bool)> {
+    use std::io::Read;
+    fn bounded(mut r: impl Read, limit: usize) -> Option<(Vec<u8>, bool)> {
+        let mut out = Vec::new();
+        let read = (&mut r).take(limit as u64 + 1).read_to_end(&mut out).ok()?;
+        let cut = read > limit;
+        out.truncate(limit);
+        Some((out, cut))
+    }
+    match encoding {
+        "gzip" | "x-gzip" => bounded(flate2::read::MultiGzDecoder::new(data), limit),
+        "deflate" => bounded(flate2::read::ZlibDecoder::new(data), limit)
+            .or_else(|| bounded(flate2::read::DeflateDecoder::new(data), limit)),
+        "br" => bounded(brotli_decompressor::Decompressor::new(data, 4096), limit),
+        "identity" | "" => None,
+        _ => None,
+    }
 }
 
 fn serialize_response(
@@ -1364,7 +2045,11 @@ impl vane_core::active::AuditHttp for StackAuditHttp<'_> {
             stack
                 .send(request, &policy)
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
+                .and_then(|resp| match resp.status() {
+                    429 => Err(SendError::Throttled),
+                    _ => Ok(resp),
+                })
+                .map_err(anyhow::Error::new)
         })
     }
 
@@ -1381,7 +2066,7 @@ impl vane_core::active::AuditHttp for StackAuditHttp<'_> {
             stack
                 .send_raw(&url, &payload, timeout)
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
+                .map_err(anyhow::Error::new)
         })
     }
 }
@@ -1454,7 +2139,8 @@ mod tests {
         let mut cfg = cfg_no_throttle();
         cfg.execution.redirect = RedirectPolicy::Follow;
         let stack = HttpStack::new(&cfg).unwrap();
-        let policy = SendPolicy::from_config(&cfg);
+        let mut policy = SendPolicy::from_config(&cfg);
+        policy.follow_off_site = true; // the servers listen on two ports
         let resp = stack
             .send(
                 Request::get(url::Url::parse(&redirect_url).unwrap()),
@@ -1910,7 +2596,7 @@ mod tests {
             .unwrap_err();
         handle.await.unwrap();
         assert!(
-            matches!(err, SendError::Transport(_)),
+            matches!(err, SendError::Connect(_) | SendError::Transport(_)),
             "private CA must fail Mozilla-root verification: {err:?}"
         );
 
@@ -1929,7 +2615,7 @@ mod tests {
             .unwrap_err();
         handle.await.unwrap();
         assert!(
-            matches!(err, SendError::Transport(_)),
+            matches!(err, SendError::Connect(_) | SendError::Transport(_)),
             "mTLS endpoint must reject a client without a certificate: {err:?}"
         );
     }
@@ -1997,7 +2683,7 @@ mod tests {
             .unwrap_err();
         handle.await.unwrap();
         assert!(
-            matches!(err, SendError::Transport(_)),
+            matches!(err, SendError::Connect(_) | SendError::Transport(_)),
             "TLS 1.2-only client must fail against a TLS 1.3-only server: {err:?}"
         );
 
@@ -2770,14 +3456,13 @@ mod tests {
         let hits = hits.lock().unwrap();
         assert!(hits.len() >= 3, "login redirect + protected: {hits:?}");
         for hit in hits.iter() {
-            assert_eq!(
-                hit.method,
-                if hit.target.ends_with("/login") {
-                    "POST"
-                } else {
-                    "GET"
-                }
-            );
+            // `/login` is fetched once (GET, hidden-field prefetch) and then
+            // posted; everything else is a GET.
+            if hit.target.ends_with("/login") {
+                assert!(matches!(hit.method.as_str(), "GET" | "POST"), "{hit:?}");
+            } else {
+                assert_eq!(hit.method, "GET");
+            }
             assert!(
                 hit.target.starts_with(&origin),
                 "forward proxy requires absolute-form target: {}",
@@ -2785,7 +3470,9 @@ mod tests {
             );
             assert_eq!(hit.proxy_auth.as_deref(), Some(expected_auth));
         }
-        assert!(hits.iter().any(|h| h.target.ends_with("/login")));
+        assert!(hits
+            .iter()
+            .any(|h| h.target.ends_with("/login") && h.method == "POST"));
         assert!(hits.iter().any(|h| h.target.ends_with("/protected")));
         assert!(!stack.traffic().is_empty());
         proxy_handle.abort();
@@ -2917,7 +3604,7 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(
-            matches!(err, SendError::Transport(_))
+            matches!(err, SendError::Connect(_) | SendError::Transport(_))
                 && msg.contains("proxy error")
                 && msg.contains("(407)"),
             "forward 407 must be a proxy transport error: {msg}"
@@ -2933,7 +3620,7 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(
-            matches!(err, SendError::Transport(_))
+            matches!(err, SendError::Connect(_) | SendError::Transport(_))
                 && msg.contains("proxy error")
                 && msg.contains("(407)"),
             "CONNECT 407 must be a proxy transport error: {msg}"
@@ -2956,7 +3643,8 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(
-            matches!(err, SendError::Transport(_)) && msg.contains("proxy error"),
+            matches!(err, SendError::Connect(_) | SendError::Transport(_))
+                && msg.contains("proxy error"),
             "dead proxy must be a proxy transport error: {msg}"
         );
         proxy_handle.abort();
@@ -3378,5 +4066,463 @@ mod tests {
             payload,
             "raw framing probes must stay byte-exact under rewrite rules"
         );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn login_form_extraction_keeps_hidden_fields_and_action() {
+        let html = r#"
+            <form action="/search"><input name="q"></form>
+            <form method="post" action="/session/new">
+              <input type="hidden" name="csrf_token" value="t0k3n">
+              <input type="hidden" name="__VIEWSTATE" value="vs">
+              <input type="text" name="username">
+              <input type="password" name="password">
+              <input type="checkbox" name="remember">
+              <button name="commit" value="Sign in">Sign in</button>
+            </form>"#;
+        let base: url::Url = "https://app.test/login".parse().unwrap();
+        let form = extract_login_form(html, &base, "password");
+        assert_eq!(
+            form.fields,
+            vec![
+                ("csrf_token".to_string(), "t0k3n".to_string()),
+                ("__VIEWSTATE".to_string(), "vs".to_string()),
+                ("commit".to_string(), "Sign in".to_string()),
+            ]
+        );
+        assert_eq!(
+            form.action.unwrap().as_str(),
+            "https://app.test/session/new"
+        );
+    }
+
+    #[test]
+    fn login_request_merges_prefill_credentials_and_json() {
+        let mut cfg = SessionConfig {
+            username: Some("alice".into()),
+            password: Some("pw".into()),
+            ..SessionConfig::default()
+        };
+        let url: url::Url = "http://app.test/api/login".parse().unwrap();
+        let prefill = LoginForm {
+            fields: vec![
+                ("csrf".into(), "abc".into()),
+                ("username".into(), "x".into()),
+            ],
+            action: None,
+        };
+        let req = build_login_request(&cfg, &url, &prefill).unwrap();
+        let text = String::from_utf8_lossy(req.raw()).to_string();
+        assert!(
+            text.ends_with("csrf=abc&username=alice&password=pw"),
+            "{text}"
+        );
+        cfg.login_body_format = "json".into();
+        let req = build_login_request(&cfg, &url, &LoginForm::default()).unwrap();
+        let text = String::from_utf8_lossy(req.raw()).to_string();
+        assert!(text.contains("Content-Type: application/json"));
+        assert!(
+            text.ends_with(r#"{"password":"pw","username":"alice"}"#)
+                || text.ends_with(r#"{"username":"alice","password":"pw"}"#),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn json_token_paths() {
+        let body = br#"{"data":{"token":"abc"},"list":[{"v":7}]}"#;
+        assert_eq!(json_token(body, "data.token").as_deref(), Some("abc"));
+        assert_eq!(json_token(body, "list.0.v").as_deref(), Some("7"));
+        assert_eq!(json_token(body, "data.missing"), None);
+        assert_eq!(json_token(b"not json", "a"), None);
+    }
+
+    #[test]
+    fn decompression_is_bounded() {
+        use std::io::Write;
+        let plain = vec![b'a'; 100_000];
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(&plain).unwrap();
+        let gz = enc.finish().unwrap();
+        let (out, cut) = decode_body("gzip", &gz, 1_000_000).unwrap();
+        assert_eq!(out.len(), 100_000);
+        assert!(!cut);
+        // Bomb guard: decoded output stops at the limit.
+        let (out, cut) = decode_body("gzip", &gz, 4_096).unwrap();
+        assert_eq!(out.len(), 4_096);
+        assert!(cut);
+        assert!(decode_body("gzip", b"not gzip", 100).is_none());
+    }
+
+    #[test]
+    fn finish_body_strips_encoding_and_fixes_length() {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(b"<html>hello</html>").unwrap();
+        let gz = enc.finish().unwrap();
+        let mut headers = hyper::http::HeaderMap::new();
+        headers.insert("content-encoding", "gzip".parse().unwrap());
+        headers.insert("content-length", gz.len().into());
+        let limits = BodyLimits::from_config(&HttpConfig::default());
+        let body = finish_body(&mut headers, gz, false, &limits);
+        assert_eq!(&body[..], b"<html>hello</html>");
+        assert!(headers.get("content-encoding").is_none());
+        assert_eq!(headers.get("content-length").unwrap(), "18");
+    }
+
+    async fn token_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut total = 0;
+                    loop {
+                        let Ok(n) = stream.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        total += n;
+                        if n == 0 || buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..total]).to_string();
+                    let lower = head.to_ascii_lowercase();
+                    let out = if head.starts_with("GET /login ") {
+                        let body = "<form method=post action=/api/login><input type=hidden name=csrf value=c5rf><input name=username><input type=password name=password></form>";
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    } else if head.starts_with("POST /api/login ") {
+                        let body = r#"{"data":{"token":"t0k"}}"#;
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    } else if lower.contains("authorization: bearer t0k")
+                        && lower.contains("x-api-key: k1")
+                    {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = stream.write_all(out.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn json_token_login_and_static_headers_apply_to_every_request() {
+        let origin = token_server().await;
+        let mut cfg = ScanConfig::default();
+        cfg.execution.max_requests_per_second = None;
+        cfg.http.headers.insert("X-Api-Key".into(), "k1".into());
+        cfg.session.enabled = true;
+        cfg.session.login_url = Some(format!("{origin}/login"));
+        cfg.session.username = Some("alice".into());
+        cfg.session.password = Some("pw".into());
+        cfg.session.token_json_path = Some("data.token".into());
+        let stack = HttpStack::new(&cfg).unwrap();
+        let info = stack.login().await.unwrap();
+        assert!(info.authenticated, "{info:?}");
+        let policy = SendPolicy::from_config(&cfg);
+        let resp = stack
+            .send(
+                Request::get(format!("{origin}/me").parse().unwrap()),
+                &policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        // The login POST went to the form's action and carried its CSRF field.
+        let login = stack
+            .traffic()
+            .into_iter()
+            .find(|e| e.exchange.request.parsed().method == "POST")
+            .unwrap();
+        let raw = String::from_utf8_lossy(login.exchange.request.raw()).to_string();
+        assert!(raw.starts_with("POST /api/login "), "{raw}");
+        assert!(
+            raw.ends_with("csrf=c5rf&username=alice&password=pw"),
+            "{raw}"
+        );
+    }
+
+    /// Answers every request with `reply` and records the request heads.
+    async fn recorder(reply: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (origin, seen)
+    }
+
+    const EMPTY_OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    fn credentialed_cfg() -> ScanConfig {
+        let mut cfg = ScanConfig::default();
+        cfg.http.headers.insert("X-Api-Key".into(), "s3cret".into());
+        cfg.session.cookies.insert("sid".into(), "s3cret".into());
+        cfg
+    }
+
+    #[tokio::test]
+    async fn credentials_never_reach_another_origin() {
+        let (other, other_seen) = recorder(EMPTY_OK.into()).await;
+        let (target, target_seen) = recorder(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {other}/cb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        for bound in [false, true] {
+            let cfg = credentialed_cfg();
+            let stack = HttpStack::new(&cfg).unwrap();
+            if bound {
+                stack.trust_target(&target.parse().unwrap());
+            }
+            let mut policy = SendPolicy::from_config(&cfg);
+
+            // Scan policy: the off-site redirect is reported, not followed.
+            other_seen.lock().unwrap().clear();
+            let req = Request::get(format!("{target}/go").parse().unwrap());
+            let resp = stack.send(req.clone(), &policy).await.unwrap();
+            assert_eq!(resp.status(), 302);
+            assert!(other_seen.lock().unwrap().is_empty());
+
+            // Even when following is allowed, credentials stay behind.
+            policy.follow_off_site = true;
+            stack.send(req, &policy).await.unwrap();
+            let seen = other_seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1);
+            assert!(!seen[0].contains("s3cret"), "{}", seen[0]);
+        }
+        assert!(target_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.contains("x-api-key: s3cret") && r.contains("sid=s3cret")));
+
+        // Bound to a target, requests addressed elsewhere are refused.
+        let stack = HttpStack::new(&credentialed_cfg()).unwrap();
+        stack.trust_target(&target.parse().unwrap());
+        other_seen.lock().unwrap().clear();
+        let policy = SendPolicy::from_config(&ScanConfig::default());
+        let elsewhere: url::Url = format!("{other}/x").parse().unwrap();
+        let err = stack
+            .send(Request::get(elsewhere.clone()), &policy)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SendError::OffSite(_)), "{err:?}");
+        assert!(stack
+            .send_raw(
+                &elsewhere,
+                b"GET / HTTP/1.1\r\n\r\n",
+                Duration::from_secs(1)
+            )
+            .await
+            .is_err());
+        assert!(other_seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_proxy_probes_go_to_the_target_not_the_named_host() {
+        let (other, other_seen) = recorder(EMPTY_OK.into()).await;
+        let (target, target_seen) = recorder(EMPTY_OK.into()).await;
+        let cfg = credentialed_cfg();
+        let stack = HttpStack::new(&cfg).unwrap();
+        stack.trust_target(&target.parse().unwrap());
+        let probe = Request::from_raw(
+            target.parse().unwrap(),
+            Bytes::from(format!("GET {other}/meta HTTP/1.1\r\nHost: x\r\n\r\n")),
+        );
+        let resp = stack
+            .send(probe, &SendPolicy::from_config(&cfg))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(
+            other_seen.lock().unwrap().is_empty(),
+            "named host contacted"
+        );
+        let seen = target_seen.lock().unwrap();
+        assert!(
+            seen[0].starts_with(&format!("get {other}/meta ")),
+            "{}",
+            seen[0]
+        );
+        assert!(!seen[0].contains("s3cret"), "a real proxy would forward it");
+    }
+
+    #[test]
+    fn same_site_allows_only_the_https_upgrade() {
+        let same = |d: &str, h: &str| same_site(&d.parse().unwrap(), &h.parse().unwrap());
+        assert!(same("https://a.test/x", "https://A.test/"));
+        assert!(same("https://a.test/", "http://a.test/"));
+        assert!(!same("http://a.test/", "https://a.test/"), "downgrade");
+        assert!(!same("https://a.test:8443/", "https://a.test/"));
+        assert!(!same("https://a.test.evil.test/", "https://a.test/"));
+        assert!(!same("https://api.a.test/", "https://a.test/"));
+    }
+
+    #[tokio::test]
+    async fn state_changing_requests_are_not_sent_twice() {
+        // The server reads each request and hangs up without answering.
+        let (origin, seen) = recorder(String::new()).await;
+        let cfg = ScanConfig::default();
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let url: url::Url = format!("{origin}/order").parse().unwrap();
+        let post = Request::from_raw(
+            url.clone(),
+            Bytes::from("POST /order HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\na=1"),
+        );
+        assert!(stack.send(post, &policy).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1, "POST sent once");
+        assert!(stack.send(Request::get(url), &policy).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 4, "GET retried twice");
+    }
+
+    /// Login server issuing `sid=N`. With `exclusive`, only the newest session
+    /// is valid. `/account` greets valid sessions.
+    async fn login_server(exclusive: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let newest = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let sid = head
+                    .split("sid=")
+                    .nth(1)
+                    .and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok())
+                    .unwrap_or(0usize);
+                let (extra, body) = if head.starts_with("POST /login") {
+                    let id = newest.fetch_add(1, Ordering::SeqCst) + 1;
+                    (format!("Set-Cookie: sid={id}\r\n"), "Welcome".to_string())
+                } else {
+                    let last = newest.load(Ordering::SeqCst);
+                    let valid = sid > 0 && if exclusive { sid == last } else { sid <= last };
+                    let text = if valid {
+                        format!("Welcome {sid}")
+                    } else {
+                        "Sign in".into()
+                    };
+                    (String::new(), text)
+                };
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        origin
+    }
+
+    #[tokio::test]
+    async fn parallel_sessions_are_separate_and_respect_single_session_apps() {
+        for (exclusive, expected) in [(false, MAX_SESSIONS), (true, 1)] {
+            let origin = login_server(exclusive).await;
+            let mut cfg = ScanConfig::default();
+            cfg.session.enabled = true;
+            cfg.session.login_url = Some(format!("{origin}/login"));
+            cfg.session.username = Some("u".into());
+            cfg.session.password = Some("p".into());
+            cfg.session.success_indicator = Some("Welcome".into());
+            cfg.session.check_url = Some(format!("{origin}/account"));
+            let stack = HttpStack::new(&cfg).unwrap();
+            assert!(stack.login().await.unwrap().authenticated);
+            let target: url::Url = origin.parse().unwrap();
+            assert_eq!(stack.open_sessions(&target).await, expected);
+
+            let policy = SendPolicy::from_config(&cfg);
+            let account = Request::get(format!("{origin}/account").parse().unwrap());
+            let mut seen = std::collections::HashSet::new();
+            for slot in 0..expected {
+                let resp = in_session(slot, stack.send(account.clone(), &policy))
+                    .await
+                    .unwrap();
+                let body = String::from_utf8_lossy(resp.body()).into_owned();
+                assert!(body.starts_with("Welcome "), "slot {slot}: {body}");
+                seen.insert(body);
+            }
+            assert_eq!(seen.len(), expected, "every slot has its own session");
+
+            // Without proof that sessions coexist, the scan stays on one.
+            cfg.session.check_url = None;
+            let stack = HttpStack::new(&cfg).unwrap();
+            stack.login().await.unwrap();
+            assert_eq!(stack.open_sessions(&target).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_request_does_not_hold_up_the_scan() {
+        // Like PHP: one request per session at a time, and `/hang` never ends.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let locked = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+        let next = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (locked, next) = (locked.clone(), next.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let session = text.split("sid=").nth(1).map(|v| {
+                        v.chars()
+                            .take_while(char::is_ascii_alphanumeric)
+                            .collect::<String>()
+                    });
+                    let id = session
+                        .unwrap_or_else(|| format!("s{}", next.fetch_add(1, Ordering::SeqCst)));
+                    let hang =
+                        text.starts_with("GET /hang") || locked.lock().unwrap().contains(&id);
+                    if hang {
+                        locked.lock().unwrap().insert(id.clone());
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = socket
+                        .write_all(format!("HTTP/1.1 200 OK\r\nSet-Cookie: sid={id}\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok").as_bytes())
+                        .await;
+                });
+            }
+        });
+        let stack = HttpStack::new(&ScanConfig::default()).unwrap();
+        let mut policy = SendPolicy::from_config(&ScanConfig::default());
+        policy.timeout = Duration::from_millis(200);
+        let get = |path: &str| Request::get(format!("{origin}{path}").parse().unwrap());
+        assert!(stack.send(get("/"), &policy).await.is_ok());
+        assert!(matches!(
+            stack.send(get("/hang"), &policy).await,
+            Err(SendError::Timeout(_))
+        ));
+        assert!(stack.send(get("/"), &policy).await.is_ok(), "new session");
     }
 }

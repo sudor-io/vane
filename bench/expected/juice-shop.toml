@@ -1,0 +1,37 @@
+# Expected findings for OWASP Juice Shop (http://127.0.0.1:3000).
+# `url` is a regex matched against the finding URL; `id` is the Vane issue
+# definition id. `must` entries count toward recall; `forbid` entries are
+# known false-positive traps that must not be reported.
+target = "http://127.0.0.1:3000/"
+preset = "medium"
+
+[[must]]
+name = "SQL injection in product search"
+id = 1049088
+url = "/rest/products/search"
+
+[[must]]
+name = "SQL injection in login"
+id = 1049088
+url = "/rest/user/login"
+
+[[must]]
+name = "Reflected/DOM XSS sink in search (server-side reflection only)"
+id = 2097920
+url = "/"
+optional = true
+
+[[must]]
+name = "Exposed FTP directory listing"
+id = 9000406
+url = "/ftp"
+
+[[must]]
+name = "Detailed error page"
+id = 9000400
+url = "."
+
+[[must]]
+name = "Missing CSP"
+id = 2098441
+url = "."

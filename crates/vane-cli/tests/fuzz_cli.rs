@@ -169,11 +169,15 @@ fn list_positions_table_and_json() {
         .unwrap();
     assert!(output.status.success());
     let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(parsed["count"], 3, "{parsed}");
+    // Query values, the filename, and the commonly processed headers the
+    // request does not carry yet (User-Agent, Referer) are all positions.
+    assert_eq!(parsed["count"], 5, "{parsed}");
     assert_eq!(parsed["positions"][0]["kind"], "param_url");
     assert_eq!(parsed["positions"][0]["name"], "q");
     assert_eq!(parsed["positions"][1]["name"], "lang");
     assert_eq!(parsed["positions"][2]["kind"], "url_path_filename");
+    assert_eq!(parsed["positions"][3]["name"], "User-Agent");
+    assert_eq!(parsed["positions"][4]["name"], "Referer");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -52,6 +52,38 @@ pub trait AuditHttp: Send + Sync {
         let _ = (url, payload, timeout);
         Box::pin(async { anyhow::bail!("raw HTTP probes are not supported by this HTTP client") })
     }
+
+    /// A handle for response-time measurements: while it is held, the audit
+    /// runner sends nothing else, so concurrent load cannot distort timings.
+    /// The default (single-request clients, test doubles) just forwards.
+    fn quiet<'a>(&'a self) -> Pin<Box<dyn Future<Output = Box<dyn AuditHttp + 'a>> + Send + 'a>> {
+        Box::pin(async move { Box::new(Forward(self)) as Box<dyn AuditHttp + 'a> })
+    }
+}
+
+struct Forward<'a, T: ?Sized>(&'a T);
+
+impl<T: AuditHttp + ?Sized> AuditHttp for Forward<'_, T> {
+    fn send<'a>(
+        &'a self,
+        request: Request,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response>> + Send + 'a>> {
+        self.0.send(request)
+    }
+
+    fn send_raw<'a>(
+        &'a self,
+        url: Url,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<RawProbeOutcome>> + Send + 'a>> {
+        self.0.send_raw(url, payload, timeout)
+    }
+
+    // Re-wrap the inner client: the default would nest `Forward` forever.
+    fn quiet<'a>(&'a self) -> Pin<Box<dyn Future<Output = Box<dyn AuditHttp + 'a>> + Send + 'a>> {
+        Box::pin(async move { Box::new(Forward(self.0)) as Box<dyn AuditHttp + 'a> })
+    }
 }
 
 /// What an active check sees: the base exchange, the insertion points, the

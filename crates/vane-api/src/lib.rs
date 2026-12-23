@@ -97,11 +97,56 @@ fn build_requests(doc: &Value, target: &Url) -> Result<Vec<Request>> {
         .and_then(Value::as_object)
         .ok_or_else(|| anyhow!("OpenAPI document is missing a `paths` object"))?;
 
+    // Published descriptions are often sloppy. One bad entry must not hide the
+    // rest of the API, so it is skipped and reported.
     let mut requests = Vec::new();
+    let mut problems: Vec<anyhow::Error> = Vec::new();
     for (path, raw_item) in paths {
         if path.starts_with("x-") {
             continue;
         }
+        let item = PathItem {
+            doc,
+            origin: &origin,
+            is_v3,
+            default_prefix: &default_prefix,
+            path,
+        };
+        if let Err(problem) = item.build(raw_item, target, &mut requests, &mut problems) {
+            problems.push(problem);
+        }
+    }
+    if requests.is_empty() {
+        return Err(problems
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| anyhow!("OpenAPI document contains no accepted operations")));
+    }
+    for problem in &problems {
+        tracing::warn!("skipped part of the OpenAPI document: {problem:#}");
+    }
+    Ok(requests)
+}
+
+struct PathItem<'a> {
+    doc: &'a Value,
+    origin: &'a str,
+    is_v3: bool,
+    default_prefix: &'a str,
+    path: &'a str,
+}
+
+impl PathItem<'_> {
+    /// Add a request per operation. An `Err` concerns the whole path; problems
+    /// with single operations go to `problems`.
+    fn build(
+        &self,
+        raw_item: &Value,
+        target: &Url,
+        requests: &mut Vec<Request>,
+        problems: &mut Vec<anyhow::Error>,
+    ) -> Result<()> {
+        let (doc, path) = (self.doc, self.path);
         if !path.starts_with('/') {
             bail!("OpenAPI path '{path}' must start with '/'");
         }
@@ -125,37 +170,39 @@ fn build_requests(doc: &Value, target: &Url) -> Result<Vec<Request>> {
             let Some(raw_op) = path_item_obj.get(*method) else {
                 continue;
             };
-            let op = resolve(doc, raw_op)?;
-            let op_obj = op
-                .as_object()
-                .ok_or_else(|| anyhow!("operation {method} {path} must be an object"))?;
-            let op_prefix = op_obj
-                .get("servers")
-                .and_then(Value::as_array)
-                .and_then(|servers| servers.first())
-                .map(server_prefix)
-                .transpose()?;
-            let prefix = op_prefix
-                .or(path_prefix.clone())
-                .unwrap_or_else(|| default_prefix.clone());
-            let request = build_operation_request(
-                doc,
-                target,
-                &origin,
-                is_v3,
-                prefix.as_str(),
-                method.to_ascii_uppercase(),
-                path,
-                &path_params,
-                op_obj,
-            )?;
-            requests.push(request);
+            let built = (|| {
+                let op = resolve(doc, raw_op)?;
+                let op_obj = op
+                    .as_object()
+                    .ok_or_else(|| anyhow!("operation {method} {path} must be an object"))?;
+                let op_prefix = op_obj
+                    .get("servers")
+                    .and_then(Value::as_array)
+                    .and_then(|servers| servers.first())
+                    .map(server_prefix)
+                    .transpose()?;
+                let prefix = op_prefix
+                    .or(path_prefix.clone())
+                    .unwrap_or_else(|| self.default_prefix.to_string());
+                build_operation_request(
+                    doc,
+                    target,
+                    self.origin,
+                    self.is_v3,
+                    prefix.as_str(),
+                    method.to_ascii_uppercase(),
+                    path,
+                    &path_params,
+                    op_obj,
+                )
+            })();
+            match built {
+                Ok(request) => requests.push(request),
+                Err(problem) => problems.push(problem),
+            }
         }
+        Ok(())
     }
-    if requests.is_empty() {
-        bail!("OpenAPI document contains no accepted operations");
-    }
-    Ok(requests)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -666,9 +713,14 @@ fn substitute_path_params(
             bail!("operation {method} {template}: unterminated path template brace");
         };
         let name = &after[..close];
-        let value = values.get(name).ok_or_else(|| {
-            anyhow!("operation {method} {template}: path parameter '{{{name}}}' has no definition")
-        })?;
+        // An undeclared parameter is still a parameter.
+        let lower = name.to_ascii_lowercase();
+        let value = match values.get(name) {
+            Some(value) => value.as_str(),
+            None if lower.contains("mail") => "vane@example.com",
+            None if lower.ends_with("id") => "1",
+            None => "vane",
+        };
         out.push_str(&percent_encode_path_segment(value));
         rest = &after[close + 1..];
     }
@@ -1014,5 +1066,25 @@ paths:
         let no_paths = "openapi: 3.0.0\npaths: {}\n";
         let err = import_openapi_str(no_paths, &target()).unwrap_err();
         assert!(err.to_string().contains("no accepted operations"), "{err}");
+    }
+
+    #[test]
+    fn sloppy_entries_do_not_hide_the_rest() {
+        let spec = r##"{"openapi":"3.0.0","paths":{
+            "/a/{email}/{userId}":{"get":{"responses":{}}},
+            "/b":{"get":{"parameters":[{"$ref":"#/nowhere"}],"responses":{}},"post":{"responses":{}}},
+            "no-slash":{"get":{"responses":{}}}}}"##;
+        let mut got: Vec<String> = import_openapi_str(spec, &target())
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.parsed().method, r.url.path()))
+            .collect();
+        got.sort();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got[0].starts_with("GET /a/vane") && got[0].ends_with("/1"),
+            "{got:?}"
+        );
+        assert_eq!(got[1], "POST /b");
     }
 }

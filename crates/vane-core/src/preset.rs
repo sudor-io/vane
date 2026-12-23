@@ -436,7 +436,7 @@ mod tests {
         assert!(deep.config.oast.enabled);
         assert_eq!(deep.config.execution.crawl_max_pages, 500);
         assert_eq!(deep.config.insertion_points.nested_depth, 3);
-        assert_eq!(deep.config.execution.speed, crate::config::Speed::Thorough);
+        assert_eq!(deep.config.execution.speed, crate::config::Speed::Fast);
         assert_eq!(
             deep.config.execution.accuracy,
             crate::config::Accuracy::MinimiseFalseNegatives

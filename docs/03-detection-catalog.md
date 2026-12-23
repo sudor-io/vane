@@ -17,12 +17,12 @@ in JSON reports, SARIF output, and custom YAML checks.
 
 | Phase group | Checks | Default availability |
 |---|---:|---|
-| Passive checks (`P1`/`P2`/`S1`) | 24 | All built-in profiles |
-| Light active checks (`A1`/`A2`) | 20 | `light`, `ci`, `medium`, `intrusive`, `deep` |
-| Medium active checks (`A3`/`A4`) | 12 | `medium`, `intrusive`, `deep` |
+| Passive checks (`P1`/`P2`/`S1`) | 34 | All built-in profiles |
+| Light active checks (`A1`/`A2`) | 28 | `light`, `ci`, `medium`, `intrusive`, `deep` |
+| Medium active checks (`A3`/`A4`) | 13 | `medium`, `intrusive`, `deep` |
 | Second-order check (`S2`) | 1 | `medium`, `intrusive`, `deep` |
 | Intrusive checks (`A5`) | 3 | `intrusive`, `deep` |
-| **Total built-in checks** | **60** | Controlled by preset and configuration |
+| **Total built-in checks** | **79** | Controlled by preset and configuration |
 
 In addition to built-in checks, Vane can run custom YAML checks loaded with
 `--checks` and a supported subset of Nuclei HTTP templates loaded with
@@ -136,6 +136,16 @@ baseline reviews and CI pipelines.
 | `2098944` | Cross-site request forgery | CSRF | A state-changing form appears to lack an anti-CSRF token. |
 | `2098689` | Cross-origin resource sharing: arbitrary origin trusted | CORS | A response reflects an arbitrary origin with credentials allowed. |
 | `16777728` | Unencrypted communications | Transport | The target was accessed over plain HTTP rather than HTTPS. |
+| `9000400` | Detailed error messages revealed | Information exposure | Stack traces (Java, .NET, Python, PHP, Node.js, Ruby, Go) or framework debug/error pages. |
+| `9000401` | Software version disclosed in headers | Information exposure | `Server`, `X-Powered-By`, and similar headers carrying version numbers. |
+| `9000402` | Private IP addresses disclosed | Information exposure | RFC 1918 / link-local addresses in a response from a non-internal host. |
+| `9000403` | Email addresses disclosed | Information exposure | Email addresses in response bodies (documentation domains and asset names excluded). |
+| `9000404` | Secret or credential exposed in response | Credentials | Cloud keys, private keys, and API tokens; values are masked in the finding. |
+| `9000405` | JavaScript source map exposed | Information exposure | Production JavaScript referencing a source map. |
+| `9000406` | Directory listing enabled | Information exposure | Auto-generated directory indexes. |
+| `9000407` | Mixed content (active content over HTTP) | Transport | HTTPS pages loading scripts, frames, or styles, or submitting forms, over HTTP. |
+| `9000408` | Cross-origin resource without Subresource Integrity | Supply chain | Third-party scripts/styles without an `integrity` attribute. |
+| `9000409` | Vulnerable JavaScript dependency | Supply chain | Known-vulnerable versions of common client-side libraries, detected from URLs and file banners. |
 
 ---
 
@@ -149,16 +159,23 @@ can enable the underlying phase directly.
 
 | Rule ID | Finding name | Phase | Minimum profile | What it evaluates |
 |---:|---|---|---|---|
-| `2097920` | Cross-site scripting (reflected) | A2 | Light | Whether user input can be reflected into an executable browser context. |
+| `2097920` | Cross-site scripting (reflected) | A2 | Light | Whether user input breaks out of its reflection context into executable code. Confirmation parses the response as HTML5 and requires the canary to be live code (script element, event handler, or `javascript:` URL); encoded or inert reflections are not reported. |
 | `2097936` | Cross-site scripting (stored) | S2 | Medium | Whether submitted marker content is later stored and rendered in an executable context on a crawled page. |
-| `1049088` | SQL injection | A2 / A4 | Light (A2), Medium (A4) | Whether input alters database query behavior, with response-difference confirmation at `A2` and time-based confirmation at `A4`. |
-| `1049344` | File path traversal | A2 | Light | Whether path traversal input reaches file content outside the intended directory. |
+| `1049088` | SQL injection | A2 / A4 | Light (A2), Medium (A4) | Database error signatures absent from the baseline (upgraded to Certain when a syntax-balanced control removes the error); boolean inference with dynamic-content-tolerant response diffing and an independent confirmation pair (`A2`); time delays that must scale across short, zero, and long probes (`A4`). |
+| `1049344` | File path traversal | A2 | Light | Whether path traversal input reaches file content outside the intended directory. When no system file can be read but the parameter demonstrably follows `..`, the finding is medium severity and asks for a manual check. |
 | `5243136` | Open redirection (reflected) | A1 | Light | Whether an input influences an outbound redirect target. |
 | `1052800` | Server-side template injection | A2 / A3 | Light (A2), Medium (A3 OAST) | Arithmetic evaluation in template expressions (`A2`) and command-style template payloads confirmed through OAST callbacks (`A3`). |
 | `1052448` | Expression language injection | A2 / A3 | Light (A2), Medium (A3 OAST) | Arithmetic evaluation in expression-language syntaxes (`A2`) and Java object-graph OGNL/SpEL evaluation confirmed by callback (`A3`). |
 | `3146256` | External service interaction (HTTP) | A2 | Light with OAST | Server-side request forgery or other server-initiated HTTP requests confirmed by an HTTP callback. |
-| `1049600` | XML external entity injection | A2 | Light with OAST | XML parser external entity resolution confirmed by a callback. |
-| `1048832` | OS command injection | A3 | Medium | Shell command execution confirmed by an HTTP callback. |
+| `1049600` | XML external entity injection | A2 | Light | External entity resolution in XML request bodies, and in form or JSON requests resent as XML, confirmed in-band (local file contents returned) or by a callback with OAST. Endpoints that only take POST are tried with a minimal XML document. |
+| `1048832` | OS command injection | A2 / A3 / A4 | Light (A2), Medium (A3/A4) | Echoed arithmetic output (`A2`), an HTTP callback (`A3`), or a scaling `sleep`/`ping` delay (`A4`). |
+| `9000420` | HTTP response header injection | A2 | Light | Encoded CR/LF sequences that create a new response header. |
+| `9000421` | Host header injection | A2 | Light | `Host` or forwarding headers reflected into redirects or absolute URLs. |
+| `9000423` | NoSQL injection | A2 | Light | Operator objects (`{"$ne": …}` / `name[$ne]=`) that change query results reproducibly, or NoSQL error signatures. |
+| `9000424` | XML entities declared in requests are expanded | A2 | Light | Whether the XML parser expands entities declared by the sender, the precondition for entity-expansion denial of service. Reported when no external entity is resolved. |
+| `9000425` | Client-side template injection | A2 | Light | Whether input inside an AngularJS application is evaluated as an expression, using the delimiters the page configures. |
+| `9000426` | XPath injection | A2 | Light | XPath parser errors caused by a quote or bracket and absent from the baseline. |
+| `9000427` | LDAP injection | A2 | Light | LDAP filter errors caused by a filter metacharacter and absent from the baseline. |
 | `3146240` | External service interaction (DNS) | A3 | Medium | JNDI/Log4Shell-style lookups that resolve an attacker-controlled hostname, confirmed by DNS or HTTP callback. |
 | `9000312` | Server-side includes injection | A3 | Medium | SSI directive execution confirmed by an HTTP callback. |
 | `1051648` | PHP code injection | A3 | Medium | PHP runtime code evaluation confirmed by a callback. |
@@ -178,7 +195,7 @@ can enable the underlying phase directly.
 | `9000305` | Cross-origin resource sharing: all subdomains trusted | A1 | Light | Whether a sibling subdomain origin is trusted with credentials. |
 | `9000306` | Cross-origin resource sharing: null origin trusted | A1 | Light | Whether `Origin: null` is trusted with credentials. |
 | `9000307` | HTTP PUT method enabled | A2 | Light | Whether an endpoint advertises `PUT` support in response to an `OPTIONS` request. |
-| `9000308` | Backup file / source code disclosure | A2 | Light | Whether common backup file variants for a non-root path are publicly readable and differ from the base page. |
+| `9000308` | Backup file / source code disclosure | A2 | Light | Whether common backup file variants for a non-root path are publicly readable, differ from the base page, and differ from what the application returns for names that cannot exist. |
 | `9000309` | Source code disclosure | A2 | Light | Whether common source-control or environment files (for example `.git/HEAD`, `.env`, `.svn/entries`, `WEB-INF/web.xml`) are exposed with recognizable content. |
 | `9000310` | GraphQL introspection enabled | A2 | Light | Whether a GraphQL-looking request accepts an introspection query and returns schema details. |
 | `9000311` | GraphQL field suggestions enabled | A2 | Light | Whether an invalid GraphQL query returns field-suggestion diagnostics. |

@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use regex::Regex;
 use sha2::{Digest, Sha256};
+// Sha512 is referenced by path in `call_function`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,6 +74,11 @@ pub(crate) enum Op {
     Le,
     Gt,
     Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +110,11 @@ enum Token {
     Le,
     Gt,
     Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
 }
 
 fn lex(input: &str) -> Result<Vec<Token>> {
@@ -247,6 +258,26 @@ fn lex(input: &str) -> Result<Vec<Token>> {
                     _ => out.push(Token::Ident(ident)),
                 }
             }
+            '+' => {
+                out.push(Token::Plus);
+                i += 1;
+            }
+            '-' => {
+                out.push(Token::Minus);
+                i += 1;
+            }
+            '*' => {
+                out.push(Token::Star);
+                i += 1;
+            }
+            '/' => {
+                out.push(Token::Slash);
+                i += 1;
+            }
+            '%' => {
+                out.push(Token::Percent);
+                i += 1;
+            }
             other => bail!("unexpected character '{other}' in expression '{input}'"),
         }
     }
@@ -317,7 +348,7 @@ impl Parser {
     }
 
     fn parse_cmp(&mut self) -> Result<Expr> {
-        let left = self.parse_unary()?;
+        let left = self.parse_additive()?;
         let op = match self.peek() {
             Some(Token::Eq) => Some(Op::Eq),
             Some(Token::Ne) => Some(Op::Ne),
@@ -329,14 +360,52 @@ impl Parser {
         };
         if let Some(op) = op {
             self.next();
-            let right = self.parse_unary()?;
+            let right = self.parse_additive()?;
             Ok(Expr::Binary(op, Box::new(left), Box::new(right)))
         } else {
             Ok(left)
         }
     }
 
+    fn parse_additive(&mut self) -> Result<Expr> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Plus) => Op::Add,
+                Some(Token::Minus) => Op::Sub,
+                _ => return Ok(left),
+            };
+            self.next();
+            let right = self.parse_multiplicative()?;
+            left = Expr::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Star) => Op::Mul,
+                Some(Token::Slash) => Op::Div,
+                Some(Token::Percent) => Op::Mod,
+                _ => return Ok(left),
+            };
+            self.next();
+            let right = self.parse_unary()?;
+            left = Expr::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
     fn parse_unary(&mut self) -> Result<Expr> {
+        if matches!(self.peek(), Some(Token::Minus)) {
+            self.next();
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Binary(
+                Op::Sub,
+                Box::new(Expr::Num(0.0)),
+                Box::new(inner),
+            ));
+        }
         if matches!(self.peek(), Some(Token::Not)) {
             self.next();
             let inner = self.parse_unary()?;
@@ -437,12 +506,86 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "equals",
     "regex",
     "to_number",
+    "tolower",
+    "toupper",
+    "md5",
+    "sha1",
+    "sha512",
+    "mmh3",
+    "hex_decode",
+    "url_decode",
+    "html_escape",
+    "html_unescape",
+    "repeat",
+    "padding",
+    "join",
+    "rand_text_alpha",
+    "rand_text_alphanumeric",
+    "rand_text_numeric",
+    "rand_char",
+    "compare_versions",
+    "to_string",
+    "dec_to_hex",
+    "hex_to_dec",
+    "reverse",
+    "remove_bad_chars",
+    "base64_py",
+    "randbase",
+    "date_time",
+    "trim_space",
+    "trim_prefix",
+    "trimprefix",
+    "trim_suffix",
+    "trimsuffix",
+    "startswith",
+    "endswith",
+    "substr",
+    "replace_regex",
+    "urldecode",
+    "urlencode",
+    "hmac",
+    "trim_left",
+    "trim_right",
 ];
 
 pub fn is_supported_function(name: &str) -> bool {
     SUPPORTED_FUNCTIONS
         .iter()
         .any(|f| f.eq_ignore_ascii_case(name))
+}
+
+/// Like [`validate_expression`], with a predicate deciding which bare
+/// identifiers are acceptable response fields (header names, numbered
+/// per-request fields, …).
+pub fn validate_expression_with(
+    expr: &Expr,
+    known_vars: &HashSet<String>,
+    is_field: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    match expr {
+        Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) => Ok(()),
+        Expr::Var(name) => {
+            if known_vars.contains(name) || is_field(name) {
+                Ok(())
+            } else {
+                bail!("unknown placeholder/variable '{{{name}}}'")
+            }
+        }
+        Expr::Call(name, args) => {
+            if !is_supported_function(name) {
+                bail!("unsupported Nuclei helper function '{name}'");
+            }
+            for arg in args {
+                validate_expression_with(arg, known_vars, is_field)?;
+            }
+            Ok(())
+        }
+        Expr::Not(inner) => validate_expression_with(inner, known_vars, is_field),
+        Expr::Binary(_, left, right) => {
+            validate_expression_with(left, known_vars, is_field)?;
+            validate_expression_with(right, known_vars, is_field)
+        }
+    }
 }
 
 /// Validate every identifier and function call in a parsed expression.
@@ -542,6 +685,34 @@ pub fn eval_expression(expr: &Expr, vars: &BTreeMap<String, Value>) -> Result<Va
                     Ok(Value::Bool(eval_expression(right, vars)?.truthy()))
                 }
             }
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {
+                let l = eval_expression(left, vars)?;
+                let r = eval_expression(right, vars)?;
+                if *op == Op::Add {
+                    // Numbers add; anything involving a string concatenates.
+                    return Ok(match (&l, &r) {
+                        (Value::Num(a), Value::Num(b)) => Value::Num(a + b),
+                        _ => Value::Str(format!("{}{}", l.as_str(), r.as_str())),
+                    });
+                }
+                let (a, b) = (l.as_num()?, r.as_num()?);
+                Ok(Value::Num(match op {
+                    Op::Sub => a - b,
+                    Op::Mul => a * b,
+                    Op::Div => {
+                        if b == 0.0 {
+                            bail!("division by zero");
+                        }
+                        a / b
+                    }
+                    _ => {
+                        if b == 0.0 {
+                            bail!("modulo by zero");
+                        }
+                        a % b
+                    }
+                }))
+            }
             _ => {
                 let l = eval_expression(left, vars)?;
                 let r = eval_expression(right, vars)?;
@@ -587,7 +758,7 @@ fn eq_values(a: &Value, b: &Value) -> bool {
 
 fn call_function(name: &str, args: &[Expr], vars: &BTreeMap<String, Value>) -> Result<Value> {
     let lowered = name.to_ascii_lowercase();
-    if lowered == "rand_base" || lowered == "randstr" {
+    if lowered == "rand_base" || lowered == "randstr" || lowered == "randbase" {
         let len = if args.is_empty() {
             8
         } else {
@@ -599,6 +770,43 @@ fn call_function(name: &str, args: &[Expr], vars: &BTreeMap<String, Value>) -> R
             String::new()
         };
         return Ok(Value::Str(rand_string(len, &charset)));
+    }
+    if matches!(
+        lowered.as_str(),
+        "rand_text_alpha" | "rand_text_alphanumeric" | "rand_text_numeric" | "rand_char"
+    ) {
+        let len = if args.is_empty() || lowered == "rand_char" {
+            if lowered == "rand_char" {
+                1
+            } else {
+                8
+            }
+        } else {
+            eval_expression(&args[0], vars)?
+                .as_num()?
+                .clamp(0.0, 4096.0) as usize
+        };
+        let bad: String = match (lowered.as_str(), args.len()) {
+            ("rand_char", n) if n >= 1 => eval_expression(&args[0], vars)?.as_str(),
+            (_, n) if n >= 2 => eval_expression(&args[1], vars)?.as_str(),
+            _ => String::new(),
+        };
+        let charset = match lowered.as_str() {
+            "rand_text_alpha" => "alpha",
+            "rand_text_numeric" => "num",
+            _ => "alnum",
+        };
+        let mut out = String::with_capacity(len);
+        let mut guard = 0;
+        while out.len() < len && guard < len * 50 + 50 {
+            guard += 1;
+            for ch in rand_string(len, charset).chars() {
+                if out.len() < len && !bad.contains(ch) {
+                    out.push(ch);
+                }
+            }
+        }
+        return Ok(Value::Str(out));
     }
     if lowered == "rand_int" {
         if args.len() != 2 {
@@ -632,7 +840,80 @@ fn call_function(name: &str, args: &[Expr], vars: &BTreeMap<String, Value>) -> R
     };
     let text = |idx: usize, func: &str| -> Result<String> { Ok(one(idx, func)?.as_str()) };
     match lowered.as_str() {
-        "url_encode" => Ok(Value::Str(percent_encode(&text(0, "url_encode")?))),
+        "url_encode" | "urlencode" => Ok(Value::Str(percent_encode(&text(0, "url_encode")?))),
+        "urldecode" => Ok(Value::Str(percent_decode_str(&text(0, "urldecode")?))),
+        "trim_space" => Ok(Value::Str(text(0, "trim_space")?.trim().to_string())),
+        "trim_left" => {
+            let cut = text(1, "trim_left")?;
+            Ok(Value::Str(
+                text(0, "trim_left")?
+                    .trim_start_matches(|c| cut.contains(c))
+                    .to_string(),
+            ))
+        }
+        "trim_right" => {
+            let cut = text(1, "trim_right")?;
+            Ok(Value::Str(
+                text(0, "trim_right")?
+                    .trim_end_matches(|c| cut.contains(c))
+                    .to_string(),
+            ))
+        }
+        "trim_prefix" | "trimprefix" => {
+            let t = text(0, "trim_prefix")?;
+            let p = text(1, "trim_prefix")?;
+            Ok(Value::Str(
+                t.strip_prefix(p.as_str()).unwrap_or(&t).to_string(),
+            ))
+        }
+        "trim_suffix" | "trimsuffix" => {
+            let t = text(0, "trim_suffix")?;
+            let p = text(1, "trim_suffix")?;
+            Ok(Value::Str(
+                t.strip_suffix(p.as_str()).unwrap_or(&t).to_string(),
+            ))
+        }
+        "substr" => {
+            let t: Vec<char> = text(0, "substr")?.chars().collect();
+            let start = (one(1, "substr")?.as_num()?.max(0.0) as usize).min(t.len());
+            let end = match values.get(2) {
+                Some(v) => (v.as_num()?.max(0.0) as usize).clamp(start, t.len()),
+                None => t.len(),
+            };
+            Ok(Value::Str(t[start..end].iter().collect()))
+        }
+        "replace_regex" => {
+            let re =
+                Regex::new(&text(1, "replace_regex")?).context("replace_regex: invalid pattern")?;
+            Ok(Value::Str(
+                re.replace_all(
+                    &text(0, "replace_regex")?,
+                    text(2, "replace_regex")?.as_str(),
+                )
+                .into_owned(),
+            ))
+        }
+        "hmac" => {
+            let algo = text(0, "hmac")?.to_ascii_lowercase();
+            let data = text(1, "hmac")?;
+            let key = text(2, "hmac")?;
+            Ok(Value::Str(hmac_hex(
+                &algo,
+                key.as_bytes(),
+                data.as_bytes(),
+            )?))
+        }
+        "date_time" => {
+            let fmt = text(0, "date_time")?;
+            let secs = match values.get(1) {
+                Some(v) => v.as_num()? as i64,
+                None => SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            };
+            Ok(Value::Str(format_date_time(&fmt, secs)))
+        }
         "base64" => Ok(Value::Str(
             base64::engine::general_purpose::STANDARD.encode(text(0, "base64")?.as_bytes()),
         )),
@@ -657,8 +938,124 @@ fn call_function(name: &str, args: &[Expr], vars: &BTreeMap<String, Value>) -> R
             }
             Ok(Value::Str(out))
         }
-        "to_lower" => Ok(Value::Str(text(0, "to_lower")?.to_lowercase())),
-        "to_upper" => Ok(Value::Str(text(0, "to_upper")?.to_uppercase())),
+        "to_lower" | "tolower" => Ok(Value::Str(text(0, "to_lower")?.to_lowercase())),
+        "to_upper" | "toupper" => Ok(Value::Str(text(0, "to_upper")?.to_uppercase())),
+        "md5" => Ok(Value::Str(super::hashes::md5_hex(
+            text(0, "md5")?.as_bytes(),
+        ))),
+        "sha1" => Ok(Value::Str(super::hashes::sha1_hex(
+            text(0, "sha1")?.as_bytes(),
+        ))),
+        "sha512" => {
+            let digest = sha2::Sha512::digest(text(0, "sha512")?.as_bytes());
+            Ok(Value::Str(
+                digest.iter().map(|b| format!("{b:02x}")).collect(),
+            ))
+        }
+        "mmh3" => Ok(Value::Str(
+            super::hashes::mmh3_32(text(0, "mmh3")?.as_bytes()).to_string(),
+        )),
+        "base64_py" => {
+            // Python's base64.encodebytes: standard alphabet, 76-char lines,
+            // trailing newline (the favicon-hash convention).
+            let enc =
+                base64::engine::general_purpose::STANDARD.encode(text(0, "base64_py")?.as_bytes());
+            let mut out = String::with_capacity(enc.len() + enc.len() / 76 + 1);
+            for (i, ch) in enc.chars().enumerate() {
+                if i > 0 && i % 76 == 0 {
+                    out.push('\n');
+                }
+                out.push(ch);
+            }
+            out.push('\n');
+            Ok(Value::Str(out))
+        }
+        "hex_decode" => {
+            let t = text(0, "hex_decode")?;
+            let t = t.trim();
+            if t.len() % 2 != 0 {
+                bail!("hex_decode: odd-length input");
+            }
+            let mut bytes = Vec::with_capacity(t.len() / 2);
+            for i in (0..t.len()).step_by(2) {
+                bytes.push(
+                    u8::from_str_radix(&t[i..i + 2], 16)
+                        .with_context(|| format!("hex_decode: invalid hex '{t}'"))?,
+                );
+            }
+            Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        "url_decode" => Ok(Value::Str(percent_decode_str(&text(0, "url_decode")?))),
+        "html_escape" => Ok(Value::Str(
+            text(0, "html_escape")?
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;"),
+        )),
+        "html_unescape" => Ok(Value::Str(
+            text(0, "html_unescape")?
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&#x27;", "'")
+                .replace("&amp;", "&"),
+        )),
+        "repeat" => {
+            let n = one(1, "repeat")?.as_num()?.clamp(0.0, 100_000.0) as usize;
+            Ok(Value::Str(text(0, "repeat")?.repeat(n)))
+        }
+        "padding" => {
+            // padding(input, pad_char, length): right-pad to `length`.
+            let mut s = text(0, "padding")?;
+            let pad = text(1, "padding")?;
+            let len = one(2, "padding")?.as_num()?.clamp(0.0, 100_000.0) as usize;
+            let ch = pad.chars().next().unwrap_or(' ');
+            while s.chars().count() < len {
+                s.push(ch);
+            }
+            Ok(Value::Str(s))
+        }
+        "join" => {
+            let sep = text(0, "join")?;
+            let parts: Vec<String> = values.iter().skip(1).map(|v| v.as_str()).collect();
+            Ok(Value::Str(parts.join(&sep)))
+        }
+        "reverse" => Ok(Value::Str(text(0, "reverse")?.chars().rev().collect())),
+        "remove_bad_chars" => {
+            let bad = text(1, "remove_bad_chars")?;
+            Ok(Value::Str(
+                text(0, "remove_bad_chars")?
+                    .chars()
+                    .filter(|c| !bad.contains(*c))
+                    .collect(),
+            ))
+        }
+        "to_string" => Ok(Value::Str(text(0, "to_string")?)),
+        "dec_to_hex" => Ok(Value::Str(format!(
+            "{:x}",
+            one(0, "dec_to_hex")?.as_num()? as i64
+        ))),
+        "hex_to_dec" => {
+            let t = text(0, "hex_to_dec")?;
+            let t = t.trim().trim_start_matches("0x").trim_start_matches("0X");
+            Ok(Value::Num(
+                i64::from_str_radix(t, 16).with_context(|| format!("hex_to_dec: '{t}'"))? as f64,
+            ))
+        }
+        "compare_versions" => {
+            let version = text(0, "compare_versions")?;
+            if values.len() < 2 {
+                bail!("compare_versions expects a version and at least one constraint");
+            }
+            let mut ok = true;
+            for c in values.iter().skip(1) {
+                ok &= version_satisfies(&version, &c.as_str())?;
+            }
+            Ok(Value::Bool(ok))
+        }
         "trim" => Ok(Value::Str(text(0, "trim")?.trim().to_string())),
         "len" => Ok(Value::Num(text(0, "len")?.len() as f64)),
         "replace" => {
@@ -707,7 +1104,7 @@ fn call_function(name: &str, args: &[Expr], vars: &BTreeMap<String, Value>) -> R
             };
             Ok(Value::Bool(ok))
         }
-        "starts_with" => {
+        "starts_with" | "startswith" => {
             if values.len() != 2 {
                 bail!("starts_with expects 2 arguments");
             }
@@ -715,7 +1112,7 @@ fn call_function(name: &str, args: &[Expr], vars: &BTreeMap<String, Value>) -> R
                 text(0, "starts_with")?.starts_with(&text(1, "starts_with")?),
             ))
         }
-        "ends_with" => {
+        "ends_with" | "endswith" => {
             if values.len() != 2 {
                 bail!("ends_with expects 2 arguments");
             }
@@ -744,46 +1141,248 @@ fn call_function(name: &str, args: &[Expr], vars: &BTreeMap<String, Value>) -> R
     }
 }
 
-/// Interpolate all `{{...}}` expressions in `text` using `vars` and helpers.
-pub fn interpolate(text: &str, vars: &BTreeMap<String, String>) -> Result<String> {
-    let mut out = String::with_capacity(text.len());
+fn percent_decode_str(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// HMAC (RFC 2104) with SHA-1 or SHA-256, hex output.
+fn hmac_hex(algo: &str, key: &[u8], data: &[u8]) -> Result<String> {
+    fn hex_to_bytes(h: &str) -> Vec<u8> {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0))
+            .collect()
+    }
+    let hash = |input: &[u8]| -> Result<Vec<u8>> {
+        Ok(match algo {
+            "sha1" => hex_to_bytes(&super::hashes::sha1_hex(input)),
+            "sha256" => Sha256::digest(input).to_vec(),
+            other => bail!("hmac: unsupported algorithm '{other}' (sha1, sha256)"),
+        })
+    };
+    let mut k = if key.len() > 64 {
+        hash(key)?
+    } else {
+        key.to_vec()
+    };
+    k.resize(64, 0);
+    let ipad: Vec<u8> = k
+        .iter()
+        .map(|b| b ^ 0x36)
+        .chain(data.iter().copied())
+        .collect();
+    let inner = hash(&ipad)?;
+    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).chain(inner).collect();
+    Ok(hash(&opad)?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Template `date_time` formatting (UTC): `%Y` year, `%M` month, `%D` day,
+/// `%H` hour, `%m` minute, `%s` second.
+fn format_date_time(fmt: &str, unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    fmt.replace("%Y", &format!("{year:04}"))
+        .replace("%M", &format!("{month:02}"))
+        .replace("%D", &format!("{day:02}"))
+        .replace("%H", &format!("{:02}", secs / 3600))
+        .replace("%m", &format!("{:02}", (secs % 3600) / 60))
+        .replace("%s", &format!("{:02}", secs % 60))
+}
+
+/// Dotted version → numeric components (`v1.2.3-beta` → [1, 2, 3]).
+fn version_parts(v: &str) -> Vec<u64> {
+    v.trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+', '_', ' '])
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map(|p| {
+            p.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+fn cmp_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let (x, y) = (version_parts(a), version_parts(b));
+    for i in 0..x.len().max(y.len()) {
+        let o = x
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&y.get(i).copied().unwrap_or(0));
+        if o != std::cmp::Ordering::Equal {
+            return o;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Does `version` satisfy one constraint (`< 1.2.3`, `>=1.0`, `= 2`, `!= 3`,
+/// or a bare version meaning equality)? Comma-separated constraints in one
+/// string must all hold.
+pub fn version_satisfies(version: &str, constraint: &str) -> Result<bool> {
+    use std::cmp::Ordering::*;
+    if version_parts(version).iter().all(|p| *p == 0) && !version.trim().starts_with('0') {
+        return Ok(false); // no parsable version
+    }
+    for part in constraint.split(',') {
+        let c = part.trim();
+        if c.is_empty() {
+            continue;
+        }
+        let (op, rest) = ["<=", ">=", "!=", "==", "<", ">", "=", "~>"]
+            .iter()
+            .find_map(|op| c.strip_prefix(op).map(|r| (*op, r)))
+            .unwrap_or(("=", c));
+        let ord = cmp_versions(version, rest);
+        let ok = match op {
+            "<" => ord == Less,
+            "<=" => ord != Greater,
+            ">" => ord == Greater,
+            ">=" => ord != Less,
+            "!=" => ord != Equal,
+            "~>" => ord != Less,
+            _ => ord == Equal,
+        };
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Resolve placeholders nested inside an expression (`md5({{num}})`)
+/// innermost-first; each inner value is spliced in as a quoted string
+/// literal so the outer expression stays well-formed.
+fn resolve_nested(expr_text: &str, mut eval: impl FnMut(&str) -> Result<String>) -> Result<String> {
+    let mut text = expr_text.to_string();
+    let mut guard = 0;
+    while let Some(start) = text.find("{{") {
+        guard += 1;
+        if guard > 32 {
+            bail!("placeholder nesting too deep in '{expr_text}'");
+        }
+        let Some(rel_end) = text[start + 2..].find("}}") else {
+            bail!("unterminated '{{{{' placeholder in '{expr_text}'");
+        };
+        let end = start + 2 + rel_end;
+        // Innermost: the last `{{` before this `}}`.
+        let inner_start = text[..end].rfind("{{").unwrap_or(start);
+        let inner = text[inner_start + 2..end].trim().to_string();
+        let value = eval(&inner)?;
+        let quoted = format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+        text.replace_range(inner_start..end + 2, &quoted);
+    }
+    Ok(text)
+}
+
+/// Split `text` at its top-level `{{ … }}` placeholders, honouring nesting.
+/// Returns literal and placeholder segments in order.
+fn placeholder_segments(text: &str) -> Result<Vec<(bool, String)>> {
+    let mut out = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
+        out.push((false, rest[..start].to_string()));
+        let mut depth = 0usize;
+        let mut i = start;
+        let bytes = rest.as_bytes();
+        let mut close = None;
+        while i + 1 < bytes.len() {
+            if &bytes[i..i + 2] == b"{{" {
+                depth += 1;
+                i += 2;
+            } else if &bytes[i..i + 2] == b"}}" {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let Some(close) = close else {
             bail!("unterminated '{{{{' placeholder in '{text}'");
         };
-        let expr_text = after[..end].trim();
+        out.push((true, rest[start + 2..close - 2].trim().to_string()));
+        rest = &rest[close..];
+    }
+    out.push((false, rest.to_string()));
+    Ok(out)
+}
+
+/// Interpolate all `{{...}}` expressions in `text` using `vars` and helpers.
+pub fn interpolate(text: &str, vars: &BTreeMap<String, String>) -> Result<String> {
+    if !text.contains("{{") {
+        return Ok(text.to_string());
+    }
+    let value_map: BTreeMap<String, Value> = vars
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::Str(v.clone())))
+        .collect();
+    let eval_one = |expr_text: &str| -> Result<String> {
         let expr = parse_expression(expr_text)
             .with_context(|| format!("parsing placeholder '{{{{{expr_text}}}}}'"))?;
-        let value_map: BTreeMap<String, Value> = vars
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::Str(v.clone())))
-            .collect();
-        let value = eval_expression(&expr, &value_map)
-            .with_context(|| format!("evaluating placeholder '{{{{{expr_text}}}}}'"))?;
-        out.push_str(&value.into_string());
-        rest = &after[end + 2..];
+        Ok(eval_expression(&expr, &value_map)
+            .with_context(|| format!("evaluating placeholder '{{{{{expr_text}}}}}'"))?
+            .into_string())
+    };
+    let mut out = String::with_capacity(text.len());
+    for (is_placeholder, segment) in placeholder_segments(text)? {
+        if is_placeholder {
+            let flat = resolve_nested(&segment, eval_one)?;
+            out.push_str(&eval_one(&flat)?);
+        } else {
+            out.push_str(&segment);
+        }
     }
-    out.push_str(rest);
     Ok(out)
 }
 
 /// Extract and validate every `{{...}}` placeholder in `text`.
 pub fn validate_placeholders(text: &str, known_vars: &HashSet<String>) -> Result<()> {
-    let mut rest = text;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
-            bail!("unterminated '{{{{' placeholder");
-        };
-        let expr_text = after[..end].trim();
+    let check = |expr_text: &str| -> Result<String> {
         let expr = parse_expression(expr_text)
             .with_context(|| format!("invalid placeholder '{{{{{expr_text}}}}}'"))?;
         validate_expression(&expr, known_vars, &[])
             .with_context(|| format!("placeholder '{{{{{expr_text}}}}}'"))?;
-        rest = &after[end + 2..];
+        Ok(String::new())
+    };
+    for (is_placeholder, segment) in placeholder_segments(text)? {
+        if is_placeholder {
+            let flat = resolve_nested(&segment, check)?;
+            check(&flat)?;
+        }
     }
     Ok(())
 }
@@ -852,7 +1451,8 @@ mod tests {
         validate_placeholders("{{to_lower(Hostname)}}", &known).unwrap();
         let err = validate_placeholders("{{UnknownVar}}", &known).unwrap_err();
         assert!(format!("{err:#}").contains("unknown placeholder"));
-        let err = validate_placeholders("{{md5('x')}}", &known).unwrap_err();
+        validate_placeholders("{{md5('x')}}", &known).unwrap();
+        let err = validate_placeholders("{{aes_gcm('x')}}", &known).unwrap_err();
         assert!(format!("{err:#}").contains("unsupported Nuclei helper"));
         assert!(validate_placeholders("{{unterminated", &known).is_err());
     }
@@ -896,5 +1496,54 @@ mod tests {
         validate_expression(&expr, &known, &fields).unwrap();
         let bad = compile_dsl("status_code == 200 && contains(body, missing)").unwrap();
         assert!(validate_expression(&bad, &known, &fields).is_err());
+    }
+
+    #[test]
+    fn arithmetic_concat_and_nested_placeholders() {
+        let v = vars(&[("username", "admin"), ("password", "pw"), ("num", "7")]);
+        assert_eq!(
+            interpolate("{{base64(username + ':' + password)}}", &v).unwrap(),
+            "YWRtaW46cHc="
+        );
+        assert_eq!(interpolate("{{to_number(num) * 6}}", &v).unwrap(), "42");
+        assert_eq!(interpolate("{{10 - 3 * 2}}", &v).unwrap(), "4");
+        assert_eq!(
+            interpolate("{{md5({{num}})}}", &v).unwrap(),
+            super::super::hashes::md5_hex(b"7")
+        );
+        let known: HashSet<String> = ["num"].iter().map(|s| s.to_string()).collect();
+        validate_placeholders("x {{md5({{num}})}} y", &known).unwrap();
+        assert!(validate_placeholders("{{md5({{nope}})}}", &known).is_err());
+    }
+
+    #[test]
+    fn new_helpers() {
+        let v = vars(&[]);
+        let run = |e: &str| interpolate(&format!("{{{{{e}}}}}"), &v).unwrap();
+        assert_eq!(
+            run("sha1('abc')"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(run("mmh3('hello')"), "613153351");
+        assert_eq!(run("hex_decode('414243')"), "ABC");
+        assert_eq!(run("repeat('ab', 3)"), "ababab");
+        assert_eq!(run("substr('abcdef', 1, 3)"), "bc");
+        assert_eq!(run("replace_regex('a1b22', '[0-9]+', '#')"), "a#b#");
+        assert_eq!(run("trim_prefix('v1.2', 'v')"), "1.2");
+        assert_eq!(run("len(rand_text_alpha(12))"), "12");
+        assert_eq!(
+            run("date_time('%Y-%M-%D %H:%m:%s', 1700000000)"),
+            "2023-11-14 22:13:20"
+        );
+        // RFC 4231 test case 2.
+        assert_eq!(
+            run("hmac('sha256', 'what do ya want for nothing?', 'Jefe')"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            run("compare_versions('1.4.2', '< 2.0', '>= 1.4.2')"),
+            "true"
+        );
+        assert_eq!(run("compare_versions('v2.0.1', '<2.0.0')"), "false");
     }
 }

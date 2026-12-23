@@ -240,6 +240,49 @@ fn ssti_executes(expr: &str) -> bool {
         || expr.contains("|filter('system')")
 }
 
+static JITTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Seconds requested by an injected SLEEP(n) / pg_sleep(n) /
+/// WAITFOR DELAY '0:0:n' / DBMS_PIPE.RECEIVE_MESSAGE(…, n) expression.
+fn injected_sleep_seconds(v: &str) -> Option<u64> {
+    let lower = v.to_ascii_lowercase();
+    for marker in ["sleep(", "pg_sleep(", "receive_message('vn',"] {
+        if let Some(i) = lower.find(marker) {
+            let digits: String = lower[i + marker.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            return digits.parse().ok();
+        }
+    }
+    if let Some(i) = lower.find("waitfor delay '0:0:") {
+        let digits: String = lower[i + 19..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        return digits.parse().ok();
+    }
+    None
+}
+
+/// Evaluate the trailing `AND lhs=rhs` of an injected value the way a SQL
+/// engine would (quotes, parentheses, and `-- ` comments stripped).
+fn sql_condition_holds(id: &str) -> bool {
+    let Some(i) = id.find(" AND ") else {
+        return true;
+    };
+    let cond = id[i + 5..].split("--").next().unwrap_or("");
+    let clean = |s: &str| {
+        s.trim()
+            .trim_matches(|c| c == '\'' || c == '"' || c == '(' || c == ')')
+            .to_string()
+    };
+    match cond.split_once('=') {
+        Some((l, r)) => clean(l) == clean(r),
+        None => true,
+    }
+}
+
 async fn active_fixture() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -302,23 +345,56 @@ async fn active_fixture() -> String {
                 };
                 let origin = headers.get("origin").cloned().unwrap_or_default();
 
-                if path == "/sqli-time" && param("id").contains("SLEEP(1)")
-                    || path == "/sqli-time" && param("id").contains("pg_sleep(1)")
-                    || path == "/sqli-time" && param("id").contains("WAITFOR DELAY")
-                {
-                    tokio::time::sleep(Duration::from_millis(900)).await;
+                if path == "/sqli-time" {
+                    if let Some(secs) = injected_sleep_seconds(&param("id")) {
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                    }
+                }
+                if path == "/slow-jitter" {
+                    // Not injectable: one slow response every few requests.
+                    let n = JITTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n % 4 == 3 {
+                        tokio::time::sleep(Duration::from_millis(2_500)).await;
+                    }
                 }
 
                 let out = match path.as_str() {
                     "/sqli-bool" => {
+                        // Emulates `SELECT … WHERE id = '<id>'`: the trailing
+                        // `AND x=y` condition filters the single row. The page
+                        // carries a fresh CSRF token and timestamp on every
+                        // load, like a real application.
                         let id = param("id");
-                        let rows = if id.contains("AND 1=2") || id.contains("AND '1'='2") {
-                            "rows: 0"
+                        let rows = if sql_condition_holds(&id) {
+                            "<tr><td>1</td><td>alice</td><td>admin</td></tr>"
                         } else {
-                            "rows: 1"
+                            ""
                         };
-                        resp_with(200, "OK", &[("Content-Type", "text/plain")], rows)
+                        let nonce = JITTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        resp_with(
+                            200,
+                            "OK",
+                            &[("Content-Type", "text/html")],
+                            &format!(
+                                "<html><form><input type=hidden name=csrf value=a{nonce:08x}f></form><table>{rows}</table><p>rendered at 17000{nonce:05}</p></html>"
+                            ),
+                        )
                     }
+                    "/dynamic-safe" => {
+                        // Not injectable, highly dynamic page: must not be
+                        // reported by any differential check.
+                        let nonce = JITTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        resp_with(
+                            200,
+                            "OK",
+                            &[("Content-Type", "text/html")],
+                            &format!(
+                                "<html><input name=csrf value=b{nonce:012x}><p>visitor {nonce}</p><p>ad slot {}</p></html>",
+                                if nonce.is_multiple_of(2) { "shoes" } else { "hats" }
+                            ),
+                        )
+                    }
+                    "/slow-jitter" => resp_with(200, "OK", &[("Content-Type", "text/plain")], "ok"),
                     "/sqli-reflect" => {
                         let id = param("id");
                         resp_with(
@@ -558,7 +634,17 @@ async fn sqli_boolean_and_time_checks_work_against_live_fixture() {
         "{}",
         findings[0].detail
     );
-    assert_eq!(findings[0].evidence.len(), 2);
+    // Baseline, short delay, zero-delay control, long delay.
+    assert_eq!(findings[0].evidence.len(), 4);
+
+    // Negative controls: a highly dynamic page is not boolean-injectable, and
+    // an endpoint with random slow responses is not time-injectable.
+    let dynamic = exchange_for(&stack, &policy, format!("{base}/dynamic-safe?id=1")).await;
+    let findings = run_ip_check("sqli.boolean", &dynamic, &cfg, &audit_http, "id").await;
+    assert!(findings.is_empty(), "dynamic page flagged: {findings:?}");
+    let jitter = exchange_for(&stack, &policy, format!("{base}/slow-jitter?id=1")).await;
+    let findings = run_ip_check("sqli.time", &jitter, &cfg, &audit_http, "id").await;
+    assert!(findings.is_empty(), "jittery page flagged: {findings:?}");
 }
 
 #[tokio::test]

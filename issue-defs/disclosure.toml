@@ -1,0 +1,101 @@
+# Disclosure, supply-chain, and transport-integrity passive issue definitions.
+
+[[def]]
+id = 9000400
+slug = "error-disclosure"
+name = "Detailed error messages revealed"
+typical_severity = "low"
+cwe = ["CWE-209"]
+phase = "P1"
+summary = "The application returns stack traces or framework debug pages. They reveal source paths, frameworks and library versions, queries, and code structure that help attackers find and exploit other weaknesses. Return generic error pages and log details server-side."
+references = ["https://owasp.org/www-community/Improper_Error_Handling"]
+
+[[def]]
+id = 9000401
+slug = "version-disclosure"
+name = "Software version disclosed in headers"
+typical_severity = "info"
+cwe = ["CWE-200"]
+phase = "P1"
+summary = "Response headers such as Server or X-Powered-By name exact software versions, letting attackers match the deployment to published vulnerabilities without active probing. Remove or genericise these headers."
+references = ["https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/01-Information_Gathering/02-Fingerprint_Web_Server"]
+
+[[def]]
+id = 9000402
+slug = "private-ip-disclosure"
+name = "Private IP addresses disclosed"
+typical_severity = "low"
+cwe = ["CWE-200"]
+phase = "P1"
+summary = "Responses from an externally reachable host contain RFC 1918 or link-local addresses. Internal addressing helps attackers plan server-side request forgery and lateral movement."
+references = ["https://cwe.mitre.org/data/definitions/200.html"]
+
+[[def]]
+id = 9000403
+slug = "email-disclosure"
+name = "Email addresses disclosed"
+typical_severity = "info"
+cwe = ["CWE-200"]
+phase = "P1"
+summary = "Responses contain email addresses. Review whether they are intended to be public; exposed internal addresses feed phishing and credential attacks."
+references = ["https://cwe.mitre.org/data/definitions/200.html"]
+
+[[def]]
+id = 9000404
+slug = "secret-exposed"
+name = "Secret or credential exposed in response"
+typical_severity = "high"
+cwe = ["CWE-798", "CWE-200"]
+phase = "P1"
+summary = "A response contains credential material such as cloud access keys, private keys, or API tokens. Anyone able to load the response can use it. Revoke and rotate the credential and keep secrets on the server."
+references = ["https://owasp.org/www-community/vulnerabilities/Use_of_hard-coded_password"]
+
+[[def]]
+id = 9000405
+slug = "source-map-exposed"
+name = "JavaScript source map exposed"
+typical_severity = "info"
+cwe = ["CWE-540"]
+phase = "P1"
+summary = "Production JavaScript references a source map, which typically exposes original source code, comments, and internal paths. Serve source maps only to authorised users or remove them from production."
+references = ["https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/SourceMap"]
+
+[[def]]
+id = 9000406
+slug = "directory-listing"
+name = "Directory listing enabled"
+typical_severity = "low"
+cwe = ["CWE-548"]
+phase = "P1"
+summary = "The web server returns an automatically generated directory index, exposing file names, backups, and content that was never linked. Disable directory indexes."
+references = ["https://cwe.mitre.org/data/definitions/548.html"]
+
+[[def]]
+id = 9000407
+slug = "mixed-content"
+name = "Mixed content (active content over HTTP)"
+typical_severity = "low"
+cwe = ["CWE-319"]
+phase = "P1"
+summary = "An HTTPS page loads scripts, frames, or stylesheets over plain HTTP, or submits a form over HTTP. A network attacker can modify that content and take control of the page despite TLS."
+references = ["https://developer.mozilla.org/en-US/docs/Web/Security/Mixed_content"]
+
+[[def]]
+id = 9000408
+slug = "sri-missing"
+name = "Cross-origin resource without Subresource Integrity"
+typical_severity = "info"
+cwe = ["CWE-353"]
+phase = "P1"
+summary = "Scripts or stylesheets from another origin are included without an integrity attribute. If that host or CDN is compromised, the modified code runs with this origin's privileges."
+references = ["https://developer.mozilla.org/en-US/docs/Web/Security/Subresource_Integrity"]
+
+[[def]]
+id = 9000409
+slug = "vulnerable-js-library"
+name = "Vulnerable JavaScript dependency"
+typical_severity = "medium"
+cwe = ["CWE-1104", "CWE-937"]
+phase = "P1"
+summary = "The application ships a JavaScript library version with publicly known vulnerabilities. Upgrade to the fixed version and track client-side dependencies in your software bill of materials."
+references = ["https://owasp.org/www-project-top-ten/2017/A9_2017-Using_Components_with_Known_Vulnerabilities"]

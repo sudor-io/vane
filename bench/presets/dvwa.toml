@@ -1,0 +1,29 @@
+# Medium-tier scan of the local DVWA lab container, authenticated with the
+# lab's documented default account. Lab use only.
+[selection]
+passive = true
+light_active = true
+medium_active = true
+
+[session]
+enabled = true
+login_url = "http://127.0.0.1:4280/login.php"
+username = "admin"
+password = "password"
+username_field = "username"
+password_field = "password"
+success_indicator = "Welcome to Damn"
+check_url = "http://127.0.0.1:4280/index.php"  # allows parallel sessions
+logged_out_indicator = "Login :: Damn Vulnerable Web Application"
+
+[session.extra_fields]
+Login = "Login"
+
+[session.cookies]
+security = "low"
+
+[scope]
+exclude = ["/setup\\.php", "/security\\.php", "/vulnerabilities/csrf/"]
+
+[execution]
+crawl_max_pages = 300

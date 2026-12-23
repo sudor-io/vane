@@ -1,0 +1,35 @@
+# Vulnerable lab targets for Vane accuracy benchmarking.
+#
+# Bound to loopback only. Never expose these containers to a network.
+# Pin each image to a digest (`image: name@sha256:...`) after the first pull
+# so scorecards stay comparable across releases.
+#
+# The old MySQL in some images reserves memory for every file it may open.
+# Under Docker's default limit that is about 14 GB per container, enough to
+# take the host down, so files and memory are limited for all of them.
+x-lab: &lab
+  mem_limit: 1g
+  memswap_limit: 1g
+  ulimits:
+    nofile: 2048
+services:
+  juice-shop:
+    <<: *lab
+    image: bkimminich/juice-shop
+    ports: ["127.0.0.1:3000:3000"]
+  dvwa:
+    <<: *lab
+    image: vulnerables/web-dvwa
+    ports: ["127.0.0.1:4280:80"]
+  vampi:
+    <<: *lab
+    image: erev0s/vampi
+    environment:
+      vulnerable: "1"
+    ports: ["127.0.0.1:5002:5000"]
+  dvga:
+    <<: *lab
+    image: dolevf/dvga
+    environment:
+      WEB_HOST: "0.0.0.0"
+    ports: ["127.0.0.1:5013:5013"]

@@ -1,0 +1,47 @@
+# Expected findings for DVWA (http://127.0.0.1:4280), security level "low".
+# DVWA requires a one-time database setup at /setup.php and a login; the
+# session preset below logs in as admin/password.
+target = "http://127.0.0.1:4280/"
+# Logs in with DVWA's documented default lab account (see presets/dvwa.toml).
+preset = "presets/dvwa.toml"
+
+[[must]]
+name = "SQL injection"
+id = 1049088
+url = "/vulnerabilities/sqli/"
+
+[[must]]
+name = "Blind SQL injection"
+id = 1049088
+url = "/vulnerabilities/sqli_blind/"
+
+[[must]]
+name = "Command injection"
+id = 1048832
+url = "/vulnerabilities/exec/"
+
+[[must]]
+name = "Reflected XSS"
+id = 2097920
+url = "/vulnerabilities/xss_r/"
+
+[[must]]
+name = "Stored XSS"
+id = 2097936
+url = "/vulnerabilities/xss_s/"
+
+[[must]]
+name = "File inclusion"
+id = 1049344
+url = "/vulnerabilities/fi/"
+
+[[must]]
+name = "Open redirect"
+id = 5243136
+url = "/vulnerabilities/open_redirect/"
+optional = true
+
+[[forbid]]
+name = "No SQL injection on the static about page"
+id = 1049088
+url = "/about.php"
