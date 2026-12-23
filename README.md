@@ -18,7 +18,7 @@ seeding, resumable storage, and CI-ready reporting.
 The repository contains a 14-crate Rust workspace, 90 built-in checks (35
 passive and 55 active) backed by 85 issue definitions, and a workspace test
 suite with 459 tests. The CI workflow runs formatting, clippy, workspace tests,
-and a release build, and builds the program on Windows and macOS.
+and a release build, and builds the program on Windows.
 
 Internal tests and local fixtures verify expected behavior in this repository;
 they do **not** establish independent detection accuracy, comparative
@@ -72,8 +72,8 @@ See [docs/01-feature-map.md](docs/01-feature-map.md) and
   toolchain.
 - **Platform:** Linux x86_64 is the tested platform. A prebuilt v0.1.0 binary
   is published for Linux x86_64 (glibc 2.34+). CI builds the program
-  on macOS and Windows but does not run the tests there. Browser mode does not
-  work on Windows.
+  on Windows but does not run the tests there. The macOS build has not been
+  verified. Browser mode does not work on Windows.
 - **Local demos:** Python 3 for fixture targets under `examples/`.
 - **Container (optional):** Docker for the provided `Dockerfile`.
 

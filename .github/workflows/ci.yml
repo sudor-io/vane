@@ -41,7 +41,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # No macOS: GitHub repeatedly had no machine free, so the job never started.
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

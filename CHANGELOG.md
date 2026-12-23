@@ -91,8 +91,8 @@ All notable changes to Vane are documented in this file. The format follows
   schemas (`--postman`, `--har`, `--wsdl`, `--graphql-schema`).
 - DOM-based XSS from messages, the referrer, the window name, and storage.
 - `--resume` goes on in the middle of the active audit instead of repeating it.
-- CI builds on Windows and macOS, and version tags produce release archives for
-  Linux, macOS, and Windows.
+- CI builds on Windows, and version tags are set up to produce release archives
+  for Linux, macOS, and Windows. The macOS build has not been verified.
 - Browser mode (`--browser`, `[browser]`): pages are opened in an installed
   Chrome or Chromium, their scripts run, and their buttons are pressed. Every
   request goes through Vane's own HTTP stack, so scope, session, and limits
