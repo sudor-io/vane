@@ -16,7 +16,7 @@ preview before you plan an assessment.
 
 | Workflow area | Key capabilities |
 |---|---|
-| **Discovery** | Same-origin crawling, robots and sitemap discovery, OpenAPI/Swagger API seeding, configurable crawl limits |
+| **Discovery** | Same-origin crawling, robots and sitemap discovery, seeding from API descriptions and recorded requests, configurable crawl limits |
 | **Assessment** | Passive checks, tiered active checks, authenticated scanning, second-order stored XSS review, OAST blind checks |
 | **Inputs and protocols** | Query/form/cookie/JSON/header/body/path testing, raw request replay, request fuzzing, HTTP/1.1, HTTP/2, h2c, TLS controls |
 | **Network traversal** | Custom certificate authorities, mutual TLS, TLS version bounds, HTTP proxy forwarding and `CONNECT` tunneling, `no_proxy` bypass |
@@ -41,7 +41,7 @@ remain predictable in both interactive and pipeline environments.
 | **Robots and sitemap discovery** | Reads robots-declared sitemap references when available. |
 | **Depth and page limits** | Stops discovery at configurable maximum depth, page count, and elapsed crawl time. |
 | **Redirect handling** | Follows redirects according to the configured redirect policy. |
-| **API seed requests** | Fetches operations imported from OpenAPI or Swagger descriptions at depth 0. |
+| **API seed requests** | Fetches operations imported from API descriptions, Postman collections, HAR files, WSDL files, and GraphQL schemas at depth 0. |
 
 Relevant settings include `execution.crawl_max_depth`,
 `execution.crawl_max_pages`, `execution.crawl_time_limit`, and
@@ -85,6 +85,9 @@ vane scan https://app.example.test/ \
   and form-urlencoded request bodies.
 - Imported operations become seed requests and follow the same passive, active,
   OAST, store, and reporting workflow as crawled pages.
+
+Postman collections (`--postman`), HAR files (`--har`), WSDL files (`--wsdl`),
+and GraphQL schemas (`--graphql-schema`) are imported the same way.
 
 See [OpenAPI and Swagger API Scanning](22-openapi.md) for the complete feature
 list and limitations.
@@ -187,7 +190,8 @@ activity.
 - Login flow supports form `POST` or `GET` submissions, JSON logins, further
   steps, and one-time codes of authenticator apps.
 - Form tokens that expire are renewed during the active audit.
-- With a second account, Vane tests whether it can read the first one's pages.
+- With a second account, Vane tests whether it can read the first one's pages
+  and, if `access_control.test_changes` is on, change its records.
 - Session cookies are stored in a cookie jar and applied automatically to
   crawler requests, passive exchanges, active probes, and fuzz requests.
 - Pre-seeded cookies can be supplied when form login is not practical.
@@ -332,7 +336,10 @@ Confirmed callbacks are reported with out-of-band evidence. See
 
 The intrusive tier adds host-scope probes for:
 
-- HTTP request smuggling timing behavior (CL.TE and TE.CL).
+- HTTP request smuggling: CL.TE and TE.CL timing, also with disguised
+  `Transfer-Encoding` headers, CL.0, and HTTP/2 requests that are rewritten as
+  HTTP/1.1.
+- Values that can be used only once (race conditions).
 - Client-side desync behavior based on early responses to a crafted POST body.
 
 These checks are detection probes only. They report observed framing
@@ -374,7 +381,8 @@ vane scan https://app.example.test/ --fail-on high --out reports/security
 
 When `--store <database>` is supplied, Vane records each run in a SQLite
 database, computes a delta against the previous completed run for the same
-target, and checkpoints crawl and passive stages.
+target, and checkpoints the crawl, the passive stage, and every finished check
+of the active audit.
 
 - **Delta output:** reports findings as `new`, `persisting`, or `resolved`.
 - **Resume:** `--resume` with `--store` continues an interrupted unfinished run
@@ -443,9 +451,8 @@ They should not be assumed to exist when designing workflows:
 - Exploit generation or automated exploitation.
 - Distributed scan queues or multi-node scan orchestration.
 - Form auto-submission during crawling or wordlist-based content discovery.
-- Postman collections, HAR files, WSDL/SOAP services, or GraphQL schema import.
 - Automatic API key, OAuth, or OpenAPI security-scheme credential generation.
-- Access-control tests that change data (reading is tested with two accounts).
+- Tests whether a second account can delete data.
 - Scripting runtime or arbitrary third-party check sandbox.
 - HTTP/3/QUIC transport.
 - Environment-variable proxy auto-discovery, SOCKS proxies, or HTTPS proxy

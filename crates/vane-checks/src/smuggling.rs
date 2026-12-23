@@ -16,6 +16,14 @@
 //!   once; a server that responds early and leaves the body on a persistent
 //!   connection parses it as a second request and produces two complete
 //!   responses.
+//! - `smuggling.tete` repeats both timing probes with `Transfer-Encoding`
+//!   headers written in ways only one of two servers may recognise.
+//! - `smuggling.cl0` puts the start of a request into the body of a `POST`,
+//!   followed by an ordinary request on the same connection. A server that
+//!   ignores the body answers the hidden address instead of the second request.
+//! - `smuggling.h2` sends HTTP/2 requests whose headers contradict their body.
+//!   A front end that turns them into HTTP/1.1 unchecked leaves the server
+//!   behind it waiting.
 //!
 //! Timing checks report `Firm` confidence only after a control request to the
 //! same URL completes within the same timeout, rejecting generic slowness or
@@ -26,7 +34,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use url::Url;
 
-use vane_core::active::{ActiveCheck, ActiveCheckContext, RawProbeOutcome};
+use vane_core::active::{ActiveCheck, ActiveCheckContext, H2Probe, RawProbeOutcome};
 use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
 use vane_core::issue::{Confidence, Finding};
 use vane_core::task::CheckScope;
@@ -43,6 +51,9 @@ pub fn smuggling_checks() -> Vec<Box<dyn ActiveCheck>> {
         Box::new(SmugglingClte),
         Box::new(SmugglingTecl),
         Box::new(ClientSideDesync),
+        Box::new(SmugglingTete),
+        Box::new(SmugglingCl0),
+        Box::new(SmugglingH2),
     ]
 }
 
@@ -330,6 +341,258 @@ impl ActiveCheck for ClientSideDesync {
     }
 }
 
+/// Ways to write `Transfer-Encoding: chunked` that some servers accept and
+/// others ignore.
+const DISGUISES: &[(&str, &str)] = &[
+    ("a space before the colon", "Transfer-Encoding : chunked"),
+    ("a tab before the value", "Transfer-Encoding:\tchunked"),
+    ("an unknown value", "Transfer-Encoding: xchunked"),
+    (
+        "a second, unknown value",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity",
+    ),
+    (
+        "a line break without a carriage return",
+        "X-Vane: a\nTransfer-Encoding: chunked",
+    ),
+    ("quotes", "Transfer-Encoding: \"chunked\""),
+];
+
+fn disguised(probe: &[u8], header: &str) -> Vec<u8> {
+    String::from_utf8_lossy(probe)
+        .replacen("Transfer-Encoding: chunked", header, 1)
+        .into_bytes()
+}
+
+macro_rules! host_check {
+    ($id:literal, $def:literal) => {
+        fn id(&self) -> &str {
+            $id
+        }
+        fn phase(&self) -> Phase {
+            Phase::A5
+        }
+        fn scope(&self) -> CheckScope {
+            CheckScope::Host
+        }
+        fn issue_def_id(&self) -> u32 {
+            $def
+        }
+    };
+}
+
+struct SmugglingTete;
+
+impl ActiveCheck for SmugglingTete {
+    host_check!("smuggling.tete", 9000203);
+
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ActiveCheckContext<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Finding>> + Send + 'a>> {
+        Box::pin(async move {
+            let url = &ctx.exchange.request.url;
+            let (origin, authority) = (origin_form(url), authority(url));
+            for (how, header) in DISGUISES {
+                for (order, probe) in [
+                    ("CL.TE", clte_probe(&origin, &authority)),
+                    ("TE.CL", tecl_probe(&origin, &authority)),
+                ] {
+                    let found = run_timing_probe(
+                        ctx,
+                        self.issue_def_id(),
+                        disguised(&probe, header),
+                        &format!(
+                            "A {order} timing probe whose Transfer-Encoding header is disguised with {how} stalled."
+                        ),
+                    )
+                    .await;
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+            }
+            vec![]
+        })
+    }
+}
+
+/// A `POST` to `path` with `body`, then a `GET` of `follow`, on one connection.
+fn two_requests(path: &str, body: &str, follow: &str, authority: &str) -> Vec<u8> {
+    format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\n\
+         Connection: keep-alive\r\n\
+         \r\n\
+         {body}\
+         GET {follow} HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// The status of the second of two answers.
+fn second_status(outcome: &RawProbeOutcome) -> Option<u16> {
+    let mut answers = outcome.statuses.iter().filter(|s| !(100..200).contains(*s));
+    answers.nth(1).copied()
+}
+
+struct SmugglingCl0;
+
+impl ActiveCheck for SmugglingCl0 {
+    host_check!("smuggling.cl0", 9000204);
+
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ActiveCheckContext<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Finding>> + Send + 'a>> {
+        Box::pin(async move {
+            let url = ctx.exchange.request.url.clone();
+            let (page, authority) = (origin_form(&url), authority(&url));
+            let timeout = probe_timeout(ctx);
+            let send = |bytes: Vec<u8>| ctx.http.send_raw(url.clone(), bytes, timeout);
+            let mut paths = vec![page.as_str(), "/", "/favicon.ico", "/robots.txt"];
+            paths.dedup();
+            const HIDDEN: &str = "GET /vane-cl0-probe HTTP/1.1\r\nX-Vane: ";
+            for path in paths {
+                // What the second answer looks like when the body is read...
+                let control = two_requests(path, "vane=1", &page, &authority);
+                // ...and what the hidden address answers when asked openly.
+                let open = two_requests(path, "vane=1", "/vane-cl0-probe", &authority);
+                let probe = two_requests(path, HIDDEN, &page, &authority);
+                let mut rounds = Vec::new();
+                for _ in 0..SMUGGLING_ROUNDS {
+                    let (Ok(normal), Ok(missing)) =
+                        (send(control.clone()).await, send(open.clone()).await)
+                    else {
+                        break;
+                    };
+                    let (Some(page_status), Some(hidden_status)) =
+                        (second_status(&normal), second_status(&missing))
+                    else {
+                        break; // answers one request per connection
+                    };
+                    if page_status == hidden_status {
+                        break;
+                    }
+                    let Ok(outcome) = send(probe.clone()).await else {
+                        break;
+                    };
+                    if second_status(&outcome) != Some(hidden_status) {
+                        break;
+                    }
+                    rounds.push((page_status, hidden_status, normal, outcome));
+                }
+                if rounds.len() < SMUGGLING_ROUNDS {
+                    continue;
+                }
+                let Some((page_status, hidden_status, normal, outcome)) = rounds.pop() else {
+                    continue;
+                };
+                let mut finding = ctx.finding(
+                    self.issue_def_id(),
+                    format!(
+                        "The body of a POST request to {path} is taken for the start of the next request (CL.0). It contained 'GET /vane-cl0-probe', and the ordinary request for {page} sent after it on the same connection was answered with status {hidden_status}, as the hidden address is, instead of {page_status}. A control with a harmless body got {page_status}. Reproduced {SMUGGLING_ROUNDS} times."
+                    ),
+                    Confidence::Firm,
+                );
+                finding.parameter = None;
+                finding.evidence = vec![
+                    raw_exchange(&url, &probe, &outcome),
+                    raw_exchange(&url, &control, &normal),
+                ];
+                return vec![finding];
+            }
+            vec![]
+        })
+    }
+}
+
+/// HTTP/2 requests an HTTP/1.1 server behind the front end would wait on, and
+/// the same requests without the contradiction.
+fn h2_probes() -> [(&'static str, H2Probe, H2Probe); 2] {
+    let form = (
+        "content-type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    );
+    let probe = |name: &str, value: &str, body: &str| H2Probe {
+        headers: vec![form.clone(), (name.into(), value.into())],
+        body: body.into(),
+    };
+    [
+        (
+            "a Transfer-Encoding header with an unfinished chunked body (H2.TE)",
+            probe("transfer-encoding", "chunked", "1\r\nA\r\n"),
+            probe("transfer-encoding", "chunked", "0\r\n\r\n"),
+        ),
+        (
+            "a Content-Length larger than the body (H2.CL)",
+            probe("content-length", "20", "vane=1"),
+            probe("content-length", "6", "vane=1"),
+        ),
+    ]
+}
+
+struct SmugglingH2;
+
+impl ActiveCheck for SmugglingH2 {
+    host_check!("smuggling.h2", 9000205);
+
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ActiveCheckContext<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Finding>> + Send + 'a>> {
+        Box::pin(async move {
+            let url = ctx.exchange.request.url.clone();
+            let timeout = probe_timeout(ctx).max(Duration::from_secs(3));
+            for (what, probe, control) in h2_probes() {
+                let mut stalled = 0;
+                let mut answered_in = Duration::ZERO;
+                for _ in 0..SMUGGLING_ROUNDS {
+                    let Ok(o) = ctx.http.send_h2(url.clone(), probe.clone(), timeout).await else {
+                        break;
+                    };
+                    if !o.supported {
+                        return vec![];
+                    }
+                    if !o.timed_out {
+                        break;
+                    }
+                    match ctx
+                        .http
+                        .send_h2(url.clone(), control.clone(), timeout)
+                        .await
+                    {
+                        Ok(c) if c.answered => answered_in = c.elapsed,
+                        _ => break,
+                    }
+                    stalled += 1;
+                }
+                if stalled < SMUGGLING_ROUNDS {
+                    continue;
+                }
+                let mut finding = ctx.finding(
+                    self.issue_def_id(),
+                    format!(
+                        "An HTTP/2 request with {what} got no answer within {} ms, while the same request without the contradiction was answered in {} ms. Reproduced {SMUGGLING_ROUNDS} times. The front end passes the contradiction on when it rewrites the request as HTTP/1.1, and the server behind it waits for the rest.",
+                        timeout.as_millis(),
+                        answered_in.as_millis()
+                    ),
+                    Confidence::Firm,
+                );
+                finding.parameter = None;
+                return vec![finding];
+            }
+            vec![]
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,7 +600,7 @@ mod tests {
     #[test]
     fn smuggling_checks_declare_metadata() {
         let checks = smuggling_checks();
-        assert_eq!(checks.len(), 3);
+        assert_eq!(checks.len(), 6);
         let ids: Vec<(&str, u32)> = checks.iter().map(|c| (c.id(), c.issue_def_id())).collect();
         assert_eq!(
             ids,
@@ -345,6 +608,9 @@ mod tests {
                 ("smuggling.clte", 9000200),
                 ("smuggling.tecl", 9000201),
                 ("desync.client", 9000202),
+                ("smuggling.tete", 9000203),
+                ("smuggling.cl0", 9000204),
+                ("smuggling.h2", 9000205),
             ]
         );
         for check in &checks {
@@ -388,6 +654,28 @@ mod tests {
         assert!(body.starts_with("GET /vane-desync-probe HTTP/1.1\r\n"));
         assert!(body.ends_with("Connection: close\r\n\r\n"));
         assert!(head.contains("Connection: keep-alive"));
+    }
+
+    #[test]
+    fn disguised_and_paired_requests_are_well_formed() {
+        for (_, header) in DISGUISES {
+            let probe = disguised(&clte_probe("/", "t.test"), header);
+            let text = String::from_utf8(probe).unwrap();
+            assert!(text.contains(header), "{header}");
+            assert!(text.ends_with("\r\n\r\n1\r\nA\r\n0\r\n\r\n"));
+        }
+        let pair = String::from_utf8(two_requests("/a", "vane=1", "/b", "t.test")).unwrap();
+        assert!(pair.contains("Content-Length: 6\r\n"));
+        assert!(pair.contains("\r\n\r\nvane=1GET /b HTTP/1.1\r\n"));
+        let outcome = |statuses: &[u16]| RawProbeOutcome {
+            statuses: statuses.to_vec(),
+            raw: Vec::new(),
+            first_byte_elapsed: None,
+            elapsed: Duration::ZERO,
+            timed_out: false,
+        };
+        assert_eq!(second_status(&outcome(&[100, 200, 404])), Some(404));
+        assert_eq!(second_status(&outcome(&[200])), None);
     }
 
     #[test]

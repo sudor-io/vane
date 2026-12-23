@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::OnceCell;
 
-use vane_core::active::{ActiveCheck, AuditHttp, RawProbeOutcome};
+use vane_core::active::{ActiveCheck, AuditHttp, H2Probe, H2ProbeOutcome, RawProbeOutcome};
 use vane_core::config::{FailureBudgetConfig, InsertionPointConfig};
 use vane_core::task::CheckScope;
 use vane_core::{InsertionPoint, Phase, Request, Response};
@@ -346,6 +346,20 @@ impl AuditHttp for CountingHttp<'_> {
             result
         })
     }
+
+    fn send_h2<'b>(
+        &'b self,
+        url: url::Url,
+        probe: H2Probe,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<H2ProbeOutcome>> + Send + 'b>> {
+        Box::pin(async move {
+            let _lane = self.lane.enter().await;
+            let result = self.inner.send_h2(url, probe, timeout).await;
+            self.account(&result);
+            result
+        })
+    }
 }
 
 /// One auditable endpoint with its insertion points and failure state.
@@ -649,6 +663,49 @@ impl Work {
             Work::Item(u) => (true, u.item, u.check, u.ip),
         }
     }
+}
+
+/// Short name for a request, the same in every run over the same pages.
+pub fn request_id(request: &Request) -> String {
+    let mut text = request.url.as_str().as_bytes().to_vec();
+    text.push(b'\n');
+    text.extend_from_slice(request.raw());
+    vane_core::hashes::md5_hex(&text)
+}
+
+/// Name under which finished `work` is remembered for a resumed scan.
+///
+/// `None` for work that has to be done again: stored payloads are looked for
+/// at the end by the run that sent them, and callbacks reach only the listener
+/// that was open at the time. `requests` are the [`request_id`]s of `items`.
+pub fn work_key(
+    work: Work,
+    pages: &[CrawledPage],
+    items: &[Item<'_>],
+    requests: &[String],
+    checks: &[&dyn ActiveCheck],
+) -> Option<String> {
+    let check = match work {
+        Work::Host { check, .. } => checks[check],
+        Work::Item(u) => checks[u.check],
+    };
+    if check.uses_oast() || check.phase() == Phase::S2 {
+        return None;
+    }
+    let id = check.id();
+    Some(match work {
+        Work::Host { page, .. } => {
+            let url = &pages[page].exchange.request.url;
+            format!("host {id} {}", url.origin().ascii_serialization())
+        }
+        Work::Item(u) => {
+            let point = u.ip.map(|k| &items[u.item].ips[k]);
+            let point = point.map_or(String::new(), |ip| {
+                format!("{}:{}:{}", ip.kind.as_str(), ip.range.start, ip.name)
+            });
+            format!("item {id} {} {point}", requests[u.item])
+        }
+    })
 }
 
 /// Work in progress: assigns each piece to the least busy session and knows

@@ -21,6 +21,19 @@
 //! are resolved; external refs are rejected with a clear error. Multiple
 //! request media types, OAuth flows, and callbacks are not interpreted; the
 //! first JSON/form media type is used to build the seed request.
+//!
+//! Other sources of requests: Postman collections and HAR files
+//! ([`import_postman_str`], [`import_har_str`]), SOAP services
+//! ([`import_wsdl_str`]), and GraphQL schemas
+//! ([`graphql_schema_to_introspection`]).
+
+mod graphql_schema;
+mod recorded;
+mod soap;
+
+pub use graphql_schema::graphql_schema_to_introspection;
+pub use recorded::{import_har_str, import_postman_str};
+pub use soap::import_wsdl_str;
 
 use std::path::Path;
 
@@ -826,6 +839,32 @@ fn pointer_get<'a>(doc: &'a Value, pointer: &str) -> Option<&'a Value> {
         };
     }
     Some(current)
+}
+
+/// A request with these headers and body, and correct framing.
+fn plain_request<'a>(
+    method: &str,
+    url: &Url,
+    headers: impl IntoIterator<Item = &'a (String, String)>,
+    body: &[u8],
+) -> Request {
+    let clean = |text: &str| text.replace(['\r', '\n', '\0'], " ");
+    let mut raw = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\n",
+        method.replace(|c: char| !c.is_ascii_alphabetic(), ""),
+        origin_form(url),
+        host_header(url)
+    );
+    for (name, value) in headers {
+        raw.push_str(&format!("{}: {}\r\n", clean(name).trim(), clean(value)));
+    }
+    if !body.is_empty() || !matches!(method, "GET" | "HEAD") {
+        raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    raw.push_str("\r\n");
+    let mut raw = raw.into_bytes();
+    raw.extend_from_slice(body);
+    Request::from_raw(url.clone(), Bytes::from(raw))
 }
 
 fn is_transport_header(name: &str) -> bool {

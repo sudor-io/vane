@@ -6,6 +6,7 @@
 
 pub mod active_checks;
 pub mod active_extra;
+pub mod active_logic;
 pub mod active_more;
 pub mod blind_checks;
 pub mod catalog;

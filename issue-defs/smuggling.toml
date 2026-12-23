@@ -30,3 +30,33 @@ cwe = ["CWE-444"]
 phase = "A5"
 summary = "A server accepts a request body but responds without consuming it (or otherwise leaves body bytes on a persistent connection), so a client — including a victim's browser — can be tricked into sending a body that is parsed as a second HTTP request on the reused connection."
 references = ["https://www.rfc-editor.org/rfc/rfc9112#section-6.3", "https://owasp.org/www-community/attacks/HTTP_Request_Smuggling"]
+
+[[def]]
+id = 9000203
+slug = "http-request-smuggling-te-te"
+name = "HTTP request smuggling (disguised Transfer-Encoding)"
+typical_severity = "high"
+cwe = ["CWE-444"]
+phase = "A5"
+summary = "Two servers in a row disagree about an unusually written Transfer-Encoding header: one honours it, the other ignores it. Requests can be hidden in the body of others and are answered to other users. Reject malformed Transfer-Encoding headers at the front end, and use HTTP/2 between the servers."
+references = ["https://www.rfc-editor.org/rfc/rfc9112#section-6.1", "https://owasp.org/www-community/attacks/HTTP_Request_Smuggling"]
+
+[[def]]
+id = 9000204
+slug = "http-request-smuggling-cl-0"
+name = "HTTP request smuggling (CL.0)"
+typical_severity = "high"
+cwe = ["CWE-444"]
+phase = "A5"
+summary = "For some addresses the server does not read the body of a request and takes it for the next request on the connection. Behind a front end that shares connections between users, this lets one user prepare the answer another one gets. Read or discard the body of every request, or close the connection."
+references = ["https://www.rfc-editor.org/rfc/rfc9112#section-6.3", "https://owasp.org/www-community/attacks/HTTP_Request_Smuggling"]
+
+[[def]]
+id = 9000205
+slug = "http-request-smuggling-h2-downgrade"
+name = "HTTP request smuggling (HTTP/2 downgrade)"
+typical_severity = "high"
+cwe = ["CWE-444"]
+phase = "A5"
+summary = "The front end accepts HTTP/2 requests with a wrong Content-Length or a Transfer-Encoding header and copies these into the HTTP/1.1 request it sends on. Reject such requests as the HTTP/2 standard demands, or use HTTP/2 between the servers."
+references = ["https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2", "https://owasp.org/www-community/attacks/HTTP_Request_Smuggling"]

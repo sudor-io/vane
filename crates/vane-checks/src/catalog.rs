@@ -130,13 +130,13 @@ mod tests {
     fn built_in_corpus_has_at_least_sixty_checks() {
         let passive = crate::checks::all_checks().len();
         let active = crate::active_checks::all_active_checks().len();
-        assert_eq!(passive, 34);
-        assert_eq!(active, 45);
+        assert_eq!(passive, 35);
+        assert_eq!(active, 55);
         assert!(
             passive + active >= 60,
             "expected >= 60 built-in checks, got {passive} passive + {active} active"
         );
-        assert_eq!(TomlCatalog::embedded().all().len(), 74);
+        assert_eq!(TomlCatalog::embedded().all().len(), 85);
     }
 
     #[test]

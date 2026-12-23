@@ -32,7 +32,11 @@ pub mod cookie;
 mod gate;
 mod onetime;
 mod proxy;
+mod raw_h2;
 mod rewrite;
+mod websocket;
+
+pub use websocket::WsOutcome;
 
 use cookie::CookieJar;
 use proxy::{connect_tunnel_stream, ProxyConnector, ProxyRuntime};
@@ -1278,53 +1282,31 @@ impl HttpStack {
         payload: &[u8],
         read_timeout: Duration,
     ) -> Result<RawProbeOutcome, SendError> {
-        self.supports(url)?;
-        self.check_scope(url)?;
-        let secure = url.scheme() == "https";
-        let host = url
-            .host_str()
-            .ok_or_else(|| SendError::Transport("URL has no host".into()))?
-            .to_string();
-        let port = url
-            .port_or_known_default()
-            .unwrap_or(if secure { 443 } else { 80 });
-        let use_proxy = match self.proxy.as_ref() {
-            Some(proxy) => {
-                let uri: hyper::Uri = url.as_str().parse().map_err(|e| {
-                    SendError::Transport(format!("invalid URL for proxy routing '{url}': {e}"))
-                })?;
-                proxy.should_proxy(&uri)
-            }
-            None => false,
-        };
+        let (host, port, secure, proxy) = self.raw_route(url)?;
         let permit = self.gate(url).acquire().await;
         self.rate_wait().await;
         let outcome = self
-            .send_raw_inner(
-                &host,
-                port,
-                secure,
-                payload,
-                read_timeout,
-                use_proxy.then_some(self.proxy.as_ref()).flatten(),
-            )
+            .send_raw_inner(&host, port, secure, payload, read_timeout, proxy)
             .await;
         drop(permit);
         outcome
     }
 
-    async fn send_raw_inner(
+    /// Connect to `host`, through the proxy if there is one, and start TLS for
+    /// `secure`. `alpn` replaces the protocols offered; the one the server
+    /// chose is returned.
+    async fn open_raw(
         &self,
         host: &str,
         port: u16,
         secure: bool,
-        payload: &[u8],
         read_timeout: Duration,
         proxy: Option<&ProxyRuntime>,
-    ) -> Result<RawProbeOutcome, SendError> {
-        let mut stream: Box<dyn RawStream> = match proxy {
-            Some(proxy) => {
-                let tunnel = connect_tunnel_stream(
+        alpn: Option<&[u8]>,
+    ) -> Result<(Box<dyn RawStream>, Option<Vec<u8>>), SendError> {
+        let plain: Box<dyn RawStream> = match proxy {
+            Some(proxy) => Box::new(
+                connect_tunnel_stream(
                     &proxy.proxy_uri,
                     proxy.auth.as_ref(),
                     host,
@@ -1338,28 +1320,70 @@ impl HttpStack {
                     } else {
                         SendError::Transport(e.to_string())
                     }
-                })?;
-                if secure {
-                    Box::new(tls_handshake(&self.tls_config, host, tunnel, read_timeout).await?)
-                } else {
-                    Box::new(tunnel)
-                }
-            }
-            None => {
-                let tcp = tokio::time::timeout(
-                    read_timeout,
-                    tokio::net::TcpStream::connect((host, port)),
-                )
-                .await
-                .map_err(|_| SendError::Timeout(read_timeout))?
-                .map_err(|e| SendError::Transport(e.to_string()))?;
-                if secure {
-                    Box::new(tls_handshake(&self.tls_config, host, tcp, read_timeout).await?)
-                } else {
-                    Box::new(tcp)
-                }
-            }
+                })?,
+            ),
+            None => Box::new(
+                tokio::time::timeout(read_timeout, tokio::net::TcpStream::connect((host, port)))
+                    .await
+                    .map_err(|_| SendError::Timeout(read_timeout))?
+                    .map_err(|e| SendError::Transport(e.to_string()))?,
+            ),
         };
+        if !secure {
+            return Ok((plain, None));
+        }
+        let config = match alpn {
+            Some(protocol) => {
+                let mut config = (*self.tls_config).clone();
+                config.alpn_protocols = vec![protocol.to_vec()];
+                Arc::new(config)
+            }
+            None => Arc::clone(&self.tls_config),
+        };
+        let stream = tls_handshake(&config, host, plain, read_timeout).await?;
+        let chosen = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+        Ok((Box::new(stream), chosen))
+    }
+
+    /// Host, port, whether TLS is used, and the proxy, for a raw connection.
+    fn raw_route(
+        &self,
+        url: &url::Url,
+    ) -> Result<(String, u16, bool, Option<&ProxyRuntime>), SendError> {
+        self.supports(url)?;
+        self.check_scope(url)?;
+        let secure = url.scheme() == "https";
+        let host = url
+            .host_str()
+            .ok_or_else(|| SendError::Transport("URL has no host".into()))?
+            .to_string();
+        let port = url
+            .port_or_known_default()
+            .unwrap_or(if secure { 443 } else { 80 });
+        let proxy = match self.proxy.as_ref() {
+            Some(proxy) => {
+                let uri: hyper::Uri = url.as_str().parse().map_err(|e| {
+                    SendError::Transport(format!("invalid URL for proxy routing '{url}': {e}"))
+                })?;
+                proxy.should_proxy(&uri).then_some(proxy)
+            }
+            None => None,
+        };
+        Ok((host, port, secure, proxy))
+    }
+
+    async fn send_raw_inner(
+        &self,
+        host: &str,
+        port: u16,
+        secure: bool,
+        payload: &[u8],
+        read_timeout: Duration,
+        proxy: Option<&ProxyRuntime>,
+    ) -> Result<RawProbeOutcome, SendError> {
+        let (mut stream, _) = self
+            .open_raw(host, port, secure, read_timeout, proxy, None)
+            .await?;
         tokio::time::timeout(read_timeout, stream.write_all(payload))
             .await
             .map_err(|_| SendError::Timeout(read_timeout))?
@@ -2277,6 +2301,23 @@ impl vane_core::active::AuditHttp for StackAuditHttp<'_> {
         Box::pin(async move {
             stack
                 .send_raw(&url, &payload, timeout)
+                .await
+                .map_err(anyhow::Error::new)
+        })
+    }
+
+    fn send_h2<'b>(
+        &'b self,
+        url: url::Url,
+        probe: vane_core::active::H2Probe,
+        timeout: Duration,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = anyhow::Result<vane_core::active::H2ProbeOutcome>> + Send + 'b>,
+    > {
+        let stack = self.stack;
+        Box::pin(async move {
+            stack
+                .send_h2(&url, &probe, timeout)
                 .await
                 .map_err(anyhow::Error::new)
         })

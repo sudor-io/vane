@@ -8,6 +8,7 @@
 
 mod cdp;
 mod dom;
+mod messages;
 mod tab;
 
 pub use cdp::find;
@@ -108,9 +109,15 @@ fn html_pages(pages: &[CrawledPage]) -> Vec<url::Url> {
                     .is_some_and(|c| c.contains("html"));
             let body = String::from_utf8_lossy(response.body());
             let scripted = body.contains("<script") || body.contains("<SCRIPT");
-            let reads = ["location", "document.URL", "document.referrer"]
-                .iter()
-                .any(|s| body.contains(s));
+            let reads = [
+                "location",
+                "document.URL",
+                "document.referrer",
+                "message",
+                "Storage",
+            ]
+            .iter()
+            .any(|s| body.contains(s));
             (html && scripted).then(|| (!reads, p.exchange.request.url.clone()))
         })
         .collect();

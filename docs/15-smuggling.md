@@ -9,6 +9,10 @@ Vane includes intrusive framing integrity checks for these classes:
 
 - HTTP request smuggling timing behavior for **CL.TE** framing.
 - HTTP request smuggling timing behavior for **TE.CL** framing.
+- Both of these with **disguised `Transfer-Encoding`** headers (TE.TE).
+- **CL.0**: servers that take the body of a request for the next request.
+- **HTTP/2 downgrades** (H2.TE and H2.CL): front ends that rewrite HTTP/2
+  requests as HTTP/1.1 without checking their length headers.
 - **Client-side desync** behavior based on early responses to a crafted POST
   request.
 
@@ -27,7 +31,7 @@ findings, and how to follow up manually.
 
 ## What Vane tests
 
-All three framing checks run under phase **`A5`** at **Host scope**: Vane runs
+All framing checks run under phase **`A5`** at **Host scope**: Vane runs
 one probe set per discovered scheme, host, and port instead of repeating probes
 for every crawled page.
 
@@ -36,6 +40,9 @@ for every crawled page.
 | **HTTP request smuggling (CL.TE)** | `9000200` | `A5` | `firm` | Whether a request with conflicting `Content-Length` and chunked framing causes parser disagreement consistent with CL.TE, indicated by a stalled probe while a well-formed control request to the same target receives a response. |
 | **HTTP request smuggling (TE.CL)** | `9000201` | `A5` | `firm` | Whether conflicting chunked framing produces timing behavior consistent with TE.CL parser disagreement, compared against a control request that receives a response. |
 | **Client-side desync** | `9000202` | `A5` | `firm` | Whether a crafted POST body is interpreted as an additional request on the same connection, producing more than one final HTTP response. |
+| **HTTP request smuggling (disguised Transfer-Encoding)** | `9000203` | `A5` | `firm` | The CL.TE and TE.CL probes with headers such as `Transfer-Encoding: xchunked`, a space before the colon, or a second header line. |
+| **HTTP request smuggling (CL.0)** | `9000204` | `A5` | `firm` | Whether a request line hidden in a body changes the answer to the next request on the same connection. |
+| **HTTP request smuggling (HTTP/2 downgrade)** | `9000205` | `A5` | `firm` | Whether HTTP/2 requests with an unfinished chunked body or a too large `Content-Length` stall, while consistent ones are answered. |
 
 ### Detection approach at a high level
 
@@ -44,6 +51,13 @@ for every crawled page.
   response. To reduce false positives from unreachable or slow targets, a
   finding is reported only when a normal, well-formed control POST to the same
   target receives a response (any status) within the same timeout window.
+- **CL.0:** Vane sends a POST and a normal GET on one connection. The body of the
+  POST holds the start of a request for an address that does not exist. If the
+  GET is answered the way that address is, and normally when the body is
+  harmless, the server did not read the body. The page, `/`, `/favicon.ico`,
+  and `/robots.txt` are tried.
+- **HTTP/2 downgrade:** tested when the server offers HTTP/2 over TLS. The probe
+  must stall and the consistent request must be answered, twice.
 - **Client-side desync:** Vane sends a POST whose body is structured to look
   like a following request. If the server consumes the body correctly, one
   response is returned. If the server answers early and leaves the body in the
@@ -147,6 +161,9 @@ Expected results:
   - **HTTP request smuggling (CL.TE)** (`9000200`)
   - **HTTP request smuggling (TE.CL)** (`9000201`)
   - **Client-side desync** (`9000202`)
+  - **HTTP request smuggling (disguised Transfer-Encoding)** (`9000203`)
+  - **HTTP request smuggling (CL.0)** (`9000204`)
+  - **HTTP request smuggling (HTTP/2 downgrade)** (`9000205`)
 - Each finding reports `firm` confidence with raw probe evidence.
 - The timing findings include the control request exchange.
 - The scan takes a few seconds longer than a light scan because the stalled

@@ -33,6 +33,7 @@ pub const DIR_LISTING_DEF: u32 = 9000406;
 pub const MIXED_DEF: u32 = 9000407;
 pub const SRI_DEF: u32 = 9000408;
 pub const VULN_JS_DEF: u32 = 9000409;
+pub const PASSWORD_CHANGE_DEF: u32 = 9000433;
 
 pub fn more_passive_checks() -> Vec<Box<dyn Check>> {
     vec![
@@ -46,6 +47,7 @@ pub fn more_passive_checks() -> Vec<Box<dyn Check>> {
         Box::new(MixedContent),
         Box::new(SriMissing),
         Box::new(VulnerableJs),
+        Box::new(PasswordChange),
     ]
 }
 
@@ -93,6 +95,64 @@ fn excerpt(text: &str, start: usize, end: usize) -> String {
         .map(|(i, _)| end + i)
         .unwrap_or(text.len());
     text[s..e].replace(['\r', '\n', '\t'], " ")
+}
+
+// ------------------------------------------------------- password change
+
+struct PasswordChange;
+impl Check for PasswordChange {
+    passive_meta!("password.change_without_current", PASSWORD_CHANGE_DEF);
+
+    fn run(&self, ctx: &CheckContext<'_>) -> Vec<Finding> {
+        let Some(doc) = response(ctx).and_then(html_document) else {
+            return vec![];
+        };
+        let (forms, inputs) = (new_selector("form"), new_selector("input"));
+        for form in doc.select(&forms) {
+            let mut passwords = 0;
+            let mut asks_for_more = false;
+            for input in form.select(&inputs) {
+                let attribute = |name: &str| input.value().attr(name).unwrap_or("");
+                let kind = attribute("type").to_ascii_lowercase();
+                let name = format!(
+                    "{} {} {}",
+                    attribute("name"),
+                    attribute("id"),
+                    attribute("autocomplete")
+                )
+                .to_ascii_lowercase();
+                let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+                match kind.as_str() {
+                    "password" => {
+                        passwords += 1;
+                        // Asked for already, or something else in a password field.
+                        asks_for_more |= has(&["current", "old", "existing", "pin", "secret"]);
+                    }
+                    // Registration, or a reset with a secret from a mail.
+                    "hidden" => {
+                        asks_for_more |= has(&["reset", "code", "key"])
+                            || (has(&["token"]) && !has(&["csrf", "xsrf", "user_token", "verif"]));
+                    }
+                    "submit" | "button" | "checkbox" => {}
+                    _ => asks_for_more |= has(&["user", "mail", "login", "name", "code", "phone"]),
+                }
+            }
+            let address = ctx.exchange.request.url.as_str().to_ascii_lowercase();
+            let elsewhere = [
+                "regist", "signup", "sign-up", "sign_up", "reset", "setup", "install",
+            ]
+            .iter()
+            .any(|w| address.contains(w));
+            if passwords == 2 && !asks_for_more && !elsewhere {
+                return vec![ctx.finding(
+                    PASSWORD_CHANGE_DEF,
+                    "The page has a form with two password fields, for a new password and its repetition, and none for the current password.".into(),
+                    Confidence::Tentative,
+                )];
+            }
+        }
+        vec![]
+    }
 }
 
 // ------------------------------------------------------ error disclosure

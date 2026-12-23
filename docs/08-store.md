@@ -8,8 +8,8 @@ enables three related workflows:
   request/response evidence, and archived crawl pages.
 - **Delta scans:** compare the current scan with the previous completed run for
   the same target and classify findings as new, persisting, or resolved.
-- **Checkpointed resume:** continue an interrupted scan without repeating crawl
-  and passive stages that already finished.
+- **Checkpointed resume:** continue an interrupted scan without repeating the
+  crawl, the passive stage, and active checks that already finished.
 
 This guide explains how to configure and operate these workflows, how delta and
 resume decisions are made, and how to troubleshoot common store issues.
@@ -126,6 +126,7 @@ database:
 | **Evidence exchanges** | Request and response bytes associated with findings, retained for report reconstruction and history. |
 | **Archived crawl pages** | Request/response archives for pages fetched during discovery, used to resume without re-crawling when crawl completed. |
 | **Phase checkpoints** | Completion markers for crawl and passive stages so resume knows which phases can be skipped. |
+| **Audit progress** | Names of the active checks that have finished, removed when the run is complete. |
 | **Content-addressed blobs** | Deduplicated storage for archived evidence and page content. |
 
 The store is embedded: no separate database server or account is required.
@@ -219,7 +220,7 @@ already completed.
 |---|---|---|
 | **Crawl stage** | Crawl is not interrupted by Ctrl-C; it finishes and its checkpoint is saved | Skips crawling and continues from the passive stage. |
 | **After crawl, during passive stage** | Crawl pages and crawl completion checkpoint | Skips crawling, restores archived crawl pages, runs passive checks, then continues active stages. |
-| **After passive, during active stage** | Crawl and passive completion checkpoints | Skips crawl and passive tests, loads saved passive findings, and runs active stages, OAST correlation, consolidation, finish, and reporting. |
+| **After passive, during active stage** | Crawl and passive completion checkpoints, finished active checks with their findings | Skips crawl, passive tests, and finished active checks, loads the saved findings, and runs the rest of the active stages, OAST correlation, consolidation, finish, and reporting. |
 | **After completion** | Run is finished | Nothing to resume; a later `--resume` invocation starts a fresh run if no unfinished run exists. |
 
 ### Important resume details
@@ -231,11 +232,13 @@ already completed.
   reports its run number with a `[resumed]` marker.
 - **Newer completed run wins.** If a newer completed run exists for the target,
   an older unfinished run is considered stale and is not resumed.
-- **Active stage is not partially checkpointed.** If a scan is interrupted
-  during active testing, resume re-runs the active stage rather than resuming
-  from a partial active result. Crawl and passive completion are the checkpoint
-  boundaries.
-- **API and custom checks are loaded each invocation.** OpenAPI descriptions,
+- **Some active checks run again.** Progress is saved every few seconds and when
+  the scan is interrupted. Checks that wait for out-of-band callbacks or for
+  stored payloads run again, because only the run that sent the payloads can
+  recognise them, and so do checks that lost requests to connection problems.
+  The browser, WebSocket, and two-account tests are each repeated unless they
+  had finished.
+- **API and custom checks are loaded each invocation.** API descriptions,
   custom check YAML files, Nuclei templates, rewrite rules, TLS settings, and
   other configuration are validated and loaded on each scan command. Keep the
   same configuration available and consistent when resuming.

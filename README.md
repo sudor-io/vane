@@ -15,10 +15,10 @@ seeding, resumable storage, and CI-ready reporting.
 
 **Experimental public preview — v0.1.0 (pre-1.0).**
 
-The repository contains a 14-crate Rust workspace, 79 built-in checks (34
-passive and 45 active) backed by 74 issue definitions, and a workspace test
-suite with 429 tests. The CI workflow runs formatting, clippy, workspace tests,
-and a release build.
+The repository contains a 14-crate Rust workspace, 90 built-in checks (35
+passive and 55 active) backed by 85 issue definitions, and a workspace test
+suite with 458 tests. The CI workflow runs formatting, clippy, workspace tests,
+and a release build, and builds the program on Windows and macOS.
 
 Internal tests and local fixtures verify expected behavior in this repository;
 they do **not** establish independent detection accuracy, comparative
@@ -30,23 +30,26 @@ The CLI, configuration schema, and library APIs may change before 1.0.
 
 - **Crawling and sessions** — same-origin HTML/robots/sitemap crawling,
   authenticated login and re-authentication, multi-step logins with one-time
-  codes, cookie jar, and OpenAPI 3.x / Swagger 2.0 (JSON/YAML) API seed
-  requests.
+  codes, cookie jar, and seed requests from OpenAPI 3.x / Swagger 2.0, Postman
+  collections, HAR files, WSDL (SOAP), and GraphQL schemas.
 - **Browser mode (optional)** — `--browser` opens pages in an installed Chrome
-  or Chromium to find what only scripts show, and tests for DOM-based XSS. Its
+  or Chromium to find what only scripts show, and tests for DOM-based XSS from
+  the address, messages, the referrer, the window name, and storage. Its
   requests go through Vane's own scope, session, and rate limits.
 - **Access control with two accounts** — pages of one account are requested as
-  a second one to find records that are not checked for their owner.
-- **Passive and active auditing** — 79 built-in checks covering header and
+  a second one to find records that are not checked for their owner. Optionally
+  it is also tested whether the second account can change them.
+- **Passive and active auditing** — 90 built-in checks covering header and
   cookie hygiene, content security policy, CORS, credentials, JWT, reflected
   and stored XSS, error/boolean/time-based SQL injection, path traversal, open
   redirects, template and expression injection, GraphQL introspection and
-  suggestions, disclosure checks, and http method configuration.
+  suggestions, file upload, session IDs, password reset, web cache poisoning,
+  WebSockets, disclosure checks, and http method configuration.
 - **Out-of-band testing** — a self-hosted DNS/HTTP listener and 13 blind probes
   for SSRF, XXE, command injection, JNDI/gadget expressions, SSTI/SSI, and
   language code-injection families.
-- **Framing integrity** — intrusive Host-scope HTTP smuggling (CL.TE/TE.CL) and
-  client-side desync checks using exact raw request bytes.
+- **Framing integrity** — intrusive Host-scope HTTP smuggling (CL.TE, TE.CL,
+  disguised Transfer-Encoding, CL.0, HTTP/2 downgrade) and client-side desync checks using exact raw request bytes.
 - **Transport controls** — HTTP/1.1 and HTTP/2 (ALPN `h2` with HTTP/1.1
   fallback), opt-in cleartext `h2c`, rustls TLS with custom CA, mTLS, and TLS
   version bounds, upstream HTTP proxy chaining with Basic auth and `no_proxy`,
@@ -66,8 +69,9 @@ See [docs/01-feature-map.md](docs/01-feature-map.md) and
 - **Rust:** Cargo workspace declares `rust-version = "1.88"`. CI uses the stable
   toolchain.
 - **Platform:** Linux x86_64 is the tested platform. A prebuilt v0.1.0 binary
-  is published for Linux x86_64 (glibc 2.34+). macOS and Windows builds are not
-  currently tested in CI; build from source if needed.
+  is published for Linux x86_64 (glibc 2.34+). CI builds the program
+  on macOS and Windows but does not run the tests there. Browser mode does not
+  work on Windows.
 - **Local demos:** Python 3 for fixture targets under `examples/`.
 - **Container (optional):** Docker for the provided `Dockerfile`.
 
@@ -181,7 +185,7 @@ reports locally with the quick-start fixture above.
 | [docs/19-http2.md](docs/19-http2.md) | HTTP/2 transport |
 | [docs/20-proxy.md](docs/20-proxy.md) | HTTP proxy chaining |
 | [docs/21-rewrite.md](docs/21-rewrite.md) | Match/replace rewrite rules |
-| [docs/22-openapi.md](docs/22-openapi.md) | OpenAPI/Swagger API seeding |
+| [docs/22-openapi.md](docs/22-openapi.md) | API descriptions and recorded requests as seeds |
 
 ## Known limitations
 
@@ -190,21 +194,19 @@ reports locally with the quick-start fixture above.
   not been established.
 - **Platform coverage:** Linux x86_64 is the tested platform; prebuilt v0.1.0
   binaries exist only for Linux x86_64 (glibc 2.34+).
-- **API import:** one OpenAPI 3.x/Swagger 2.0 spec per scan, local `$ref`s only,
-  first server only, and JSON or form-urlencoded bodies. Postman, HAR, and
-  WSDL/SOAP import are not implemented. GraphQL operations are read from the
-  server's introspection answer, not from a schema file.
+- **API import:** one file of each kind per scan. OpenAPI: local `$ref`s only,
+  first server only, and JSON or form-urlencoded bodies. WSDL: version 1.1
+  without imported schemas. Scripts in Postman collections are not run.
 - **Browser and JavaScript scope:** without `--browser`, API calls are read
   from JavaScript source but pages are not rendered. Browser mode needs an
   installed Chrome or Chromium on Linux or macOS, does not run as root, and
-  covers DOM-based XSS from the page address only (not from messages, storage,
-  or the referrer).
+  finds stored values only where scripts read them with `getItem`.
 - **Extensions:** no scripting runtime or WASM check sandbox; Nuclei support
   covers a documented HTTP template subset only.
-- **Operations:** no distributed queue mode, Prometheus metrics export, or
-  multi-platform prebuilt release matrix yet.
-- **Access-control depth:** the two-account test reads pages (`GET`) only.
-  Whether one account can change another's data is not tested.
+- **Operations:** no distributed queue mode or Prometheus metrics export.
+- **Access-control depth:** changes by a second account are tested only with
+  `access_control.test_changes = true`, for text fields whose value is shown on
+  a page of the first account. Deletion is never tested.
 
 ## Contributing
 

@@ -8,6 +8,8 @@ All notable changes to Vane are documented in this file. The format follows
 
 ### Fixed
 
+- Requests sent as the second account no longer carry credentials that a script
+  of the first account had added to them.
 - SQL, NoSQL, and boolean injection findings must reproduce while all other
   scan traffic is paused. Errors caused by the application's own state, such as
   a table being rebuilt, are no longer reported as injection.
@@ -76,6 +78,21 @@ All notable changes to Vane are documented in this file. The format follows
 
 ### Added
 
+- Active checks: dangerous file upload, guessable session identifiers, exposed
+  password reset secrets, web cache poisoning and deception, and race
+  conditions. A passive check for password changes without the current password.
+- WebSockets are tested for connections from other sites, and their messages
+  for SQL and command injection.
+- Smuggling checks for disguised Transfer-Encoding headers, CL.0, and HTTP/2
+  requests that a front end rewrites as HTTP/1.1.
+- The two-account test can also try to change the first account's records and
+  puts them back (`access_control.test_changes`, off by default).
+- Seed requests from Postman collections, HAR files, WSDL files, and GraphQL
+  schemas (`--postman`, `--har`, `--wsdl`, `--graphql-schema`).
+- DOM-based XSS from messages, the referrer, the window name, and storage.
+- `--resume` goes on in the middle of the active audit instead of repeating it.
+- CI builds on Windows and macOS, and version tags produce release archives for
+  Linux, macOS, and Windows.
 - Browser mode (`--browser`, `[browser]`): pages are opened in an installed
   Chrome or Chromium, their scripts run, and their buttons are pressed. Every
   request goes through Vane's own HTTP stack, so scope, session, and limits

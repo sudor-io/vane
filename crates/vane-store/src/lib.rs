@@ -164,6 +164,12 @@ impl Store {
                 data BLOB NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS audit_progress (
+                run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                unit TEXT NOT NULL,
+                PRIMARY KEY (run_id, unit)
+            ) WITHOUT ROWID;
+
             CREATE TABLE IF NOT EXISTS checkpoints (
                 run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
                 key TEXT NOT NULL,
@@ -225,62 +231,34 @@ impl Store {
     /// exchanges as content-addressed blobs).
     pub fn save_findings(&self, run_id: i64, findings: &[Finding]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        for f in findings {
-            let key = fingerprint_key(f);
-            let cwe: Vec<String> = f.cwe.iter().cloned().collect();
-            let cwe_json = serde_json::to_string(&cwe)?;
-            let oast_json = serde_json::to_string(&f.oast)?;
-            tx.execute(
-                "INSERT INTO findings (
-                    run_id, fingerprint, issue_def_id, name, severity, confidence,
-                    url, parameter, detail, remediation, cwe_json, oast_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(run_id, fingerprint) DO UPDATE SET
-                    issue_def_id = excluded.issue_def_id,
-                    name = excluded.name,
-                    severity = excluded.severity,
-                    confidence = excluded.confidence,
-                    url = excluded.url,
-                    parameter = excluded.parameter,
-                    detail = excluded.detail,
-                    remediation = excluded.remediation,
-                    cwe_json = excluded.cwe_json,
-                    oast_json = excluded.oast_json",
-                params![
-                    run_id,
-                    key,
-                    f.issue_def_id as i64,
-                    f.name,
-                    f.severity.as_str(),
-                    confidence_str(f.confidence),
-                    f.url.as_str(),
-                    f.parameter,
-                    f.detail,
-                    f.remediation,
-                    cwe_json,
-                    oast_json,
-                ],
-            )?;
-            tx.execute(
-                "DELETE FROM finding_evidence WHERE run_id = ?1 AND fingerprint = ?2",
-                params![run_id, key],
-            )?;
-            for (seq, ex) in f.evidence.iter().enumerate() {
-                let request_blob = put_blob_tx(&tx, ex.request.raw())?;
-                let response_blob = match &ex.response {
-                    Some(resp) => Some(put_blob_tx(&tx, resp.raw())?),
-                    None => None,
-                };
-                tx.execute(
-                    "INSERT INTO finding_evidence
-                        (run_id, fingerprint, seq, request_blob, response_blob)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![run_id, key, seq as i64, request_blob, response_blob],
-                )?;
+        write_findings(&tx, run_id, findings)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record finished pieces of the active audit together with what they
+    /// found, so that an interrupted run can go on after them.
+    pub fn save_progress(&self, run_id: i64, units: &[String], findings: &[Finding]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        write_findings(&tx, run_id, findings)?;
+        {
+            let mut insert =
+                tx.prepare("INSERT OR IGNORE INTO audit_progress (run_id, unit) VALUES (?1, ?2)")?;
+            for unit in units {
+                insert.execute(params![run_id, unit])?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The pieces of the active audit `run_id` has finished.
+    pub fn progress(&self, run_id: i64) -> Result<HashSet<String>> {
+        let mut query = self
+            .conn
+            .prepare("SELECT unit FROM audit_progress WHERE run_id = ?1")?;
+        let units = query.query_map(params![run_id], |row| row.get(0))?;
+        Ok(units.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Mark `run_id` finished, recording page and finding counts.
@@ -325,7 +303,17 @@ impl Store {
             .run(run_id)?
             .ok_or_else(|| anyhow::anyhow!("run {run_id} does not exist"))?;
         let previous = self.previous_finished_run(&meta.target, run_id)?;
-        self.save_findings(run_id, findings)?;
+        // These replace what was saved along the way: grouping may have joined
+        // several findings into one.
+        let tx = self.conn.unchecked_transaction()?;
+        for table in ["finding_evidence", "findings", "audit_progress"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE run_id = ?1"),
+                params![run_id],
+            )?;
+        }
+        write_findings(&tx, run_id, findings)?;
+        tx.commit()?;
         self.finish_run(run_id, pages)?;
 
         let previous_findings = match &previous {
@@ -689,6 +677,64 @@ impl Store {
     }
 }
 
+fn write_findings(tx: &rusqlite::Transaction<'_>, run_id: i64, findings: &[Finding]) -> Result<()> {
+    for f in findings {
+        let key = fingerprint_key(f);
+        let cwe: Vec<String> = f.cwe.iter().cloned().collect();
+        let cwe_json = serde_json::to_string(&cwe)?;
+        let oast_json = serde_json::to_string(&f.oast)?;
+        tx.execute(
+            "INSERT INTO findings (
+                run_id, fingerprint, issue_def_id, name, severity, confidence,
+                url, parameter, detail, remediation, cwe_json, oast_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(run_id, fingerprint) DO UPDATE SET
+                issue_def_id = excluded.issue_def_id,
+                name = excluded.name,
+                severity = excluded.severity,
+                confidence = excluded.confidence,
+                url = excluded.url,
+                parameter = excluded.parameter,
+                detail = excluded.detail,
+                remediation = excluded.remediation,
+                cwe_json = excluded.cwe_json,
+                oast_json = excluded.oast_json",
+            params![
+                run_id,
+                key,
+                f.issue_def_id as i64,
+                f.name,
+                f.severity.as_str(),
+                confidence_str(f.confidence),
+                f.url.as_str(),
+                f.parameter,
+                f.detail,
+                f.remediation,
+                cwe_json,
+                oast_json,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM finding_evidence WHERE run_id = ?1 AND fingerprint = ?2",
+            params![run_id, key],
+        )?;
+        for (seq, ex) in f.evidence.iter().enumerate() {
+            let request_blob = put_blob_tx(tx, ex.request.raw())?;
+            let response_blob = match &ex.response {
+                Some(resp) => Some(put_blob_tx(tx, resp.raw())?),
+                None => None,
+            };
+            tx.execute(
+                "INSERT INTO finding_evidence
+                    (run_id, fingerprint, seq, request_blob, response_blob)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![run_id, key, seq as i64, request_blob, response_blob],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn put_blob_tx(tx: &rusqlite::Transaction<'_>, data: &[u8]) -> Result<String> {
     let hash = sha256_hex(data);
     tx.execute(
@@ -856,6 +902,30 @@ mod tests {
     fn schema_version_is_recorded() {
         let store = Store::open_in_memory().unwrap();
         assert_eq!(store.schema_version().unwrap(), "2");
+    }
+
+    #[test]
+    fn progress_is_kept_until_the_run_is_complete() {
+        let store = Store::open_in_memory().unwrap();
+        let run = store.start_run("http://t.test").unwrap();
+        let early = finding("http://t.test/a", "q", "early");
+        let units = ["one".to_string(), "two".into()];
+        store
+            .save_progress(run, &units, std::slice::from_ref(&early))
+            .unwrap();
+        store.save_progress(run, &units[..1], &[]).unwrap();
+        assert_eq!(store.progress(run).unwrap(), HashSet::from(units));
+        assert_eq!(store.load_findings(run).unwrap().len(), 1);
+
+        // The final list replaces what was saved on the way.
+        let last = finding("http://t.test/b", "q", "last");
+        store
+            .complete_run(run, 1, std::slice::from_ref(&last))
+            .unwrap();
+        let kept = store.run_findings(run).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].url.ends_with("/b"));
+        assert!(store.progress(run).unwrap().is_empty());
     }
 
     #[test]

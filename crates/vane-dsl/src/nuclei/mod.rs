@@ -27,7 +27,6 @@
 //! (or skipped by the lenient directory loader with a reason).
 
 mod expr;
-mod hashes;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;

@@ -319,3 +319,83 @@ cwe = ["CWE-639", "CWE-862"]
 phase = "A2"
 summary = "A page that belongs to one account is also returned to another account that has no link to it. Check on the server, for every request, that the signed-in user may read the requested record."
 references = ["https://owasp.org/Top10/A01_2021-Broken_Access_Control/"]
+
+[[def]]
+id = 9000430
+slug = "dangerous-file-upload"
+name = "Dangerous file upload"
+typical_severity = "high"
+cwe = ["CWE-434"]
+phase = "A3"
+summary = "Uploaded files are run by the server or shown as pages of the site. Accept only the file types you need, check the content and not just the name, store files under generated names outside the web root, and serve them as downloads or from a separate domain."
+references = ["https://owasp.org/www-community/vulnerabilities/Unrestricted_File_Upload"]
+
+[[def]]
+id = 9000431
+slug = "weak-session-id"
+name = "Guessable session identifier"
+typical_severity = "high"
+cwe = ["CWE-330", "CWE-340"]
+phase = "A2"
+summary = "Session identifiers follow a pattern, so the identifiers of other users can be guessed. Use the session handling of the framework, or at least 128 bits from a cryptographic random number generator."
+references = ["https://owasp.org/www-community/vulnerabilities/Insufficient_Session-ID_Length"]
+
+[[def]]
+id = 9000432
+slug = "password-reset-token-exposed"
+name = "Password reset secret returned to the requester"
+typical_severity = "high"
+cwe = ["CWE-640"]
+phase = "A2"
+summary = "The secret that authorises a new password is part of the answer to the reset request. Send it only to the address on file, make it random, let it expire quickly, and answer the same way for known and unknown accounts."
+references = ["https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html"]
+
+[[def]]
+id = 9000433
+slug = "password-change-without-current"
+name = "Password change without the current password"
+typical_severity = "low"
+cwe = ["CWE-620"]
+phase = "P1"
+summary = "The form for a new password does not ask for the current one. Whoever gets hold of an open session, or can forge a request, can lock the owner out. Ask for the current password before changing it."
+references = ["https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html"]
+
+[[def]]
+id = 9000434
+slug = "web-cache-poisoning"
+name = "Web cache poisoning"
+typical_severity = "high"
+cwe = ["CWE-349", "CWE-444"]
+phase = "A3"
+summary = "A request header changes the page, but the cache in front of the application does not treat pages that differ by it as different. One request makes the cache hand an attacker's version to every visitor. Ignore the header, or make it part of the cache key."
+references = ["https://owasp.org/www-community/attacks/Cache_Poisoning"]
+
+[[def]]
+id = 9000435
+slug = "web-cache-deception"
+name = "Web cache deception"
+typical_severity = "high"
+cwe = ["CWE-524", "CWE-525"]
+phase = "A3"
+summary = "The application answers an unknown address below a page with that page, and the cache stores it because the address looks like a static file. Answer unknown addresses with 404, and let the cache follow the Cache-Control header instead of the file extension."
+references = ["https://cwe.mitre.org/data/definitions/524.html"]
+
+[[def]]
+id = 9000436
+slug = "cross-site-websocket-hijacking"
+name = "Cross-site WebSocket hijacking"
+typical_severity = "high"
+cwe = ["CWE-1385"]
+phase = "A2"
+summary = "The WebSocket handshake relies on cookies and accepts connections started by other sites. A page of an attacker can open the connection as the visiting user, read its messages, and send its own. Check the Origin header, or require a token in the handshake."
+references = ["https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html"]
+
+[[def]]
+id = 9000437
+slug = "race-condition"
+name = "Race condition in a single-use action"
+typical_severity = "medium"
+cwe = ["CWE-362", "CWE-367"]
+phase = "A5"
+summary = "Several identical requests sent at the same moment all pass a check that should let only one through. Do the check and the change in one step, for example with a unique constraint, a conditional update, or a lock."
+references = ["https://owasp.org/www-community/pages/vulnerabilities/Race_Conditions"]

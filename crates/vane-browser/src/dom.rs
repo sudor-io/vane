@@ -5,12 +5,17 @@
 //! the problem, so the only proof is a browser: each part of the address is
 //! replaced by a payload that calls a function only this tab has, and a
 //! finding is that call.
+//!
+//! The same is done with what else a stranger can hand to a page: messages
+//! from another window, the referrer, and the window name. Values in the
+//! browser's storage are tested too; they need a second flaw to be filled in.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use anyhow::Result;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use vane_core::config::BrowserConfig;
 use vane_core::http::HttpExchange;
@@ -18,22 +23,31 @@ use vane_crawl::{CrawledPage, Scope};
 use vane_http::{HttpStack, SendPolicy};
 
 use crate::cdp::Browser;
+use crate::messages;
 use crate::tab::{Shared, Tab};
 use crate::{html_pages, is_route, shape};
 
 /// Parameters tested per page.
 const MAX_PARAMETERS: usize = 6;
+/// Pages on which the same stored value, or the referrer, is tested. Scripts
+/// shared by all pages usually do the same with it everywhere.
+const PAGES_PER_SOURCE: usize = 4;
+const MAX_STORED: usize = 8;
+const STRANGER: &str = "https://vane-other-site.test";
 
-/// A script of the page ran code taken from its address.
+/// A script of the page ran code taken from something others can set.
 #[derive(Debug, Clone)]
 pub struct DomFinding {
     /// The page as visited, without the payload.
     pub page: url::Url,
-    /// Address that runs the payload when opened.
+    /// Where the code was put, in words: "the URL fragment (after #)".
+    pub place: String,
+    /// Short name of the place, for example the parameter.
+    pub parameter: String,
+    /// What to do to see it happen.
     pub proof: String,
-    /// Parameter name; `None` for the whole fragment.
-    pub parameter: Option<String>,
-    pub in_fragment: bool,
+    /// The value has to be written by the page itself or by another flaw.
+    pub needs_foothold: bool,
     /// The document as the server sent it.
     pub exchange: Option<HttpExchange>,
 }
@@ -55,6 +69,85 @@ enum Place {
     Query(String),
     /// Parameter of a `#/route?name=value`.
     Route(String),
+    /// Messages with the shape the listeners of the page expect.
+    Message(Vec<Value>),
+    /// `local:key` or `session:key`, and the value found there.
+    Stored(String, Option<String>),
+    Referrer,
+    WindowName,
+}
+
+impl Place {
+    fn describe(&self) -> (String, String) {
+        match self {
+            Place::Fragment => ("the URL fragment (after #)".into(), "(fragment)".into()),
+            Place::Query(name) => (format!("URL parameter '{name}'"), name.clone()),
+            Place::Route(name) => (
+                format!("parameter '{name}' in the URL fragment"),
+                name.clone(),
+            ),
+            Place::Message(_) => (
+                "a message sent by another window (postMessage)".into(),
+                "(message)".into(),
+            ),
+            Place::Stored(place, _) => {
+                let (area, key) = place.split_once(':').unwrap_or(("", place));
+                (
+                    format!("the value '{key}' in the browser's {area} storage"),
+                    format!("({area} storage) {key}"),
+                )
+            }
+            Place::Referrer => (
+                "the address of the page the visitor came from (document.referrer)".into(),
+                "(referrer)".into(),
+            ),
+            Place::WindowName => ("the window name".into(), "(window name)".into()),
+        }
+    }
+
+    /// Whether the payload is part of a request, so that the server could
+    /// have sent it back.
+    fn in_address(&self) -> bool {
+        matches!(self, Place::Fragment | Place::Query(_) | Place::Route(_))
+    }
+}
+
+/// What the scripts of a page read, as `watch.js` noted it.
+fn other_places(state: &Value) -> Vec<Place> {
+    let mut out = Vec::new();
+    let listeners: Vec<&str> = state["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !listeners.is_empty() {
+        out.push(Place::Message(messages::shapes(&listeners)));
+    }
+    if state["referrer"] == true {
+        out.push(Place::Referrer);
+    }
+    if state["name"] == true {
+        out.push(Place::WindowName);
+    }
+    let stored = state["stored"].as_object().into_iter().flatten();
+    out.extend(
+        stored
+            .take(MAX_STORED)
+            .map(|(k, v)| Place::Stored(k.clone(), v.as_str().map(String::from))),
+    );
+    out
+}
+
+/// `payload` as a stored value of the same form as `old`.
+fn stored_value(old: Option<&str>, payload: &str) -> String {
+    match old.and_then(|o| serde_json::from_str::<Value>(o).ok()) {
+        Some(mut value) if value.is_object() || value.is_array() => {
+            messages::replace_texts(&mut value, payload);
+            value.to_string()
+        }
+        _ => payload.to_string(),
+    }
 }
 
 fn places(url: &url::Url) -> Vec<Place> {
@@ -112,10 +205,19 @@ fn build(url: &url::Url, place: &Place, payload: &str) -> String {
             )));
             url.to_string()
         }
+        _ => url.to_string(),
     }
 }
 
-/// Test the address parts of `visited` and of the HTML pages in `known`.
+/// One thing to do in a tab.
+enum Job {
+    /// Load the page and see what else its scripts read.
+    Survey(url::Url),
+    Test(url::Url, Place),
+}
+
+/// Test the address parts of `visited` and of the HTML pages in `known`, and
+/// whatever else the scripts of these pages read.
 #[allow(clippy::too_many_arguments)]
 pub async fn test_dom(
     cfg: &BrowserConfig,
@@ -128,14 +230,15 @@ pub async fn test_dom(
     cancel: &CancellationToken,
 ) -> Result<(Vec<DomFinding>, Option<String>)> {
     let mut shapes = HashSet::new();
-    let mut work: VecDeque<(url::Url, Place)> = VecDeque::new();
+    let mut work: VecDeque<Job> = VecDeque::new();
     // Pages whose own scripts read the address come first in `known`.
     for url in html_pages(known).into_iter().chain(visited.to_vec()) {
         if shapes.len() == cfg.max_pages {
             break;
         }
         if url.origin() == target.origin() && shapes.insert(shape(&url)) {
-            work.extend(places(&url).into_iter().map(|p| (url.clone(), p)));
+            work.extend(places(&url).into_iter().map(|p| Job::Test(url.clone(), p)));
+            work.push_back(Job::Survey(url));
         }
     }
     if work.is_empty() {
@@ -146,14 +249,42 @@ pub async fn test_dom(
     let work = Mutex::new(work);
     let found = Mutex::new(Vec::new());
     let number = AtomicUsize::new(1);
+    let tested: Mutex<HashMap<String, usize>> = Mutex::default();
     let workers = (0..cfg.tabs.clamp(1, 8)).map(|_| async {
         let mut tab = Tab::open(&browser, &shared).await?;
         while !cancel.is_cancelled() {
             let next = work.lock().unwrap().pop_front();
-            let Some((url, place)) = next else {
+            let Some(job) = next else {
                 break;
             };
-            match test_place(&mut tab, &url, &place, &number).await {
+            let (url, done) = match job {
+                Job::Survey(url) => {
+                    let read = survey(&mut tab, &url).await;
+                    let read = read.map(|places| {
+                        let mut tested = tested.lock().unwrap();
+                        let new = places.into_iter().filter(|place| {
+                            let (key, most) = match place {
+                                // The same listener acts the same anywhere.
+                                Place::Message(shapes) => (format!("{shapes:?}"), 1),
+                                Place::Stored(name, _) => (name.clone(), PAGES_PER_SOURCE),
+                                other => (format!("{other:?}"), PAGES_PER_SOURCE),
+                            };
+                            let count = tested.entry(key).or_default();
+                            *count += 1;
+                            *count <= most
+                        });
+                        let new: Vec<Job> = new.map(|p| Job::Test(url.clone(), p)).collect();
+                        work.lock().unwrap().extend(new);
+                        None
+                    });
+                    (url, read)
+                }
+                Job::Test(url, place) => {
+                    let hit = test_place(&mut tab, &url, &place, &number).await;
+                    (url, hit)
+                }
+            };
+            match done {
                 Ok(hit) => found.lock().unwrap().extend(hit),
                 Err(e) if browser.gone() => return Err(e),
                 Err(e) => tracing::debug!("browser: {url}: {e:#}"),
@@ -173,6 +304,84 @@ pub async fn test_dom(
     Ok((found, stopped))
 }
 
+async fn survey(tab: &mut Tab<'_>, url: &url::Url) -> Result<Vec<Place>> {
+    tab.goto(url.as_str()).await?;
+    let state = tab
+        .evaluate(
+            "(() => { const s = window[Symbol.for('vane')]; if (!s) return null; \
+             const m = window.onmessage; \
+             return {...s, messages: m ? [...s.messages, String(m)] : s.messages}; })()",
+        )
+        .await?;
+    Ok(other_places(&state))
+}
+
+/// Open the page with `payload` in `place`. Returns how to repeat it.
+async fn deliver(
+    tab: &mut Tab<'_>,
+    url: &url::Url,
+    place: &Place,
+    payload: &str,
+) -> (String, Result<()>) {
+    match place {
+        Place::Fragment | Place::Query(_) | Place::Route(_) => {
+            let address = build(url, place, payload);
+            let loaded = tab.goto(&address).await;
+            (format!("Open this address: {address}"), loaded)
+        }
+        Place::Message(shapes) => {
+            let sent: Vec<Value> = shapes
+                .iter()
+                .map(|shape| messages::fill(shape, payload))
+                .collect();
+            let proof = format!(
+                "From another site, open the page in a window or frame and send it one of these messages with postMessage: {}",
+                sent.iter().map(Value::to_string).collect::<Vec<_>>().join(" or ")
+            );
+            if let Err(e) = tab.goto(url.as_str()).await {
+                return (proof, Err(e));
+            }
+            // The sender is a real other window, and its origin a foreign one.
+            let script = format!(
+                "(() => {{ const f = document.createElement('iframe'); f.hidden = true; \
+                 document.documentElement.append(f); \
+                 for (const data of {}) window.dispatchEvent(new MessageEvent('message', \
+                 {{data, origin: '{STRANGER}', source: f.contentWindow}})); }})()",
+                Value::Array(sent)
+            );
+            (proof, tab.act(&script).await.map(|_| ()))
+        }
+        Place::Stored(name, old) => {
+            let value = stored_value(old.as_deref(), payload);
+            let proof = format!(
+                "Store this value and load the page: {}",
+                Value::from(value.as_str())
+            );
+            let loaded = tab.goto_with(url.as_str(), json!({ name: value })).await;
+            (proof, loaded)
+        }
+        Place::Referrer => {
+            let encoded: String =
+                url::form_urlencoded::byte_serialize(payload.as_bytes()).collect();
+            let from = format!("{STRANGER}/?q={}", encoded.replace('+', "%20"));
+            let loaded = tab.goto_from(url.as_str(), &from).await;
+            (
+                format!("Come to the page from this address: {from}"),
+                loaded,
+            )
+        }
+        Place::WindowName => {
+            let loaded = tab
+                .goto_with(url.as_str(), json!({ "name": payload }))
+                .await;
+            let proof = format!(
+                "Open the page from another site with window.open(address, name) and this name: {payload}"
+            );
+            (proof, loaded)
+        }
+    }
+}
+
 async fn test_place(
     tab: &mut Tab<'_>,
     url: &url::Url,
@@ -184,9 +393,8 @@ async fn test_place(
         let mut proven = None;
         for _ in 0..2 {
             let n = number.fetch_add(1, Ordering::Relaxed).to_string();
-            let address = build(url, place, &payload.replace('N', &n));
             tab.take_exchanges();
-            let loaded = tab.goto(&address).await;
+            let (proof, loaded) = deliver(tab, url, place, &payload.replace('N', &n)).await;
             if !tab.hits.contains(&n) {
                 loaded?;
                 proven = None;
@@ -201,20 +409,19 @@ async fn test_place(
                     .as_ref()
                     .is_some_and(|r| r.body_contains(call.as_bytes()))
             });
-            if returned {
+            if returned && place.in_address() {
                 return Ok(None);
             }
-            proven = Some((address, exchanges.into_iter().next()));
+            proven = Some((proof, exchanges.into_iter().next()));
         }
         if let Some((proof, exchange)) = proven {
+            let (words, parameter) = place.describe();
             return Ok(Some(DomFinding {
                 page: url.clone(),
+                place: words,
+                parameter,
                 proof,
-                parameter: match place {
-                    Place::Fragment => None,
-                    Place::Query(name) | Place::Route(name) => Some(name.clone()),
-                },
-                in_fragment: !matches!(place, Place::Query(_)),
+                needs_foothold: matches!(place, Place::Stored(..)),
                 exchange,
             }));
         }
@@ -250,6 +457,31 @@ mod tests {
         assert_eq!(
             build(&route, &Place::Route("q".into()), "v"),
             "http://t.test/#/search?q=v"
+        );
+    }
+
+    #[test]
+    fn what_scripts_read_becomes_places_to_test() {
+        let state = json!({
+            "messages": ["e => { out.innerHTML = e.data }"],
+            "stored": {"local:theme": "dark", "session:draft": null},
+            "referrer": true, "name": false, "planted": {}
+        });
+        let places = other_places(&state);
+        assert!(matches!(places[0], Place::Message(_)));
+        assert_eq!(places[1], Place::Referrer);
+        assert_eq!(
+            places[2..],
+            [
+                Place::Stored("local:theme".into(), Some("dark".into())),
+                Place::Stored("session:draft".into(), None)
+            ]
+        );
+        assert!(other_places(&Value::Null).is_empty());
+        assert_eq!(stored_value(Some("dark"), "P"), "P");
+        assert_eq!(
+            stored_value(Some(r#"{"a":"x","n":1,"l":["y"]}"#), "P"),
+            r#"{"a":"P","l":["P"],"n":1}"#
         );
     }
 }

@@ -21,6 +21,7 @@ pub fn all_active_checks() -> Vec<Box<dyn ActiveCheck>> {
     checks.extend(crate::smuggling::smuggling_checks());
     checks.extend(crate::active_extra::extra_active_checks());
     checks.extend(crate::active_more::more_active_checks());
+    checks.extend(crate::active_logic::logic_checks());
     checks
 }
 

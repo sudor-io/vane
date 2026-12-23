@@ -33,7 +33,8 @@ pub struct ScanConfig {
 }
 
 /// A second account, to test whether it can read the first one's pages.
-/// The test runs when any credential is set, and only sends GET requests.
+/// The test runs when any credential is set, and only sends GET requests
+/// unless `test_changes` is on.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AccessControlConfig {
@@ -47,6 +48,9 @@ pub struct AccessControlConfig {
     pub headers: BTreeMap<String, String>,
     /// Pages of the first account tested at most.
     pub max_pages: usize,
+    /// Also test whether the second account can change the first one's
+    /// records. Values are overwritten and then put back.
+    pub test_changes: bool,
 }
 
 impl Default for AccessControlConfig {
@@ -58,6 +62,7 @@ impl Default for AccessControlConfig {
             cookies: BTreeMap::new(),
             headers: BTreeMap::new(),
             max_pages: 200,
+            test_changes: false,
         }
     }
 }
@@ -159,15 +164,28 @@ impl Default for ScopeConfig {
 
 /// API description import settings.
 ///
-/// When `openapi` points at an OpenAPI 3.x or Swagger 2.0 document (JSON or
-/// YAML), scanning turns each operation into a seed request before crawling
-/// and audits those responses like any other page.
+/// Each file named here is turned into seed requests before crawling, and
+/// their responses are audited like any other page. Requests always go to the
+/// scan target. Cookies and `Authorization` headers in the files are left
+/// out: the scan's own session is used.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ApiConfig {
     /// Path to an OpenAPI 3.x or Swagger 2.0 spec file. None disables API
     /// seeding.
     pub openapi: Option<String>,
+    /// Path to a Postman collection (format 2.0 or 2.1).
+    pub postman: Option<String>,
+    /// Path to a HAR file: traffic saved from a browser or proxy.
+    pub har: Option<String>,
+    /// Path to a WSDL 1.1 description of a SOAP service.
+    pub wsdl: Option<String>,
+    /// Path to a GraphQL schema: `.graphql` text, or a saved introspection
+    /// answer in JSON.
+    pub graphql_schema: Option<String>,
+    /// Address of the GraphQL service, absolute or relative to the target.
+    /// Default: `/graphql`.
+    pub graphql_url: Option<String>,
 }
 
 /// Ordered request/response match-replace rules applied by the HTTP stack.
@@ -989,8 +1007,18 @@ impl ScanConfig {
             out.rewrite.rules = overlay.rewrite.rules.clone();
         }
 
-        if overlay.api.openapi != od.api.openapi {
-            out.api.openapi = overlay.api.openapi.clone();
+        let (api, file) = (&mut out.api, &overlay.api);
+        for (kept, new) in [
+            (&mut api.openapi, &file.openapi),
+            (&mut api.postman, &file.postman),
+            (&mut api.har, &file.har),
+            (&mut api.wsdl, &file.wsdl),
+            (&mut api.graphql_schema, &file.graphql_schema),
+            (&mut api.graphql_url, &file.graphql_url),
+        ] {
+            if new.is_some() {
+                kept.clone_from(new);
+            }
         }
         out
     }

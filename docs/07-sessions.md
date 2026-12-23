@@ -273,7 +273,22 @@ page it can see leads there and the page is refused without a login. The
 finding is firm when the content names the first account (`session.username`),
 and otherwise tentative: check whether the second account is meant to read it.
 
-Only `GET` requests are sent, and nothing is submitted as the second account.
+By default only `GET` requests are sent, and nothing is submitted as the second
+account.
+
+To test changes as well, set `test_changes = true` under `[access_control]`.
+For forms and API calls of the first account that write text, Vane then
+
+1. sends the request as the first account with a random word in one field,
+2. looks for a page only the first account is led to that shows the word,
+3. sends the request as the second account with another word, and
+4. reports the problem if the page now shows the second word instead.
+
+Afterwards the first account sends the original request again. The finding says
+whether that worked. Requests that delete something, that contain a password,
+or that log in or register are left out. Use this with test accounts only:
+records are really changed for a moment, and mails or other effects of saving
+them do happen.
 
 ### Pre-seeded cookies
 

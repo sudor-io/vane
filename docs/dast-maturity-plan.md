@@ -9,12 +9,13 @@ It was produced from a code-level gap analysis of v0.1.0.
 | Phase | Status |
 |---|---|
 | 1 — Accuracy | Done |
-| 2 — Engine | Done, except per-item checkpointing of the active phase for resume (an interrupted active phase still restarts from the beginning; partial findings are now reported) |
+| 2 — Engine | Done, including resume in the middle of the active audit |
 | 3 — Attack surface | Done |
-| 4 — Authentication | Done for single-step form/JSON logins, tokens, and static headers; multi-step recorded login sequences remain open |
+| 4 — Authentication | Done, including multi-step logins, one-time codes, and form tokens that expire |
 | 5 — Coverage | Done for the listed checks |
-| 6 — Modern applications | JavaScript API calls and GraphQL introspection done; browser crawling, DOM XSS, Postman/HAR import, and access-control testing not started |
-| Validation | Harness, matrices, and scorer in `bench/`; no scorecard has been recorded yet |
+| 6 — Modern applications | Done for the listed features |
+| 7 — Logic and protocol checks | Written; not yet tried on practice applications |
+| Validation | Harness, matrices, and scorer in `bench/`; the additions of phases 6 and 7 still have to be measured |
 
 Each phase lists the defects it closes (numbered as in the gap analysis) and
 the acceptance criteria that must hold before the phase is considered done.
@@ -82,14 +83,28 @@ Done:
 - Browser crawling and DOM XSS, proven by execution.
 - Static JavaScript endpoint extraction.
 - Multi-step logins, one-time codes, and form tokens that expire.
-- Access control tested with a second account (reading).
+- Access control tested with a second account, for reading and changing.
+- DOM XSS from messages, storage, the referrer, and the window name.
+- Import of Postman collections, HAR files, WSDL, and GraphQL schemas.
 
 Follow-up:
 
-- Postman / HAR / GraphQL-schema import.
-- Access control for requests that change data.
-- Hosted OAST deployment recipe with HTTPS and SMTP listeners; more smuggling
-  variants (TE.TE obfuscation, H2 downgrade, CL.0, pause-based).
+- Hosted OAST deployment recipe with HTTPS and SMTP listeners.
+
+## Phase 7 — Logic and protocol checks
+
+Written:
+
+- File upload, guessable session identifiers, password reset, password change
+  without the current password, web cache poisoning and deception, WebSocket
+  hijacking and message injection, race conditions.
+- Smuggling with disguised Transfer-Encoding headers, CL.0, and HTTP/2
+  downgrades.
+
+Follow-up:
+
+- Pause-based smuggling, which needs about a minute of waiting per host.
+- Tests on Windows and macOS, beyond building there.
 
 ## Validation (throughout)
 

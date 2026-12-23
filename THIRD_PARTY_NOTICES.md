@@ -34,6 +34,7 @@ Direct dependencies (normal build dependencies of workspace members; dev-only de
 | `hyper-util` | `0.1.21` | `MIT` | https://github.com/hyperium/hyper-util |
 | `regex` | `1.13.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex |
 | `rmcp` | `3.14.0` | `Apache-2.0` | https://github.com/modelcontextprotocol/rust-sdk/ |
+| `roxmltree` | `0.20.0` | `MIT OR Apache-2.0` | https://github.com/RazrFalcon/roxmltree |
 | `rusqlite` | `0.37.0` | `MIT` | https://github.com/rusqlite/rusqlite |
 | `rustls` | `0.23.49` | `Apache-2.0 OR ISC OR MIT` | https://github.com/rustls/rustls |
 | `schemars` | `1.2.3` | `MIT` | https://github.com/GREsau/schemars |
@@ -218,6 +219,7 @@ Direct dependencies (normal build dependencies of workspace members; dev-only de
 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | https://github.com/briansmith/ring |
 | `rmcp` | `3.14.0` | `Apache-2.0` | https://github.com/modelcontextprotocol/rust-sdk/ |
 | `rmcp-macros` | `3.14.0` | `Apache-2.0` | https://github.com/modelcontextprotocol/rust-sdk/ |
+| `roxmltree` | `0.20.0` | `MIT OR Apache-2.0` | https://github.com/RazrFalcon/roxmltree |
 | `rusqlite` | `0.37.0` | `MIT` | https://github.com/rusqlite/rusqlite |
 | `rusticata-macros` | `4.1.0` | `MIT/Apache-2.0` | https://github.com/rusticata/rusticata-macros.git |
 | `rustix` | `1.1.6` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/rustix |

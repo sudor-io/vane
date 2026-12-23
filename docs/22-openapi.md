@@ -11,6 +11,9 @@ transport, passive and active assessment, OAST, storage, and reporting workflow
 as crawled pages. This lets you assess unlinked API endpoints without manually
 building requests.
 
+Requests can also be taken from [other files](#other-formats): Postman
+collections, HAR files, WSDL descriptions of SOAP services, and GraphQL schemas.
+
 ---
 
 ## Quick start
@@ -512,6 +515,52 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 
 ---
 
+## Other formats
+
+| File | Flag | Preset key in `[api]` |
+|---|---|---|
+| Postman collection, format 2.0 or 2.1 | `--postman` | `postman` |
+| HAR file, saved from a browser's network panel or a proxy | `--har` | `har` |
+| WSDL 1.1 description of a SOAP service | `--wsdl` | `wsdl` |
+| GraphQL schema as text, or a saved introspection answer | `--graphql-schema` | `graphql_schema` |
+
+```sh
+vane scan https://api.example.test/ \
+  --postman ./shop.postman_collection.json \
+  --graphql-schema ./schema.graphql --graphql-url /api/graphql \
+  --out reports/api-scan
+```
+
+The files can be combined. What applies to all of them:
+
+- Requests go to the host of the scan target, whatever host the file names.
+- `Cookie` and `Authorization` headers in the files are left out, since they
+  belong to a login that may have ended. Configure a [session](07-sessions.md)
+  or `[http.headers]` instead.
+- The [rules for state-changing operations](#state-changing-operations) apply.
+  The request to `session.login_url` is not repeated.
+
+**Postman:** Variables are filled in from the collection and its folders.
+Others get a sample value, and one at the start of an address, such as
+`{{baseUrl}}`, stands for the target. If the collection calls several hosts by
+name, only the target's requests are used, or, if it is not among them, those
+of the host named most often. Scripts, environments, and `Authorization`
+settings are not used. Files for upload are replaced by a small text file.
+
+**HAR:** Only requests to the host of the target are used, each once. Images,
+styles, and scripts are skipped. HAR files often contain passwords and session
+cookies in clear text, so keep them out of version control.
+
+**WSDL:** One envelope is built for every operation with a SOAP 1.1 or 1.2
+binding, with sample values from the types in the file. Schemas loaded with
+`import` or `include` are not fetched, so put them into the file.
+
+**GraphQL:** Operations are built from the schema the same way as from the
+server's introspection answer. This helps where introspection is turned off.
+The address of the service is `/graphql` unless `--graphql-url` names another.
+
+---
+
 ## Current API import limitations
 
 - **One spec per scan:** `api.openapi` accepts a single spec path. Multiple
@@ -537,13 +586,11 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 - **No automatic auth generation:** Security schemes, OAuth flows, and API keys
   are not converted into credentials or login exchanges automatically. Use
   sessions, rewrite rules, explicit header parameters, or mTLS configuration.
-- **No other description formats:** Postman collections, HAR files, WSDL/SOAP,
-  and GraphQL schemas are not imported.
 - **No API-specific vulnerability checks:** Imported operations are audited by
-  the shared passive/active check corpus. Full BOLA/IDOR, mass-assignment, or
-  schema-aware GraphQL operation testing are not automated in the current
-  preview.
-- **MCP/CLI surface:** CLI exposes `--openapi` on `scan`; MCP/preset scans can
+  the shared passive/active check corpus. Mass assignment is not
+  tested. Access control is tested with a second account.
+- **MCP/CLI surface:** CLI exposes `--openapi` and the flags for the other
+  formats on `scan`; MCP/preset scans can
   inherit `api.openapi` from preset TOML. There is no separate MCP tool argument
   for API descriptions beyond preset configuration.
 

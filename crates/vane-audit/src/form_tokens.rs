@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use regex::Regex;
-use vane_core::active::{AuditHttp, RawProbeOutcome};
+use vane_core::active::{AuditHttp, H2Probe, H2ProbeOutcome, RawProbeOutcome};
 use vane_core::http::{Request, Response};
 use vane_crawl::CrawledPage;
 use vane_http::{HttpStack, SendPolicy};
@@ -385,6 +385,15 @@ impl AuditHttp for FormTokens<'_> {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<RawProbeOutcome>> + Send + 'b>> {
         self.inner.send_raw(url, payload, timeout)
+    }
+
+    fn send_h2<'b>(
+        &'b self,
+        url: url::Url,
+        probe: H2Probe,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<H2ProbeOutcome>> + Send + 'b>> {
+        self.inner.send_h2(url, probe, timeout)
     }
 }
 

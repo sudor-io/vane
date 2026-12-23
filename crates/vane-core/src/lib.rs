@@ -8,6 +8,7 @@ pub mod active;
 pub mod check;
 pub mod config;
 pub mod derive;
+pub mod hashes;
 pub mod http;
 pub mod insertion;
 pub mod issue;

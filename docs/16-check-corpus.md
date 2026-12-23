@@ -33,7 +33,12 @@ transport connectivity, and OAST availability.
 | CORS active probes | `2098689`, `9000305`, `9000306` | `A1` | Light | Credentialed cross-origin response headers |
 | Platform exposure (HTTP `PUT`, backup/source, GraphQL) | `9000307`, `9000308`, `9000309`, `9000310`, `9000311` | `A2` | Light | Discovered paths / GraphQL-looking requests |
 | Out-of-band blind checks (SSRF, XXE, command injection, JNDI, OGNL/SpEL, SSTI/SSI, language code injection) | `3146256`, `1049600`, `1048832`, `3146240`, `1052448`, `1052800`, `9000312`, `1051648`, `1051904`, `1052160`, `1052416`, `1052432` | `A2`/`A3` | Medium (or custom OAST profile) | Target reachability to OAST listener |
-| Intrusive framing checks | `9000200`, `9000201`, `9000202` | `A5` | Intrusive | Explicit authorization; raw HTTP/1.1 connectivity |
+| File upload | `9000430` | `A3` | Medium | Upload forms, and an address at which the file can be found again |
+| Session IDs and password reset | `9000431`, `9000432`, `9000433` | `A2`, `P1` | Light / Passive | Cookies set for new visitors; reset and password forms |
+| Web caches | `9000434`, `9000435` | `A3` | Medium | Responses with cache headers |
+| WebSockets | `9000436` | `A2` | Light | Addresses in crawled scripts; a session cookie |
+| Race conditions | `9000437` | `A5` | Intrusive | Requests for something that can be used once |
+| Intrusive framing checks | `9000200`–`9000205` | `A5` | Intrusive | Explicit authorization; raw connections to the target |
 | Custom YAML checks | User-selected or `9000001` | User phase | Depends on phase/profile | Valid YAML and catalog rule reference |
 | Nuclei HTTP templates | Per-template deterministic IDs | Template phase (default `A2`) | Depends on phase/profile | Supported template subset and template metadata |
 
@@ -516,28 +521,26 @@ For diagnostics that span multiple features, see the
 - **Heuristic checks require validation:** Header, signature, differential, and
   timing checks provide evidence, not proof of exploitability. Review reports and
   reproduce key findings.
-- **No headless browser execution:** Content or inputs visible only after
-  client-side JavaScript execution are not rendered automatically.
+- **Browser execution is optional:** Content or inputs visible only after
+  client-side JavaScript execution need `--browser`.
 - **Input derivation scope:** Automatic derivation supports query parameters,
-  form-urlencoded bodies, cookies, top-level JSON string and number values,
-  eligible headers, entire bodies, and path filenames. Multipart, XML-specific,
-  and GraphQL-aware input derivation are not automatic; seed or manually target
-  requests where needed.
-- **Discovery scope:** Same-origin HTML crawling, robots/sitemaps, and one
-  OpenAPI/Swagger description per scan. No wordlist content discovery or form
-  auto-submission beyond discovered requests and API operations.
-- **GraphQL coverage:** Checks trigger on GraphQL-looking requests; there is no
-  automatic GraphQL endpoint discovery or schema-aware operation generation.
+  form-urlencoded, multipart, JSON, and XML bodies, GraphQL string arguments,
+  cookies, eligible headers, entire bodies, and path segments.
+- **Discovery scope:** Same-origin crawling with form submission,
+  robots/sitemaps, API calls in scripts, and one imported file of each kind
+  per scan. No wordlist content discovery.
+- **GraphQL coverage:** Operations are generated from the server's introspection
+  answer or from a schema file.
 - **Backup/source coverage:** Uses a small fixed set of common suffixes and
   paths; not a replacement for comprehensive content discovery.
 - **JWT coverage:** Basic unsigned-token, weak-HMAC, and unverified-signature
   scenarios only; advanced key-trust attacks are not included.
 - **Timing checks:** Rely on response timing and can be affected by load,
   intermediaries, or WAF behavior.
-- **Framing coverage:** Intrusive HTTP/1.1 probes target the first observed page
-  path per host and do not test HTTP/2 framing or perform exploitation.
-- **No access-control automation:** Broad BOLA/IDOR and full
-  authorization-differential testing are not included in the current preview.
+- **Framing coverage:** Intrusive probes target the first observed page path per
+  host (CL.0 also a few static ones). Pause-based smuggling is not tested.
+- **Access control:** Tested only with a second account; see
+  [Authenticated Scanning](07-sessions.md#testing-access-control-with-two-accounts).
 
 ---
 

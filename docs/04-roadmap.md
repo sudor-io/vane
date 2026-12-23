@@ -19,7 +19,8 @@ The current release provides:
 
 - Same-origin web crawling with configurable depth, page, time, and rate
   limits.
-- OpenAPI 3.x and Swagger 2.0 API description seeding.
+- Seed requests from OpenAPI 3.x and Swagger 2.0 descriptions, Postman
+  collections, HAR files, WSDL files, and GraphQL schemas.
 - Passive and tiered active assessment across headers, cookies, CORS,
   credentials, CSRF, JWTs, reflected and stored XSS, SQL injection, path
   traversal, open redirects, template/expression injection, GraphQL exposure,
@@ -109,10 +110,10 @@ scope.
 | Theme | Planned focus | Status |
 |---|---|---|
 | **Validation and benchmarking** | Vulnerable-lab test environments, reproducible scoring, coverage matrices, calibration review, and regression gates. | Planned / in progress |
-| **Platform and release hardening** | Additional prebuilt platforms (including Linux ARM64, macOS, and Windows), software bill of materials, build provenance, and container usage guidance. | Planned |
-| **API and application modeling** | Additional API description formats and request collections, such as Postman collections, HAR files, WSDL/SOAP, and GraphQL schemas. | Evaluating |
+| **Platform and release hardening** | Release archives for macOS and Windows are built automatically from the next version tag on; Linux ARM64, tests on all platforms, software bill of materials, build provenance, and container usage guidance. | In progress |
+| **API and application modeling** | Import of Postman collections, HAR files, WSDL, and GraphQL schemas is available; further formats such as gRPC descriptions. | Evaluating |
 | **Modern application discovery** | Browser mode and static JavaScript endpoint extraction are available; deeper coverage of single-page applications. | In progress |
-| **Access-control testing** | Reading is tested with two accounts; testing requests that change data. | In progress |
+| **Access-control testing** | Reading and, on request, changing data are tested with two accounts; more than two roles. | In progress |
 | **Rule coverage and tuning** | Continued expansion of built-in check coverage, tuning guidance, and safer defaults for production-like environments. | Planned |
 | **Reporting and operations** | Richer machine-readable progress, coverage summaries, metrics export, and broader verification/retest workflow support. | Evaluating |
 | **Automation and extensibility** | Expanded MCP tooling, additional fuzzing workflows, and sandboxed extension options after the declarative check surface is established. | Evaluating |
@@ -200,8 +201,7 @@ preview does not include:
 - Mobile app testing or network-layer vulnerability scanning.
 - Exploit generation or automated exploitation.
 - Distributed scan queues or multi-node orchestration.
-- Postman/HAR/WSDL/SOAP/GraphQL schema import.
-- Access-control tests that change data.
+- Tests whether a second account can delete data.
 - HTTP/3/QUIC, SOCKS proxies, or environment-variable proxy auto-discovery.
 - Prometheus metrics export or built-in ticketing integrations.
 

@@ -940,10 +940,10 @@ fn call_function(name: &str, args: &[Expr], vars: &BTreeMap<String, Value>) -> R
         }
         "to_lower" | "tolower" => Ok(Value::Str(text(0, "to_lower")?.to_lowercase())),
         "to_upper" | "toupper" => Ok(Value::Str(text(0, "to_upper")?.to_uppercase())),
-        "md5" => Ok(Value::Str(super::hashes::md5_hex(
+        "md5" => Ok(Value::Str(vane_core::hashes::md5_hex(
             text(0, "md5")?.as_bytes(),
         ))),
-        "sha1" => Ok(Value::Str(super::hashes::sha1_hex(
+        "sha1" => Ok(Value::Str(vane_core::hashes::sha1_hex(
             text(0, "sha1")?.as_bytes(),
         ))),
         "sha512" => {
@@ -953,7 +953,7 @@ fn call_function(name: &str, args: &[Expr], vars: &BTreeMap<String, Value>) -> R
             ))
         }
         "mmh3" => Ok(Value::Str(
-            super::hashes::mmh3_32(text(0, "mmh3")?.as_bytes()).to_string(),
+            vane_core::hashes::mmh3_32(text(0, "mmh3")?.as_bytes()).to_string(),
         )),
         "base64_py" => {
             // Python's base64.encodebytes: standard alphabet, 76-char lines,
@@ -1169,7 +1169,7 @@ fn hmac_hex(algo: &str, key: &[u8], data: &[u8]) -> Result<String> {
     }
     let hash = |input: &[u8]| -> Result<Vec<u8>> {
         Ok(match algo {
-            "sha1" => hex_to_bytes(&super::hashes::sha1_hex(input)),
+            "sha1" => hex_to_bytes(&vane_core::hashes::sha1_hex(input)),
             "sha256" => Sha256::digest(input).to_vec(),
             other => bail!("hmac: unsupported algorithm '{other}' (sha1, sha256)"),
         })
@@ -1509,7 +1509,7 @@ mod tests {
         assert_eq!(interpolate("{{10 - 3 * 2}}", &v).unwrap(), "4");
         assert_eq!(
             interpolate("{{md5({{num}})}}", &v).unwrap(),
-            super::super::hashes::md5_hex(b"7")
+            vane_core::hashes::md5_hex(b"7")
         );
         let known: HashSet<String> = ["num"].iter().map(|s| s.to_string()).collect();
         validate_placeholders("x {{md5({{num}})}} y", &known).unwrap();

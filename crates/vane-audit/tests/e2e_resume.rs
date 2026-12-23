@@ -55,11 +55,14 @@ fn percent_decode(s: &str) -> String {
 struct Fixture {
     base: String,
     robots_requests: Arc<AtomicUsize>,
+    all_requests: Arc<AtomicUsize>,
 }
 
 async fn fixture() -> Fixture {
     let robots_requests = Arc::new(AtomicUsize::new(0));
     let robots_srv = robots_requests.clone();
+    let all_requests = Arc::new(AtomicUsize::new(0));
+    let all_srv = all_requests.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -68,6 +71,7 @@ async fn fixture() -> Fixture {
                 continue;
             };
             let robots = robots_srv.clone();
+            all_srv.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 let mut total = 0;
@@ -111,6 +115,7 @@ async fn fixture() -> Fixture {
     Fixture {
         base: format!("http://{}:{}/", addr.ip(), addr.port()),
         robots_requests,
+        all_requests,
     }
 }
 
@@ -288,4 +293,58 @@ async fn resume_after_passive_reloads_findings_and_skips_passive() {
     );
     assert!(store.phase_done(unfinished.id, "active").unwrap());
     assert!(store.unfinished_run(&fx.base).unwrap().is_none());
+}
+
+/// Stopped in the middle of the active audit, a scan goes on with the checks
+/// that had not finished, and still reports everything.
+#[tokio::test]
+async fn resume_goes_on_in_the_middle_of_the_active_audit() {
+    let fx = fixture().await;
+    let store = Store::open_in_memory().unwrap();
+    let cancel = CancellationToken::new();
+    let (stop, seen) = (cancel.clone(), fx.all_requests.clone());
+    tokio::spawn(async move {
+        while seen.load(Ordering::SeqCst) < 300 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        stop.cancel();
+    });
+    let first = run_resumable_scan(
+        fx.base.parse().unwrap(),
+        ScanConfig::default(),
+        &store,
+        false,
+        cancel,
+        |_| {},
+    )
+    .await;
+    assert!(first.is_err(), "the scan must be stopped before its end");
+    let unfinished = store.unfinished_run(&fx.base).unwrap().unwrap();
+    let done = store.progress(unfinished.id).unwrap().len();
+    assert!(done > 0, "finished checks must be remembered");
+
+    let progress: Arc<Mutex<Vec<String>>> = Arc::default();
+    let progress_log = progress.clone();
+    let outcome = run_resumable_scan(
+        fx.base.parse().unwrap(),
+        ScanConfig::default(),
+        &store,
+        true,
+        CancellationToken::new(),
+        move |msg| progress_log.lock().unwrap().push(msg),
+    )
+    .await
+    .unwrap();
+    let log = progress.lock().unwrap().join("\n");
+    assert!(
+        log.contains(&format!(
+            "{done} unit(s) of the active audit are already done"
+        )),
+        "{log}"
+    );
+    assert!(has_xss(&outcome.scan.findings));
+    assert!(xss_stored(
+        &store.run_findings(outcome.recorded.run.id).unwrap()
+    ));
+    assert!(store.progress(outcome.recorded.run.id).unwrap().is_empty());
 }

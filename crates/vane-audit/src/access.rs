@@ -15,7 +15,10 @@ use vane_core::http::{HttpExchange, Request, Response};
 use vane_core::issue::{Confidence, Finding, Severity};
 use vane_core::ScanConfig;
 use vane_crawl::{looks_like_logout, request_key, CrawlLimits, SiteMap};
-use vane_http::{HttpStack, SendPolicy};
+use vane_http::{HttpStack, SendPolicy, StackAuditHttp};
+
+use crate::access_changes::{self, Accounts};
+use crate::form_tokens::FormTokens;
 
 const ACCESS_DEF: u32 = 9000429;
 /// Requested at the same time.
@@ -63,6 +66,38 @@ fn second_config(config: &ScanConfig) -> ScanConfig {
     out.http.headers.retain(|name, _| !identifies(name));
     out.http.headers.extend(other.headers.clone());
     out
+}
+
+/// `request` without the credentials of the account it was recorded with.
+/// Scripts of a page add them themselves, for example as `Authorization`.
+fn without_identity(request: &Request, config: &ScanConfig) -> Request {
+    let raw = request.raw();
+    let end = request.parsed().head.end.min(raw.len());
+    let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+    let identifies = |line: &str| {
+        let name = line.split(':').next().unwrap_or("").trim();
+        if name.is_empty() {
+            return false; // the end of the headers
+        }
+        ["authorization", "cookie", "x-api-key"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+            || name.eq_ignore_ascii_case(&config.session.token_header)
+            || config
+                .access_control
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(name))
+    };
+    let kept: Vec<&str> = head
+        .split("\r\n")
+        .enumerate()
+        .filter(|(n, line)| *n == 0 || !identifies(line))
+        .map(|(_, line)| line)
+        .collect();
+    let mut out = kept.join("\r\n").into_bytes();
+    out.extend_from_slice(&raw[end..]);
+    Request::from_raw(request.url.clone(), bytes::Bytes::from(out))
 }
 
 /// No account at all.
@@ -165,7 +200,8 @@ pub async fn findings(
                 if cancel.is_cancelled() {
                     return None;
                 }
-                test(request, stacks, policy, seen, name, catalog).await
+                let foreign = without_identity(request, config);
+                test(request, &foreign, stacks, policy, seen, name, catalog).await
             }
         })
         .buffer_unordered(PARALLEL)
@@ -173,12 +209,92 @@ pub async fn findings(
         .await;
     let mut found: Vec<Finding> = found.into_iter().flatten().collect();
     found.sort_by(|a, b| a.url.cmp(&b.url));
+    if config.access_control.test_changes && !cancel.is_cancelled() {
+        found.extend(
+            changes(
+                config,
+                sitemap,
+                &stacks,
+                policy,
+                &linked,
+                catalog,
+                cancel,
+                on_progress,
+            )
+            .await,
+        );
+    }
     on_progress(format!("access control: {} finding(s)", found.len()));
     Ok(found)
 }
 
+/// Records of the first account the second one can overwrite.
+#[allow(clippy::too_many_arguments)]
+async fn changes(
+    config: &ScanConfig,
+    sitemap: &SiteMap,
+    stacks: &Stacks<'_>,
+    policy: &SendPolicy,
+    linked: &HashSet<String>,
+    catalog: &dyn Catalog,
+    cancel: &CancellationToken,
+    on_progress: &impl Fn(String),
+) -> Vec<Finding> {
+    let all = [stacks.first, &stacks.second, &stacks.nobody];
+    let plain = all.map(|stack| StackAuditHttp::new(stack, policy.clone()));
+    let [first, second, nobody] =
+        [0, 1, 2].map(|n| FormTokens::new(&plain[n], all[n], policy.clone(), &sitemap.pages));
+    let accounts = Accounts {
+        first: &first,
+        second: &second,
+        nobody: &nobody,
+    };
+    let for_others = |r: &Request| without_identity(r, config);
+    let (tested, changed) =
+        access_changes::find(&sitemap.pages, linked, &accounts, for_others, cancel).await;
+    on_progress(format!(
+        "access control: tried to change what {tested} request(s) of the first account write"
+    ));
+    let def = catalog.lookup(ACCESS_DEF);
+    changed
+        .into_iter()
+        .map(|c| {
+            let mut detail = format!(
+                "The second account can overwrite a record of the first one. It sent this request with another value in '{}', and {}, a page only the first account is led to, then showed that value instead of the first account's.",
+                c.field, c.page
+            );
+            if c.anybody {
+                detail.push_str(" The same request also works without any login.");
+            }
+            detail.push_str(match c.restored {
+                true => " The first account then wrote its own value back.",
+                false => " The first account's value could not be written back: check this record.",
+            });
+            Finding {
+                issue_def_id: ACCESS_DEF,
+                name: def
+                    .as_ref()
+                    .map_or_else(|| "Broken access control".into(), |d| d.name.clone()),
+                severity: Severity::High,
+                confidence: Confidence::Certain,
+                detail,
+                remediation: def.as_ref().map(|d| d.summary.clone()).unwrap_or_default(),
+                url: c.request.url.clone(),
+                parameter: Some(c.field),
+                evidence: c.evidence,
+                oast: vec![],
+                cwe: def
+                    .iter()
+                    .flat_map(|d| d.cwe.iter().cloned())
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
 async fn test(
     request: &Request,
+    foreign: &Request,
     stacks: &Stacks<'_>,
     policy: &SendPolicy,
     seen: &Words,
@@ -199,7 +315,7 @@ async fn test(
     if own.is_empty() {
         return None; // nothing here that the second account does not see anyway
     }
-    let theirs = stacks.second.send(request.clone(), policy).await.ok()?;
+    let theirs = stacks.second.send(foreign.clone(), policy).await.ok()?;
     let received = words(&theirs);
     // The first account's name may be in the page header only.
     let content: Words = own
@@ -212,7 +328,7 @@ async fn test(
         return None;
     }
     // Everybody may read it.
-    let public = stacks.nobody.send(request.clone(), policy).await.ok()?;
+    let public = stacks.nobody.send(foreign.clone(), policy).await.ok()?;
     if is_document(&public) && share(wanted, &words(&public)) >= SAME {
         return None;
     }
@@ -246,7 +362,7 @@ async fn test(
         url: request.url.clone(),
         parameter: None,
         evidence: vec![
-            HttpExchange::observed(request.clone(), theirs),
+            HttpExchange::observed(foreign.clone(), theirs),
             HttpExchange::observed(request.clone(), one),
         ],
         oast: vec![],
@@ -259,6 +375,17 @@ async fn test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_credentials_are_taken_out() {
+        let url: url::Url = "http://t.test/a".parse().unwrap();
+        let raw = "POST /a HTTP/1.1\r\nHost: t.test\r\nauthorization: Bearer A\r\nX-B: c\r\n\r\nCookie: body";
+        let request = Request::from_raw(url, bytes::Bytes::from(raw));
+        let clean = without_identity(&request, &ScanConfig::default());
+        assert!(clean.header("authorization").is_none());
+        assert_eq!(clean.header("x-b"), Some("c"));
+        assert_eq!(clean.body(), b"Cookie: body");
+    }
 
     #[test]
     fn accounts_do_not_share_credentials() {

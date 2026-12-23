@@ -49,7 +49,13 @@ fn answer(target: &str) -> String {
         "/lang" => html("<script>document.write('<option>' + decodeURIComponent(location.search.slice(6)) + '</option>')</script>"),
         "/encoded" => html("<p id=p></p><script>document.getElementById('p').textContent = decodeURIComponent(location.search)</script>"),
         "/jump" => html("<script>if (location.hash) location = decodeURIComponent(location.hash.slice(1))</script>"),
-        "/built-by-script" => html("<a href='/lang?lang=en'>l</a><a href='/encoded?lang=en'>e</a><a href='/jump'>j</a>"),
+        "/inbox" => html("<p id=p></p><script>addEventListener('message', e => { if (e.data.type === 'note') p.innerHTML = e.data.text })</script>"),
+        "/inbox-safe" => html("<p id=p></p><script>addEventListener('message', e => { if (e.origin === location.origin) p.innerHTML = e.data })</script>"),
+        "/kept" => html("<p id=p></p><script>p.innerHTML = 'Theme: ' + (localStorage.getItem('theme') || 'none')</script>"),
+        "/from" => html("<p id=p></p><script>p.innerHTML = 'You came from ' + decodeURIComponent(document.referrer)</script>"),
+        "/named" => html("<p id=p></p><script>p.innerHTML = window.name</script>"),
+        "/built-by-script" => html("<a href='/lang?lang=en'>l</a><a href='/encoded?lang=en'>e</a><a href='/jump'>j</a>\
+            <a href='/inbox'>i</a><a href='/inbox-safe'>s</a><a href='/kept'>k</a><a href='/from'>f</a><a href='/named'>n</a>"),
         t if t.starts_with("/api/") => reply("200 OK", "application/json", "{\"ok\":1}"),
         _ => reply("404 Not Found", "text/plain", "none"),
     }
@@ -162,8 +168,12 @@ async fn pages_built_by_scripts_are_explored_and_tested() {
     dom.sort();
     let expected = [
         ("/#/find?q=a", "q"),
+        ("/from", "(referrer)"),
+        ("/inbox", "(message)"),
         ("/jump", "(fragment)"),
+        ("/kept", "(local storage) theme"),
         ("/lang?lang=en", "lang"),
+        ("/named", "(window name)"),
     ]
     .map(|(u, p)| (u.to_string(), p.to_string()));
     assert_eq!(dom, expected, "{messages}");

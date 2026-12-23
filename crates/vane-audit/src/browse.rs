@@ -119,25 +119,27 @@ pub async fn dom_findings(
 
 fn finding(found: DomFinding, catalog: &dyn Catalog) -> Finding {
     let def = catalog.lookup(DOM_XSS_DEF);
-    let place = match (&found.parameter, found.in_fragment) {
-        (Some(name), true) => format!("parameter '{name}' in the URL fragment"),
-        (Some(name), false) => format!("URL parameter '{name}'"),
-        (None, _) => "the URL fragment (after #)".into(),
+    let (severity, note) = match found.needs_foothold {
+        false => (Severity::High, ""),
+        true => (
+            Severity::Low,
+            " An attacker needs another way to fill this storage first, and the code then runs at every visit.",
+        ),
     };
     Finding {
         issue_def_id: DOM_XSS_DEF,
         name: def
             .as_ref()
             .map_or_else(|| "DOM XSS".into(), |d| d.name.clone()),
-        severity: Severity::High,
+        severity,
         confidence: Confidence::Certain,
         detail: format!(
-            "A script of the page runs code taken from {place}. Opening this address in a browser ran the injected code, twice with different values: {} The payload is not in the server's response, so the flaw is in the page's own JavaScript.",
-            found.proof
+            "A script of the page runs code taken from {}. The injected code ran in a browser, twice with different values.{note} The flaw is in the page's own JavaScript, not in the server's response. {}",
+            found.place, found.proof
         ),
         remediation: def.as_ref().map(|d| d.summary.clone()).unwrap_or_default(),
         url: found.page,
-        parameter: Some(found.parameter.unwrap_or_else(|| "(fragment)".into())),
+        parameter: Some(found.parameter),
         evidence: found.exchange.into_iter().collect(),
         oast: vec![],
         cwe: def

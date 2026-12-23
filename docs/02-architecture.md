@@ -179,8 +179,8 @@ With `--store <path>`, the run is recorded in SQLite with finding metadata,
 evidence, archived crawl pages, and phase checkpoints. Subsequent completed
 runs for the same target produce a delta containing new, persisting, and
 resolved findings. If a store-backed scan is interrupted, `--resume` continues
-the target's unfinished run and skips completed crawl or passive stages when
-their checkpoints are available.
+the target's unfinished run and skips the crawl, the passive stage, and the
+checks of the active audit that had finished.
 
 ---
 
@@ -244,13 +244,13 @@ create predictable custom presets and avoid duplicating settings.
 | `[failure_budget]` | When repeated probe failures cause Vane to skip an input position or mark an item failed. |
 | `[oast]` | Out-of-band listener behavior, bind addresses, zone, and advertised host. |
 | `[session]` | Login flow, form fields, one-time codes, pre-seeded cookies, and re-authentication. |
-| `[access_control]` | A second account, to test whether it can read the first one's pages. |
+| `[access_control]` | A second account, to test whether it can read or change what belongs to the first one. |
 | `[browser]` | Optional discovery and DOM XSS testing with an installed browser. |
 | `[tls]` | Certificate verification, custom CA files, client certificates, and TLS version bounds. |
 | `[http]` | HTTP/2 over TLS and cleartext h2c behavior. |
 | `[proxy]` | Upstream HTTP proxy URL and bypass list. |
 | `[rewrite]` | Ordered request and response match/replace rules. |
-| `[api]` | OpenAPI or Swagger description path for API seeding. |
+| `[api]` | API descriptions and recorded requests used as seeds. |
 
 ---
 
@@ -403,6 +403,7 @@ See [Testing access control with two accounts](07-sessions.md#testing-access-con
 | `cookies` | Table of strings | Empty | Session cookies of the second account, instead of a login. |
 | `headers` | Table of strings | Empty | Headers that identify the second account, such as `Authorization`. |
 | `max_pages` | Integer | `200` | Pages of the first account tested at most. |
+| `test_changes` | Boolean | `false` | Also test whether the second account can change records of the first one. Values are overwritten and then written back. |
 
 ### `browser`
 
@@ -481,11 +482,17 @@ TOML, but `pattern` and `replacement` are the recommended keys. See the
 
 ### `api`
 
-Enables API operation seeding from an OpenAPI or Swagger description.
+Files whose operations become seed requests. See
+[OpenAPI and Swagger API Scanning](22-openapi.md).
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `openapi` | Path or omitted | Not set | Path to an OpenAPI 3.x or Swagger 2.0 file in JSON or YAML. The CLI equivalent is `--openapi <path>` on `scan`. |
+| `postman` | Path or omitted | Not set | Postman collection, format 2.0 or 2.1 (`--postman`). |
+| `har` | Path or omitted | Not set | HAR file with recorded traffic (`--har`). |
+| `wsdl` | Path or omitted | Not set | WSDL 1.1 file of a SOAP service (`--wsdl`). |
+| `graphql_schema` | Path or omitted | Not set | GraphQL schema as text, or a saved introspection answer (`--graphql-schema`). |
+| `graphql_url` | URL or omitted | `/graphql` | Address of the GraphQL service for `graphql_schema` (`--graphql-url`). |
 
 ### Environment variables
 

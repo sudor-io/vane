@@ -17,12 +17,12 @@ in JSON reports, SARIF output, and custom YAML checks.
 
 | Phase group | Checks | Default availability |
 |---|---:|---|
-| Passive checks (`P1`/`P2`/`S1`) | 34 | All built-in profiles |
-| Light active checks (`A1`/`A2`) | 28 | `light`, `ci`, `medium`, `intrusive`, `deep` |
-| Medium active checks (`A3`/`A4`) | 13 | `medium`, `intrusive`, `deep` |
+| Passive checks (`P1`/`P2`/`S1`) | 35 | All built-in profiles |
+| Light active checks (`A1`/`A2`) | 31 | `light`, `ci`, `medium`, `intrusive`, `deep` |
+| Medium active checks (`A3`/`A4`) | 16 | `medium`, `intrusive`, `deep` |
 | Second-order check (`S2`) | 1 | `medium`, `intrusive`, `deep` |
-| Intrusive checks (`A5`) | 3 | `intrusive`, `deep` |
-| **Total built-in checks** | **79** | Controlled by preset and configuration |
+| Intrusive checks (`A5`) | 7 | `intrusive`, `deep` |
+| **Total built-in checks** | **90** | Controlled by preset and configuration |
 
 In addition to built-in checks, Vane can run custom YAML checks loaded with
 `--checks` and a supported subset of Nuclei HTTP templates loaded with
@@ -40,9 +40,9 @@ each check runs only when its phase is enabled.
 | `P1`, `P2` | Passive | `passive` and all other profiles | Analyze observed traffic without sending attack requests. |
 | `S1` | JavaScript analysis stage | `passive` and all other profiles | Reserved stage controlled by `selection.passive` and `execution.javascript_analysis`; no checks run in it in the current release. |
 | `A1`, `A2` | Light active | `light` or higher; also `ci` | Bounded input probes, authentication checks, discovery checks, and light OAST probes. |
-| `A3` | Medium active | `medium` or higher | OAST-backed blind checks for command injection, JNDI, Java expressions, SSTI/SSI, and language code injection. Requires OAST to be enabled. |
+| `A3` | Medium active | `medium` or higher | OAST-backed blind checks for command injection, JNDI, Java expressions, SSTI/SSI, and language code injection, which require OAST to be enabled; also file upload and web cache checks. |
 | `A4` | Medium active | `medium` or higher | Timing-based SQL injection confirmation. |
-| `A5` | Intrusive active | `intrusive` or `deep` only | HTTP framing integrity probes. Requires explicit authorization. |
+| `A5` | Intrusive active | `intrusive` or `deep` only | HTTP framing integrity probes and race conditions. Requires explicit authorization. |
 | `S2`, `S3` | Second-order/extension stages | `medium` or higher | Includes stored XSS revisit behavior and extension-stage checks. |
 
 For a quick explanation of exactly which phases a profile enables, run:
@@ -146,6 +146,7 @@ baseline reviews and CI pipelines.
 | `9000407` | Mixed content (active content over HTTP) | Transport | HTTPS pages loading scripts, frames, or styles, or submitting forms, over HTTP. |
 | `9000408` | Cross-origin resource without Subresource Integrity | Supply chain | Third-party scripts/styles without an `integrity` attribute. |
 | `9000409` | Vulnerable JavaScript dependency | Supply chain | Known-vulnerable versions of common client-side libraries, detected from URLs and file banners. |
+| `9000433` | Password change without the current password | Session management | A form with a new password and its repetition, but no field for the current password. |
 
 ---
 
@@ -160,8 +161,8 @@ can enable the underlying phase directly.
 | Rule ID | Finding name | Phase | Minimum profile | What it evaluates |
 |---:|---|---|---|---|
 | `2097920` | Cross-site scripting (reflected) | A2 | Light | Whether user input breaks out of its reflection context into executable code. Confirmation parses the response as HTML5 and requires the canary to be live code (script element, event handler, or `javascript:` URL); encoded or inert reflections are not reported. |
-| `9000428` | Cross-site scripting (DOM-based) | A2 | Light, with `--browser` | Whether scripts of a page run code taken from its address. Reported only when the injected code ran in the browser. |
-| `9000429` | Broken access control | A2 | Light, with `[access_control]` | Whether a second account can read pages that belong to the first one. |
+| `9000428` | Cross-site scripting (DOM-based) | A2 | Light, with `--browser` | Whether scripts of a page run code taken from its address, from messages of other windows, from the referrer, the window name, or browser storage (low severity). Reported only when the injected code ran in the browser. |
+| `9000429` | Broken access control | A2 | Light, with `[access_control]` | Whether a second account can read pages that belong to the first one and, with `test_changes`, overwrite its records. |
 | `2097936` | Cross-site scripting (stored) | S2 | Medium | Whether submitted marker content is later stored and rendered in an executable context on a crawled page. |
 | `1049088` | SQL injection | A2 / A4 | Light (A2), Medium (A4) | Database error signatures absent from the baseline (upgraded to Certain when a syntax-balanced control removes the error); boolean inference with dynamic-content-tolerant response diffing and an independent confirmation pair (`A2`); time delays that must scale across short, zero, and long probes (`A4`). |
 | `1049344` | File path traversal | A2 | Light | Whether path traversal input reaches file content outside the intended directory. When no system file can be read but the parameter demonstrably follows `..`, the finding is medium severity and asks for a manual check. |
@@ -199,16 +200,26 @@ can enable the underlying phase directly.
 | `9000307` | HTTP PUT method enabled | A2 | Light | Whether an endpoint advertises `PUT` support in response to an `OPTIONS` request. |
 | `9000308` | Backup file / source code disclosure | A2 | Light | Whether common backup file variants for a non-root path are publicly readable, differ from the base page, and differ from what the application returns for names that cannot exist. |
 | `9000309` | Source code disclosure | A2 | Light | Whether common source-control or environment files (for example `.git/HEAD`, `.env`, `.svn/entries`, `WEB-INF/web.xml`) are exposed with recognizable content. |
+| `9000430` | Dangerous file upload | A3 | Medium | Whether an uploaded file is run by the server, or served in a way that runs scripts in the visitor's browser. |
+| `9000431` | Guessable session identifier | A2 | Light | Whether session cookies given to new visitors are short, counted up, or derived from the time. |
+| `9000432` | Password reset secret returned to the requester | A2 | Light | Whether the answer to a reset request contains the secret, a new one each time. |
+| `9000434` | Web cache poisoning | A3 | Medium | Whether a header that is not part of the cache key changes a page that is then served from the cache. A cache key of its own keeps other visitors unaffected. |
+| `9000435` | Web cache deception | A3 | Medium | Whether a private page is stored by a cache when its address is made to look like a static file. |
+| `9000436` | Cross-site WebSocket hijacking | A2 | Light | Whether a WebSocket accepts the session cookie from a page of another site. |
 | `9000310` | GraphQL introspection enabled | A2 | Light | Whether a GraphQL-looking request accepts an introspection query and returns schema details. |
 | `9000311` | GraphQL field suggestions enabled | A2 | Light | Whether an invalid GraphQL query returns field-suggestion diagnostics. |
 
-### Framing integrity — intrusive
+### Framing integrity and race conditions — intrusive
 
 | Rule ID | Finding name | Phase | Minimum profile | What it evaluates |
 |---:|---|---|---|---|
 | `9000200` | HTTP request smuggling (CL.TE) | A5 | Intrusive | Whether conflicting `Content-Length`/`Transfer-Encoding` framing produces timing behavior consistent with CL.TE parser disagreement, compared with a successful control request. |
 | `9000201` | HTTP request smuggling (TE.CL) | A5 | Intrusive | Whether conflicting framing produces timing behavior consistent with TE.CL parser disagreement, compared against a successful control request. |
 | `9000202` | Client-side desync | A5 | Intrusive | Whether a crafted POST body is answered as an additional request on the same connection, indicating parser desynchronization. |
+| `9000203` | HTTP request smuggling (disguised Transfer-Encoding) | A5 | Intrusive | The two timing probes above with `Transfer-Encoding` headers that only some servers recognise. |
+| `9000204` | HTTP request smuggling (CL.0) | A5 | Intrusive | Whether the body of a request is answered as the next request on the connection. |
+| `9000205` | HTTP request smuggling (HTTP/2 downgrade) | A5 | Intrusive | Whether contradictory length headers of HTTP/2 requests reach an HTTP/1.1 server behind the front end. |
+| `9000437` | Race condition in a single-use action | A5 | Intrusive | Whether a request that is accepted only once is accepted several times when sent at the same moment. |
 
 > **Warning:** `A5` checks are only enabled by `intrusive` and `deep` profiles or
 > custom profiles that explicitly enable `intrusive_active`. These probes send
@@ -242,7 +253,7 @@ through MCP tools. Nuclei templates are loaded with
 | Stored XSS revisit (`S2`) | No | No | No | Yes | Yes | Yes |
 | Intrusive framing (`A5`) | No | No | No | No | Yes | Yes |
 | Nested input and location swapping | No | No | No | Yes | Yes | Yes, depth 3 |
-| OpenAPI seeding | If `--openapi` supplied | If `--openapi` supplied | If `--openapi` supplied | If `--openapi` supplied | If `--openapi` supplied | If `--openapi` supplied |
+| API description seeding | If `--openapi` supplied | If `--openapi` supplied | If `--openapi` supplied | If `--openapi` supplied | If `--openapi` supplied | If `--openapi` supplied |
 | Custom YAML checks | If `--checks` phase enabled | If phase enabled | If phase enabled | If phase enabled | If phase enabled | If phase enabled |
 | Nuclei templates | If phase enabled | If phase enabled | If phase enabled | If phase enabled | If phase enabled | If phase enabled |
 

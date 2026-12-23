@@ -81,10 +81,12 @@ impl<'a> Shared<'a> {
             r#"(() => {{
   window.vaneDomXss = n => vaneDomHit(String(n));
   window.open = u => {{ if (u) vaneOpened(new URL(u, location.href).href); return null; }};
-  if (location.origin !== {origin}) return;
-  for (const [k, v] of Object.entries({stored}))
-    try {{ if (localStorage.getItem(k) === null) localStorage.setItem(k, v); }} catch (e) {{}}
-}})()"#,
+  if (location.origin === {origin})
+    for (const [k, v] of Object.entries({stored}))
+      try {{ if (localStorage.getItem(k) === null) localStorage.setItem(k, v); }} catch (e) {{}}
+}})();
+{watch}"#,
+            watch = include_str!("watch.js"),
             origin = Value::from(self.target.origin().ascii_serialization()),
             stored = Value::Object(stored),
         )
@@ -159,10 +161,39 @@ impl<'a> Tab<'a> {
 
     /// Open `url` and wait until the page has settled.
     pub async fn goto(&mut self, url: &str) -> Result<()> {
+        self.navigate(json!({"url": url})).await
+    }
+
+    /// Open `url` as if a link on `referrer` had led there, on a site that
+    /// passes on its full address.
+    pub async fn goto_from(&mut self, url: &str, referrer: &str) -> Result<()> {
+        self.navigate(json!({
+            "url": url, "referrer": referrer, "referrerPolicy": "unsafeUrl"
+        }))
+        .await
+    }
+
+    /// Open `url` while the page's scripts find other values in its storage
+    /// or window name. `values` maps `local:key`, `session:key`, and `name`.
+    /// Nothing is really stored, so other tabs do not see them.
+    pub async fn goto_with(&mut self, url: &str, values: Value) -> Result<()> {
+        let source = format!("window[Symbol.for('vane')].planted = {values};");
+        let method = "Page.addScriptToEvaluateOnNewDocument";
+        let added = self
+            .command(method, json!({"source": source}), false)
+            .await?;
+        let loaded = self.goto(url).await;
+        let id = json!({"identifier": added["identifier"]});
+        self.command("Page.removeScriptToEvaluateOnNewDocument", id, false)
+            .await?;
+        loaded
+    }
+
+    async fn navigate(&mut self, params: Value) -> Result<()> {
         // From one `#fragment` to another nothing would be loaded.
         self.command("Page.navigate", json!({"url": "about:blank"}), false)
             .await?;
-        self.command("Page.navigate", json!({"url": url}), true)
+        self.command("Page.navigate", params, true)
             .await
             .map(|_| ())
     }

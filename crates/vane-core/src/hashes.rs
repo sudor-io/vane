@@ -1,4 +1,4 @@
-//! Small, dependency-free digests used by template helper functions:
+//! Small, dependency-free digests shared by checks and templates:
 //! MD5 (RFC 1321), SHA-1 (FIPS 180-4), and MurmurHash3 x86 32-bit (the
 //! favicon-hash convention: signed 32-bit result over base64 text).
 

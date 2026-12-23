@@ -31,6 +31,28 @@ pub struct RawProbeOutcome {
     pub timed_out: bool,
 }
 
+/// An HTTP/2 `POST` whose headers and body may contradict each other.
+#[derive(Debug, Clone, Default)]
+pub struct H2Probe {
+    /// Sent as they are, after the pseudo-headers.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// What became of an [`H2Probe`].
+#[derive(Debug, Clone, Default)]
+pub struct H2ProbeOutcome {
+    /// The server speaks HTTP/2; nothing was sent otherwise.
+    pub supported: bool,
+    pub answered: bool,
+    /// Known only for the most common codes.
+    pub status: Option<u16>,
+    /// The request or the connection was ended by the server.
+    pub refused: bool,
+    pub timed_out: bool,
+    pub elapsed: Duration,
+}
+
 /// Scoped send interface handed to active checks. Implementations enforce
 /// the task's throttle, per-host concurrency, timeout, and traffic logging.
 pub trait AuditHttp: Send + Sync {
@@ -51,6 +73,17 @@ pub trait AuditHttp: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<RawProbeOutcome>> + Send + 'a>> {
         let _ = (url, payload, timeout);
         Box::pin(async { anyhow::bail!("raw HTTP probes are not supported by this HTTP client") })
+    }
+
+    /// Send one HTTP/2 request over its own connection, frame by frame.
+    fn send_h2<'a>(
+        &'a self,
+        url: Url,
+        probe: H2Probe,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<H2ProbeOutcome>> + Send + 'a>> {
+        let _ = (url, probe, timeout);
+        Box::pin(async { Ok(H2ProbeOutcome::default()) })
     }
 
     /// A handle for response-time measurements: while it is held, the audit
@@ -78,6 +111,15 @@ impl<T: AuditHttp + ?Sized> AuditHttp for Forward<'_, T> {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<RawProbeOutcome>> + Send + 'a>> {
         self.0.send_raw(url, payload, timeout)
+    }
+
+    fn send_h2<'a>(
+        &'a self,
+        url: Url,
+        probe: H2Probe,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<H2ProbeOutcome>> + Send + 'a>> {
+        self.0.send_h2(url, probe, timeout)
     }
 
     // Re-wrap the inner client: the default would nest `Forward` forever.

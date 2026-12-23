@@ -501,6 +501,24 @@ enum Commands {
         /// become scan seed requests.
         #[arg(long, value_name = "PATH")]
         openapi: Option<String>,
+        /// Postman collection (format 2.x) whose requests become scan seeds.
+        #[arg(long, value_name = "PATH")]
+        postman: Option<String>,
+        /// HAR file (saved browser traffic) whose requests to the target
+        /// become scan seeds.
+        #[arg(long, value_name = "PATH")]
+        har: Option<String>,
+        /// WSDL 1.1 file whose SOAP operations become scan seeds.
+        #[arg(long, value_name = "PATH")]
+        wsdl: Option<String>,
+        /// GraphQL schema (.graphql text or saved introspection JSON) whose
+        /// operations become scan seeds.
+        #[arg(long, value_name = "PATH")]
+        graphql_schema: Option<String>,
+        /// Address of the GraphQL service for --graphql-schema
+        /// (default: /graphql).
+        #[arg(long, value_name = "URL", requires = "graphql_schema")]
+        graphql_url: Option<String>,
         /// Also open pages in an installed Chrome or Chromium: finds what
         /// only scripts show, and tests for DOM XSS. Needs about 1 GB of
         /// memory; settings are in the preset's [browser] section.
@@ -1141,6 +1159,11 @@ async fn main() -> Result<()> {
             proxy,
             rewrite,
             openapi,
+            postman,
+            har,
+            wsdl,
+            graphql_schema,
+            graphql_url,
             browser,
         } => {
             let fail_threshold = match fail_on.as_deref() {
@@ -1225,8 +1248,17 @@ async fn main() -> Result<()> {
             http.apply(&mut cfg)?;
             proxy.apply(&mut cfg);
             rewrite.apply(&mut cfg)?;
-            if let Some(path) = openapi {
-                cfg.api.openapi = Some(path);
+            for (setting, given) in [
+                (&mut cfg.api.openapi, openapi),
+                (&mut cfg.api.postman, postman),
+                (&mut cfg.api.har, har),
+                (&mut cfg.api.wsdl, wsdl),
+                (&mut cfg.api.graphql_schema, graphql_schema),
+                (&mut cfg.api.graphql_url, graphql_url),
+            ] {
+                if given.is_some() {
+                    *setting = given;
+                }
             }
             cfg.browser.enabled |= browser;
             let cancel = tokio_util::sync::CancellationToken::new();

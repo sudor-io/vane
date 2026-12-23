@@ -240,6 +240,8 @@ results remain attributable.
 | **XML external entity injection** | `A2` | Tests XML requests, and form or JSON requests resent as XML, for external entity resolution. Confirmed by returned file contents or, with OAST, by a callback. |
 | **XPath and LDAP injection** | `A2` | Recognizes the parser's error message when a character with special meaning is added to an input. |
 | **Client-side template injection** | `A2` | Tests whether input is evaluated as an AngularJS expression in the visitor's browser. |
+| **DOM-based XSS** | `A2` | Runs in [browser mode](#browser-mode) only. |
+| **Dangerous file upload** | `A3` | Sends harmless files through upload forms and requests them again. Reported when the server runs one, or serves it as a page with scripts. |
 | **OS command injection** | `A3` | Confirms shell command execution through out-of-band HTTP callbacks. Requires OAST. |
 | **External service interaction (DNS)** | `A3` | Detects Log4Shell-style JNDI lookup evaluation through DNS or HTTP callbacks. Requires OAST. |
 | **Server-side includes injection** | `A3` | Confirms SSI directive execution through HTTP callbacks. Requires OAST. |
@@ -253,6 +255,10 @@ results remain attributable.
 | **JWT weak HMAC secret** | `A1` | Checks observed `HS256` tokens for signing with common weak secrets and reports the recovered secret in evidence when found. |
 | **JWT signature not verified** | `A1` | Alters an observed token's claims and replaces the signature; acceptance indicates signature verification is missing. |
 | **CORS origin probes** | `A1` | Tests arbitrary origins, sibling subdomains, and `Origin: null` for credential-bearing reflection. |
+| **Guessable session identifier** | `A2` | Collects cookies given to new visitors and looks for counters, times, and short values. |
+| **Password reset secret returned** | `A2` | Repeats a reset request the crawl found up to five times and looks for a secret in the answers that is new each time. |
+| **Web cache poisoning and deception** | `A3` | Uses an address of its own for every probe, so that no other visitor gets a changed page. |
+| **Cross-site WebSocket hijacking** | `A2` | Opens the site's WebSockets with a foreign `Origin`. Messages found in scripts are also tested for SQL and command injection, if `scope.submit_forms` is on. |
 | **HTTP PUT method enabled** | `A2` | Checks `OPTIONS` responses for advertised `PUT` support on discovered endpoints. |
 | **Backup file / source code disclosure** | `A2` | Tests non-root paths for common readable backup variants whose content differs from the base page. |
 | **Source code disclosure** | `A2` | Checks common source-control/environment paths on each host for recognizable content. |
@@ -265,6 +271,10 @@ results remain attributable.
 |---|---|---|
 | **HTTP request smuggling (CL.TE)** | `A5` | Compares timing behavior of conflicting framing against a successful control request. Reported as `firm` confidence because timing can be affected by intermediaries. |
 | **HTTP request smuggling (TE.CL)** | `A5` | Same timing-based detection approach for TE.CL disagreement. |
+| **HTTP request smuggling (disguised Transfer-Encoding)** | `A5` | The same timing probes with unusually written headers. |
+| **HTTP request smuggling (CL.0)** | `A5` | Compares the second answer on a connection with and without a request hidden in the first body. |
+| **HTTP request smuggling (HTTP/2 downgrade)** | `A5` | Timing of HTTP/2 requests with contradictory length headers, compared with consistent ones. |
+| **Race condition** | `A5` | Sends a request for something that can probably be used once, such as a voucher, ten times at the same moment. Tentative, since the limit may be higher than one. |
 | **Client-side desync** | `A5` | Sends a single POST whose body is itself a request; reports when two complete final responses are observed on the connection. |
 
 For the complete rule table including rule IDs, see the
@@ -499,6 +509,11 @@ part of the scan.
 - **DOM-based XSS** is tested during the active audit. Payloads go into the URL
   fragment, query parameters, and parameters of script routes. A finding means
   that the injected code ran, twice, and that the server did not send it back.
+- Pages whose scripts use them are also tested with messages from another
+  window (`postMessage`), the referrer, the window name, and values in local and
+  session storage. Messages get the fields the page's listener looks for.
+  Storage findings are low severity, because something else has to write the
+  value first. Nothing is really stored.
 - Expect several hundred megabytes of memory. The browser is closed above
   `browser.memory_limit_mb` (1500 by default), and the scan continues.
 
@@ -515,15 +530,16 @@ Browser mode runs on Linux and macOS, and not as root. Settings are in the
   operations are only discovered when the server answers introspection.
 - **JavaScript-heavy applications:** Pages are rendered only in
   [browser mode](#browser-mode). Without it, content that appears after scripts
-  run may not be discovered; an OpenAPI description helps for APIs.
+  run may not be discovered; an [API description or recorded
+  requests](22-openapi.md) help.
 - **Authentication flows:** Logins with several steps and one-time codes are
   supported. CAPTCHAs and codes sent by SMS or e-mail are not; use pre-seeded
   cookies for such accounts.
 - **Heuristic detections:** Timing, signature, and differential checks may
   require manual confirmation. Treat confidence levels as guidance and inspect
   evidence.
-- **Intrusive checks:** `A5` probes are HTTP/1.1 framing checks and do not test
-  HTTP/2-specific desynchronization or perform exploitation. See
+- **Intrusive checks:** Smuggling that shows only after a pause in the middle of
+  a request is not tested, and nothing is exploited. See
   [HTTP Smuggling and Desync Testing](15-smuggling.md).
 
 ---

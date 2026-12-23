@@ -7,11 +7,14 @@
 //! intermediate findings are persisted so an interrupted run can be resumed.
 
 mod access;
+mod access_changes;
 mod browse;
 mod form_tokens;
+mod imports;
 mod params;
 mod post_only;
 mod scheduler;
+mod websocket;
 
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
@@ -194,31 +197,9 @@ async fn run_scan_inner(
     stack.trust_target(&target);
     let policy = SendPolicy::from_config(&config);
     let limits = CrawlLimits::from_config(&config);
-    // API import: turn OpenAPI/Swagger operations into seed requests before
-    // any network or store work. Errors name the file and spec problem.
-    let api_seeds = match config.api.openapi.as_deref() {
-        Some(path) => {
-            let seeds = vane_api::import_openapi_file(std::path::Path::new(path), &target)
-                .map_err(|e| anyhow::anyhow!("loading API spec '{path}': {e:#}"))?;
-            let total = seeds.len();
-            let seeds: Vec<Request> = seeds
-                .into_iter()
-                .filter(|seed| limits.scope.allows_operation(seed))
-                .collect();
-            if seeds.len() < total {
-                on_progress(format!(
-                    "api: {} operation(s) not sent (state-changing in a passive scan, or destructive)",
-                    total - seeds.len()
-                ));
-            }
-            on_progress(format!(
-                "api: imported {} operation(s) from {path}",
-                seeds.len()
-            ));
-            seeds
-        }
-        None => Vec::new(),
-    };
+    // Files with API descriptions or recorded requests, before any network or
+    // store work.
+    let api_seeds = imports::requests(&config, &target, &limits.scope, &on_progress)?;
 
     // Store-backed scans allocate (or resume) a run before any network work.
     let mut resumed = false;
@@ -518,7 +499,27 @@ async fn run_scan_inner(
 
         // Before the parallel audit: a browser and many probes at the same
         // time would slow each other down.
-        if config.browser.enabled && phases.contains(&Phase::A2) && !cancel.is_cancelled() {
+        let stage_done = |stage: &str| -> anyhow::Result<bool> {
+            match (persistence, run_id) {
+                (Some((store, _)), Some(id)) => store.phase_done(id, stage),
+                _ => Ok(false),
+            }
+        };
+        // Findings of a finished stage are kept if the scan is interrupted.
+        let finish_stage = |stage: &str, found: &[Finding]| -> anyhow::Result<()> {
+            if let (Some((store, _)), Some(id), false) =
+                (persistence, run_id, cancel.is_cancelled())
+            {
+                store.save_findings(id, found)?;
+                store.mark_phase_done(id, stage)?;
+            }
+            Ok(())
+        };
+        if config.browser.enabled
+            && phases.contains(&Phase::A2)
+            && !cancel.is_cancelled()
+            && !stage_done("dom")?
+        {
             let found = browse::dom_findings(
                 &target,
                 &config,
@@ -532,6 +533,23 @@ async fn run_scan_inner(
                 &on_progress,
             )
             .await;
+            finish_stage("dom", &found)?;
+            per_phase.entry(Phase::A2).or_insert((0, 0)).1 += found.len();
+            findings.extend(found);
+        }
+
+        if phases.contains(&Phase::A2) && !cancel.is_cancelled() && !stage_done("websocket")? {
+            let found = websocket::findings(
+                &target,
+                &result.sitemap.pages,
+                &stack,
+                &limits.scope,
+                &catalog,
+                &cancel,
+                &on_progress,
+            )
+            .await;
+            finish_stage("websocket", &found)?;
             per_phase.entry(Phase::A2).or_insert((0, 0)).1 += found.len();
             findings.extend(found);
         }
@@ -539,6 +557,7 @@ async fn run_scan_inner(
         if config.access_control.is_configured()
             && phases.contains(&Phase::A2)
             && !cancel.is_cancelled()
+            && !stage_done("access")?
         {
             let tested = access::findings(
                 &target,
@@ -554,6 +573,7 @@ async fn run_scan_inner(
             .await;
             match tested {
                 Ok(found) => {
+                    finish_stage("access", &found)?;
                     per_phase.entry(Phase::A2).or_insert((0, 0)).1 += found.len();
                     findings.extend(found);
                 }
@@ -608,9 +628,9 @@ async fn run_scan_inner(
             .filter(|p| p.exchange.response.is_some())
             .count()
             .saturating_sub(items.len());
-        let units = scheduler::build_units(&items, &active_selected);
+        let mut units = scheduler::build_units(&items, &active_selected);
         // Host-scope checks (including templates) run once per host.
-        let (alone, hosts): (Vec<_>, Vec<_>) =
+        let (mut alone, mut hosts): (Vec<_>, Vec<_>) =
             scheduler::first_page_per_host(&result.sitemap.pages)
                 .into_iter()
                 .flat_map(|page| {
@@ -626,6 +646,36 @@ async fn run_scan_inner(
                     }
                     scheduler::Work::Item(_) => false,
                 });
+        // What an interrupted run has already finished.
+        let requests: Vec<String> = items
+            .iter()
+            .map(|item| scheduler::request_id(&item.page.exchange.request))
+            .collect();
+        let work_key = |work: scheduler::Work| {
+            scheduler::work_key(
+                work,
+                &result.sitemap.pages,
+                &items,
+                &requests,
+                &active_selected,
+            )
+        };
+        let finished_before = match (persistence, run_id) {
+            (Some((store, _)), Some(id)) if resumed => store.progress(id)?,
+            _ => Default::default(),
+        };
+        if !finished_before.is_empty() {
+            let open = |work: scheduler::Work| {
+                work_key(work).is_none_or(|key| !finished_before.contains(&key))
+            };
+            alone.retain(|work| open(*work));
+            hosts.retain(|work| open(*work));
+            units.retain(|unit| open(scheduler::Work::Item(*unit)));
+            on_progress(format!(
+                "resume: {} unit(s) of the active audit are already done",
+                finished_before.len()
+            ));
+        }
         on_progress(format!(
             "active audit: {} item(s) ({} duplicate/static skipped), {} unit(s), concurrency {}",
             items.len(),
@@ -704,15 +754,31 @@ async fn run_scan_inner(
                         proven.record(u.check, ip);
                     }
                 }
-                Some((work, check.phase(), raised))
+                // With requests lost on the way, a resumed scan tries again.
+                Some((work, check.phase(), raised, http.failed() == 0))
             }
         };
 
         use futures::StreamExt;
-        let mut results: Vec<(scheduler::Work, Phase, Vec<vane_core::issue::Finding>)> = Vec::new();
+        let mut results: Vec<(scheduler::Work, Phase, Vec<Finding>)> = Vec::new();
         let mut done = 0;
+        let mut unsaved = Unsaved::default();
+        // Interrupted work is not in here, and is done again on resume.
+        let save = |unsaved: &mut Unsaved| -> anyhow::Result<()> {
+            if let (Some((store, _)), Some(id)) = (persistence, run_id) {
+                if !unsaved.units.is_empty() || !unsaved.findings.is_empty() {
+                    store.save_progress(id, &unsaved.units, &unsaved.findings)?;
+                }
+            }
+            *unsaved = Unsaved::default();
+            Ok(())
+        };
         for work in alone {
-            results.extend(run_work(work).await);
+            if let Some((work, phase, raised, sound)) = run_work(work).await {
+                unsaved.add(work_key(work).filter(|_| sound), &raised);
+                results.push((work, phase, raised));
+                save(&mut unsaved)?;
+            }
             done += 1;
         }
         let mut finished = futures::stream::iter(
@@ -734,11 +800,15 @@ async fn run_scan_inner(
                 next = finished.next() => match next {
                     Some(result) => {
                         done += 1;
-                        results.extend(result);
+                        if let Some((work, phase, raised, sound)) = result {
+                            unsaved.add(work_key(work).filter(|_| sound), &raised);
+                            results.push((work, phase, raised));
+                        }
                     }
                     None => break,
                 },
                 _ = tick.tick() => {
+                    save(&mut unsaved)?;
                     let slowest = tracker
                         .slowest()
                         .filter(|(_, elapsed)| *elapsed >= PROGRESS_INTERVAL)
@@ -783,6 +853,7 @@ async fn run_scan_inner(
             }
         }
         drop(finished);
+        save(&mut unsaved)?;
         if breaker.tripped() {
             incomplete = Some(format!(
                 "active audit stopped after {} consecutive transport failures",
@@ -897,6 +968,20 @@ async fn run_scan_inner(
         recorded,
         resumed,
     })
+}
+
+/// Finished work not yet written to the store.
+#[derive(Default)]
+struct Unsaved {
+    units: Vec<String>,
+    findings: Vec<Finding>,
+}
+
+impl Unsaved {
+    fn add(&mut self, key: Option<String>, findings: &[Finding]) {
+        self.units.extend(key);
+        self.findings.extend(findings.iter().cloned());
+    }
 }
 
 async fn crawl_target(
