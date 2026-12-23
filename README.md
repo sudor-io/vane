@@ -24,6 +24,8 @@ Internal tests and local fixtures verify expected behavior in this repository;
 they do **not** establish independent detection accuracy, comparative
 performance, or production readiness. Independent testing against vulnerable
 labs and cross-tool benchmarks is planned in [docs/04-roadmap.md](docs/04-roadmap.md).
+The additions listed under *Unreleased* in [CHANGELOG.md](CHANGELOG.md) have not
+yet been tried on practice applications.
 The CLI, configuration schema, and library APIs may change before 1.0.
 
 ## Key capabilities
