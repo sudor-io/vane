@@ -6,6 +6,7 @@ members = [
     "crates/vane-http",
     "crates/vane-checks",
     "crates/vane-crawl",
+    "crates/vane-browser",
     "crates/vane-oast",
     "crates/vane-report",
     "crates/vane-store",

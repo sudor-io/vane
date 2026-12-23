@@ -243,7 +243,9 @@ create predictable custom presets and avoid duplicating settings.
 | `[insertion_points]` | Which input locations are tested and how deeply structured values are explored. |
 | `[failure_budget]` | When repeated probe failures cause Vane to skip an input position or mark an item failed. |
 | `[oast]` | Out-of-band listener behavior, bind addresses, zone, and advertised host. |
-| `[session]` | Login flow, form fields, pre-seeded cookies, and re-authentication. |
+| `[session]` | Login flow, form fields, one-time codes, pre-seeded cookies, and re-authentication. |
+| `[access_control]` | A second account, to test whether it can read the first one's pages. |
+| `[browser]` | Optional discovery and DOM XSS testing with an installed browser. |
 | `[tls]` | Certificate verification, custom CA files, client certificates, and TLS version bounds. |
 | `[http]` | HTTP/2 over TLS and cleartext h2c behavior. |
 | `[proxy]` | Upstream HTTP proxy URL and bypass list. |
@@ -385,6 +387,39 @@ Configures optional authenticated scanning.
 | `success_status` | Integer | Not set | Optional expected HTTP status for a successful login. |
 | `success_indicator` | String | Not set | Optional body substring that confirms login succeeded. |
 | `reauth` | Boolean | `true` | Re-authenticate once and retry when a response returns `401`/`403` or redirects to the login URL. |
+| `totp_secret` | String | Not set | Shared secret of an authenticator app (base32). `{totp}` in a field value becomes the current code. |
+| `totp_digits` / `totp_period_secs` | Integer | `6` / `30` | Length and lifetime of the codes. |
+| `steps` | List of tables | Empty | Further requests that complete the login. See [Logins with several steps](07-sessions.md#logins-with-several-steps). |
+
+### `access_control`
+
+A second account. Setting a user name, a cookie, or a header turns the test on.
+See [Testing access control with two accounts](07-sessions.md#testing-access-control-with-two-accounts).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `username` / `password` | String | Not set | Logs in the way `[session]` describes. |
+| `totp_secret` | String | Not set | Authenticator secret of the second account. |
+| `cookies` | Table of strings | Empty | Session cookies of the second account, instead of a login. |
+| `headers` | Table of strings | Empty | Headers that identify the second account, such as `Authorization`. |
+| `max_pages` | Integer | `200` | Pages of the first account tested at most. |
+
+### `browser`
+
+Off by default, because a browser needs far more memory than the rest of a
+scan. `vane scan --browser` turns it on. See
+[Browser mode](05-active-audit.md#browser-mode).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | Boolean | `false` | Opens pages in a browser after the crawl. |
+| `path` | Path | Not set | Browser executable. By default the first installed Chrome or Chromium is used. |
+| `max_pages` | Integer | `30` | Pages opened at most. |
+| `tabs` | Integer | `2` | Pages open at the same time. |
+| `page_timeout_ms` | Integer | `10000` | Longest time spent waiting for one page to settle. |
+| `memory_limit_mb` | Integer | `1500` | The browser is closed when it uses more, and the scan goes on without it (Linux). `0` means no limit. |
+| `allow_hosts` | List of strings | Empty | Other hosts that pages may load scripts and data from, such as a CDN. The browser contacts these directly. |
+| `local_storage` | Table of strings | Empty | Local storage entries set before pages run. `{token}` stands for the token captured at login. |
 
 ### `tls`
 

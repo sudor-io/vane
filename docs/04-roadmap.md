@@ -111,8 +111,8 @@ scope.
 | **Validation and benchmarking** | Vulnerable-lab test environments, reproducible scoring, coverage matrices, calibration review, and regression gates. | Planned / in progress |
 | **Platform and release hardening** | Additional prebuilt platforms (including Linux ARM64, macOS, and Windows), software bill of materials, build provenance, and container usage guidance. | Planned |
 | **API and application modeling** | Additional API description formats and request collections, such as Postman collections, HAR files, WSDL/SOAP, and GraphQL schemas. | Evaluating |
-| **Modern application discovery** | Static JavaScript endpoint extraction, deeper API discovery from script bundles, and controlled browser-based rendering research. | Evaluating |
-| **Access-control testing** | Broader authorization-differential testing for BOLA/IDOR and related access-control classes. | Evaluating |
+| **Modern application discovery** | Browser mode and static JavaScript endpoint extraction are available; deeper coverage of single-page applications. | In progress |
+| **Access-control testing** | Reading is tested with two accounts; testing requests that change data. | In progress |
 | **Rule coverage and tuning** | Continued expansion of built-in check coverage, tuning guidance, and safer defaults for production-like environments. | Planned |
 | **Reporting and operations** | Richer machine-readable progress, coverage summaries, metrics export, and broader verification/retest workflow support. | Evaluating |
 | **Automation and extensibility** | Expanded MCP tooling, additional fuzzing workflows, and sandboxed extension options after the declarative check surface is established. | Evaluating |
@@ -200,9 +200,8 @@ preview does not include:
 - Mobile app testing or network-layer vulnerability scanning.
 - Exploit generation or automated exploitation.
 - Distributed scan queues or multi-node orchestration.
-- Headless browser rendering or automatic JavaScript endpoint extraction.
 - Postman/HAR/WSDL/SOAP/GraphQL schema import.
-- Full BOLA/IDOR authorization-differential automation.
+- Access-control tests that change data.
 - HTTP/3/QUIC, SOCKS proxies, or environment-variable proxy auto-discovery.
 - Prometheus metrics export or built-in ticketing integrations.
 

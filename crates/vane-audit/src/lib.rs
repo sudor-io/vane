@@ -6,6 +6,9 @@
 //! With a [`vane_store::Store`], crawl pages, phase checkpoints, and
 //! intermediate findings are persisted so an interrupted run can be resumed.
 
+mod access;
+mod browse;
+mod form_tokens;
 mod params;
 mod post_only;
 mod scheduler;
@@ -273,6 +276,7 @@ async fn run_scan_inner(
 
     // Crawl — or rehydrate archived pages when the crawl phase checkpoint is
     // already present on a resumed run.
+    let mut opened: Vec<url::Url> = Vec::new();
     let mut result: CrawlResult = match persistence {
         Some((store, _)) => {
             let id = run_id.expect("run id in store mode");
@@ -296,7 +300,7 @@ async fn run_scan_inner(
                     unvisited: 0,
                 }
             } else {
-                let result = crawl_target(
+                let mut result = crawl_target(
                     &target,
                     api_seeds.clone(),
                     &stack,
@@ -305,6 +309,20 @@ async fn run_scan_inner(
                     &on_progress,
                 )
                 .await;
+                if config.browser.enabled {
+                    result = browse::extend(
+                        &target,
+                        &config,
+                        result,
+                        &mut opened,
+                        &stack,
+                        &policy,
+                        &limits,
+                        &cancel,
+                        &on_progress,
+                    )
+                    .await;
+                }
                 let pages: Vec<StoredPage> =
                     result.sitemap.pages.iter().map(archive_page).collect();
                 store.save_crawl_pages(id, &pages)?;
@@ -312,7 +330,26 @@ async fn run_scan_inner(
                 result
             }
         }
-        None => crawl_target(&target, api_seeds, &stack, &policy, &limits, &on_progress).await,
+        None => {
+            let result =
+                crawl_target(&target, api_seeds, &stack, &policy, &limits, &on_progress).await;
+            if config.browser.enabled {
+                browse::extend(
+                    &target,
+                    &config,
+                    result,
+                    &mut opened,
+                    &stack,
+                    &policy,
+                    &limits,
+                    &cancel,
+                    &on_progress,
+                )
+                .await
+            } else {
+                result
+            }
+        }
     };
 
     // A target that never answered was not scanned. Reporting "no findings"
@@ -455,7 +492,19 @@ async fn run_scan_inner(
         // not followed (the crawler already followed them for discovery).
         let mut probe_policy = policy.clone();
         probe_policy.redirect = vane_core::RedirectPolicy::AuditOnlyFirst;
-        let audit_http = vane_http::StackAuditHttp::new(&stack, probe_policy);
+        let stack_http = vane_http::StackAuditHttp::new(&stack, probe_policy);
+        let audit_http = form_tokens::FormTokens::new(
+            &stack_http,
+            &stack,
+            policy.clone(),
+            &result.sitemap.pages,
+        );
+        if audit_http.len() > 0 {
+            on_progress(format!(
+                "active audit: {} form(s) carry tokens; sending current ones",
+                audit_http.len()
+            ));
+        }
         let ip_cfg = config.insertion_points.clone();
         let fb_cfg = config.failure_budget;
         let concurrency = config.execution.parallelism.max(1);
@@ -466,6 +515,51 @@ async fn run_scan_inner(
             n => n.max(concurrency as u32 * 3),
         });
         let first = scheduler::FirstResponses::default();
+
+        // Before the parallel audit: a browser and many probes at the same
+        // time would slow each other down.
+        if config.browser.enabled && phases.contains(&Phase::A2) && !cancel.is_cancelled() {
+            let found = browse::dom_findings(
+                &target,
+                &config,
+                &result.sitemap,
+                &opened,
+                &stack,
+                &policy,
+                &limits,
+                &catalog,
+                &cancel,
+                &on_progress,
+            )
+            .await;
+            per_phase.entry(Phase::A2).or_insert((0, 0)).1 += found.len();
+            findings.extend(found);
+        }
+
+        if config.access_control.is_configured()
+            && phases.contains(&Phase::A2)
+            && !cancel.is_cancelled()
+        {
+            let tested = access::findings(
+                &target,
+                &config,
+                &result.sitemap,
+                &stack,
+                &policy,
+                &limits,
+                &catalog,
+                &cancel,
+                &on_progress,
+            )
+            .await;
+            match tested {
+                Ok(found) => {
+                    per_phase.entry(Phase::A2).or_insert((0, 0)).1 += found.len();
+                    findings.extend(found);
+                }
+                Err(e) => on_progress(format!("access control: not tested: {e:#}")),
+            }
+        }
 
         if config.scope.guess_parameters && !cancel.is_cancelled() {
             let found = params::discover(&result.sitemap.pages, &audit_http, concurrency).await;

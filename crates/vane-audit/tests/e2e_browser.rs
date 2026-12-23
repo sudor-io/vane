@@ -1,0 +1,199 @@
+//! Browser mode against a small script-driven site. Needs an installed Chrome
+//! or Chromium; without one the tests say so and pass.
+
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+use vane_core::ScanConfig;
+
+const DOM_XSS: u32 = 9000428;
+
+fn html(body: &str) -> String {
+    let page = format!("<!doctype html><html><body>{body}</body></html>");
+    reply("200 OK", "text/html", &page)
+}
+
+fn reply(status: &str, ct: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+const APP: &str = r##"
+const get = u => fetch(u).then(r => r.text());
+function show() {
+  const out = document.getElementById('out');
+  const [route, query] = location.hash.slice(1).split('?');
+  const q = new URLSearchParams(query || '').get('q');
+  if (route === '/find') { out.innerHTML = 'You searched for ' + q; get('/api/' + 'find?q=1'); }
+  else if (route === '/safe') { out.textContent = 'You searched for ' + q; }
+  else out.innerHTML = '<a href="#/find?q=a">find</a> <a href="#/safe?q=a">safe</a> ' +
+    '<a href="' + ['/built', 'by', 'script'].join('-') + '">more</a> ' +
+    '<input name="amount"><button id="buy">Buy</button><button id="wipe">Delete account</button>';
+  const on = (id, f) => { const e = document.getElementById(id); if (e) e.onclick = f; };
+  on('buy', () => fetch('/api/' + 'buy', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({amount: document.querySelector('[name=amount]').value})}));
+  on('wipe', () => fetch('/api/' + 'wipe', {method: 'POST', body: 'x'}));
+}
+addEventListener('hashchange', show); show();
+fetch('http://other.invalid/track').catch(() => {});
+"##;
+
+fn answer(target: &str) -> String {
+    match target.split('?').next().unwrap_or("/") {
+        "/" => html("<div id=out></div><script src=/app.js></script>"),
+        "/app.js" => reply("200 OK", "application/javascript", APP),
+        // The value is written by a script; `/encoded` does it properly.
+        "/lang" => html("<script>document.write('<option>' + decodeURIComponent(location.search.slice(6)) + '</option>')</script>"),
+        "/encoded" => html("<p id=p></p><script>document.getElementById('p').textContent = decodeURIComponent(location.search)</script>"),
+        "/jump" => html("<script>if (location.hash) location = decodeURIComponent(location.hash.slice(1))</script>"),
+        "/built-by-script" => html("<a href='/lang?lang=en'>l</a><a href='/encoded?lang=en'>e</a><a href='/jump'>j</a>"),
+        t if t.starts_with("/api/") => reply("200 OK", "application/json", "{\"ok\":1}"),
+        _ => reply("404 Not Found", "text/plain", "none"),
+    }
+}
+
+/// Serves the site and keeps every request as `METHOD target body`.
+async fn site() -> (url::Url, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .filter_map(|l| l.split_once(':'))
+                            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length || n == 0 {
+                            let mut line = head.lines().next().unwrap_or("").split(' ');
+                            let method = line.next().unwrap_or("");
+                            let target = line.next().unwrap_or("/");
+                            seen.lock()
+                                .unwrap()
+                                .push(format!("{method} {target} {body}"));
+                            let _ = stream.write_all(answer(target).as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                    }
+                    if n == 0 {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (base.parse().unwrap(), log)
+}
+
+fn config() -> Option<ScanConfig> {
+    let mut cfg = ScanConfig::default();
+    cfg.browser.enabled = true;
+    if vane_browser::find(&cfg.browser).is_none() {
+        eprintln!("skipped: no Chrome or Chromium installed");
+        return None;
+    }
+    Some(cfg)
+}
+
+#[tokio::test]
+async fn pages_built_by_scripts_are_explored_and_tested() {
+    let Some(cfg) = config() else {
+        return;
+    };
+    let (target, log) = site().await;
+    let messages = Mutex::new(Vec::new());
+    let output = vane_audit::run_passive_scan(target, cfg, CancellationToken::new(), |m| {
+        messages.lock().unwrap().push(m)
+    })
+    .await
+    .unwrap();
+    let messages = messages.into_inner().unwrap().join("\n");
+    let log = log.lock().unwrap().join("\n");
+
+    // Reached only by running scripts and pressing buttons.
+    let urls: Vec<String> = output
+        .sitemap
+        .pages
+        .iter()
+        .map(|p| p.exchange.request.url[url::Position::BeforePath..].to_string())
+        .collect();
+    for expected in [
+        "/built-by-script",
+        "/api/find?q=1",
+        "/api/buy",
+        "/lang?lang=en",
+    ] {
+        assert!(
+            urls.iter().any(|u| u == expected),
+            "{expected}: {urls:?}\n{messages}"
+        );
+    }
+    assert!(log.contains(r#"POST /api/buy {"amount":"1"}"#), "{log}");
+    assert!(!log.contains("/api/wipe"), "destructive button was pressed");
+
+    let mut dom: Vec<(String, String)> = output
+        .findings
+        .iter()
+        .filter(|f| f.issue_def_id == DOM_XSS)
+        .map(|f| {
+            (
+                f.url[url::Position::BeforePath..].to_string(),
+                f.parameter.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    dom.sort();
+    let expected = [
+        ("/#/find?q=a", "q"),
+        ("/jump", "(fragment)"),
+        ("/lang?lang=en", "lang"),
+    ]
+    .map(|(u, p)| (u.to_string(), p.to_string()));
+    assert_eq!(dom, expected, "{messages}");
+}
+
+#[tokio::test]
+async fn passive_scans_press_nothing_and_memory_is_limited() {
+    let Some(mut cfg) = config() else {
+        return;
+    };
+    cfg.selection.light_active = false;
+    let (target, log) = site().await;
+    let quiet = |_: String| {};
+    vane_audit::run_passive_scan(target, cfg.clone(), CancellationToken::new(), quiet)
+        .await
+        .unwrap();
+    let log = log.lock().unwrap().join("\n");
+    assert!(log.contains("GET /api/find"), "scripts still run: {log}");
+    assert!(!log.contains("POST"), "{log}");
+
+    if cfg!(target_os = "linux") {
+        cfg.browser.memory_limit_mb = 20;
+        let (target, _) = site().await;
+        let messages = Mutex::new(Vec::new());
+        vane_audit::run_passive_scan(target, cfg, CancellationToken::new(), |m| {
+            messages.lock().unwrap().push(m)
+        })
+        .await
+        .expect("the scan goes on without the browser");
+        let messages = messages.into_inner().unwrap().join("\n");
+        assert!(messages.contains("more than 20 MB"), "{messages}");
+    }
+}

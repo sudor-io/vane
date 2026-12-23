@@ -81,6 +81,7 @@ pub struct CrawlResult {
     pub unvisited: usize,
 }
 
+#[derive(Clone)]
 pub struct CrawlLimits {
     pub max_depth: usize,
     pub max_pages: usize,
@@ -121,6 +122,11 @@ pub struct Scope {
     pub max_variants_per_path: usize,
     pub js_discovery: bool,
     pub concurrency: usize,
+}
+
+/// Whether a URL path or button label ends the session.
+pub fn looks_like_logout(text: &str) -> bool {
+    logout_pattern().is_match(text)
 }
 
 impl Default for Scope {
@@ -197,6 +203,21 @@ impl Scope {
         }
     }
 
+    pub fn avoids_destructive(&self) -> bool {
+        self.avoid_destructive
+    }
+
+    /// Whether a request made by the scripts of a page may be sent: the rules
+    /// for links, and for what scripts were found to call.
+    pub fn allows_page_request(&self, request: &Request) -> bool {
+        let safe = match request.parsed().method.to_ascii_uppercase().as_str() {
+            "GET" | "HEAD" | "OPTIONS" => true,
+            "POST" => self.submit_forms,
+            _ => self.submit_forms && !self.avoid_destructive,
+        };
+        safe && self.allows(&request.url) && self.allows_operation(request)
+    }
+
     /// Whether an imported API operation may be sent as a crawl seed.
     pub fn allows_operation(&self, request: &Request) -> bool {
         let method = request.parsed().method.to_ascii_uppercase();
@@ -228,7 +249,8 @@ impl Scope {
     }
 }
 
-fn request_key(request: &Request) -> String {
+/// Two requests with the same key are the same page to the crawler.
+pub fn request_key(request: &Request) -> String {
     let method = request.parsed().method.to_ascii_uppercase();
     let url = normalize(&request.url);
     match graphql::document(request) {
@@ -261,8 +283,36 @@ pub async fn crawl_with_seeds(
     stack: &HttpStack,
     policy: &SendPolicy,
     limits: &CrawlLimits,
+    on_page: impl FnMut(&CrawledPage),
+) -> CrawlResult {
+    let fresh = SiteMap::default();
+    crawl_from(start, seeds, fresh, stack, policy, limits, on_page).await
+}
+
+/// Go on with a finished crawl from newly found `requests`. The pages in
+/// `sitemap` are kept, count towards the page limit, and are not fetched again.
+pub async fn crawl_on(
+    start: url::Url,
+    requests: Vec<Request>,
+    sitemap: SiteMap,
+    stack: &HttpStack,
+    policy: &SendPolicy,
+    limits: &CrawlLimits,
+    on_page: impl FnMut(&CrawledPage),
+) -> CrawlResult {
+    crawl_from(start, requests, sitemap, stack, policy, limits, on_page).await
+}
+
+async fn crawl_from(
+    start: url::Url,
+    seeds: Vec<Request>,
+    mut sitemap: SiteMap,
+    stack: &HttpStack,
+    policy: &SendPolicy,
+    limits: &CrawlLimits,
     mut on_page: impl FnMut(&CrawledPage),
 ) -> CrawlResult {
+    let continued = !sitemap.pages.is_empty();
     let started = Instant::now();
     let start_origin = start.host_str().map(|h| {
         (
@@ -271,11 +321,10 @@ pub async fn crawl_with_seeds(
         )
     });
     let scope = &limits.scope;
-    let mut sitemap = SiteMap::default();
     let mut errors = Vec::new();
     let mut queue: VecDeque<(Request, usize)> = VecDeque::new();
     // Keys queued or visited: a link discovered on many pages is queued once.
-    let mut queued: HashSet<String> = HashSet::new();
+    let mut queued: HashSet<String> = sitemap.seen.clone();
     // Query-string variants seen per `METHOD path`.
     let mut variants: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut enqueue = |queue: &mut VecDeque<(Request, usize)>,
@@ -307,20 +356,22 @@ pub async fn crawl_with_seeds(
         *n += 1;
         queue.push_back((request, depth));
     };
-    enqueue(
-        &mut queue,
-        &mut queued,
-        Request::get(start.clone()),
-        0,
-        true,
-    );
+    if !continued {
+        enqueue(
+            &mut queue,
+            &mut queued,
+            Request::get(start.clone()),
+            0,
+            true,
+        );
+    }
     for seed in seeds {
-        enqueue(&mut queue, &mut queued, seed, 0, true);
+        enqueue(&mut queue, &mut queued, seed, 0, !continued);
     }
 
     // Seed from robots.txt: declared sitemaps and Disallow/Allow paths (a
     // classic map of the parts of a site its owner did not want indexed).
-    if let Some((host, _port)) = &start_origin {
+    if let Some((host, _port)) = start_origin.as_ref().filter(|_| !continued) {
         if let Ok(robots) = start.join("/robots.txt") {
             if robots
                 .host_str()
@@ -344,7 +395,7 @@ pub async fn crawl_with_seeds(
 
     // API descriptions at their usual addresses. Unlinked pages are only
     // guessed in active scans.
-    if scope.js_discovery && scope.submit_forms {
+    if scope.js_discovery && scope.submit_forms && !continued {
         let guesses = API_DESCRIPTIONS
             .iter()
             .filter_map(|path| start.join(path).ok());
@@ -365,7 +416,7 @@ pub async fn crawl_with_seeds(
 
     // GraphQL services: the schema lists every operation.
     let mut schemas_read: HashSet<String> = HashSet::new();
-    if scope.js_discovery && scope.submit_forms {
+    if scope.js_discovery && scope.submit_forms && !continued {
         let guesses: Vec<url::Url> = graphql::USUAL_PATHS
             .iter()
             .filter_map(|path| start.join(path).ok())

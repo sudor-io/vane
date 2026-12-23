@@ -136,7 +136,7 @@ mod tests {
             passive + active >= 60,
             "expected >= 60 built-in checks, got {passive} passive + {active} active"
         );
-        assert_eq!(TomlCatalog::embedded().all().len(), 72);
+        assert_eq!(TomlCatalog::embedded().all().len(), 74);
     }
 
     #[test]

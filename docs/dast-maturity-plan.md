@@ -75,12 +75,19 @@ slow-but-not-injectable endpoints.
   private keys, tokens), source map exposure, directory listing, mixed content,
   missing SRI on cross-origin scripts, known-vulnerable JS libraries.
 
-## Phase 6 — Modern applications (follow-up)
+## Phase 6 — Modern applications
 
-- Headless-browser crawling and DOM XSS taint tracking.
+Done:
+
+- Browser crawling and DOM XSS, proven by execution.
 - Static JavaScript endpoint extraction.
+- Multi-step logins, one-time codes, and form tokens that expire.
+- Access control tested with a second account (reading).
+
+Follow-up:
+
 - Postman / HAR / GraphQL-schema import.
-- Multi-credential authorization differential testing (BOLA/IDOR).
+- Access control for requests that change data.
 - Hosted OAST deployment recipe with HTTPS and SMTP listeners; more smuggling
   variants (TE.TE obfuscation, H2 downgrade, CL.0, pause-based).
 

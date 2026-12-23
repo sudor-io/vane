@@ -479,20 +479,46 @@ For broader diagnostics, see the [Troubleshooting Guide](23-troubleshooting.md).
 
 ---
 
+## Browser mode
+
+```bash
+vane scan https://staging.example.test --browser
+```
+
+Applications that build their pages in JavaScript show little to a crawler that
+reads HTML. With `--browser`, Vane opens the crawled pages in an installed
+Chrome or Chromium, lets their scripts run, fills in fields, and presses
+buttons. New requests, links, forms, and script routes such as `#/search` become
+part of the scan.
+
+- The browser has no network access of its own. Vane sends its requests, so
+  scope, session, headers, and rate limits apply, and other hosts are not
+  contacted unless `browser.allow_hosts` names them.
+- Passive scans open pages but press nothing. Buttons that look destructive or
+  end the session are never pressed while `scope.avoid_destructive` is on.
+- **DOM-based XSS** is tested during the active audit. Payloads go into the URL
+  fragment, query parameters, and parameters of script routes. A finding means
+  that the injected code ran, twice, and that the server did not send it back.
+- Expect several hundred megabytes of memory. The browser is closed above
+  `browser.memory_limit_mb` (1500 by default), and the scan continues.
+
+Browser mode runs on Linux and macOS, and not as root. Settings are in the
+[`browser` section](02-architecture.md#browser).
+
+---
+
 ## Active scanning limitations
 
 - **Derived input kinds:** Query, form body, cookie, top-level JSON strings,
   selected headers, entire body, and path filename are derived automatically.
   XML, multipart, and GraphQL string arguments are derived as well. GraphQL
   operations are only discovered when the server answers introspection.
-- **JavaScript-heavy applications:** Vane does not execute a headless browser
-  or dynamically render JavaScript-driven pages. Content and endpoints that
-  appear only after client-side execution may not be discovered; supply an
-  OpenAPI description or direct API workflows where applicable.
-- **Authentication flows:** Login is form-based (`POST` or `GET`) with static
-  extra fields and pre-seeded cookies. Multi-step MFA/TOTP flows and dynamic
-  CSRF scraping are not automated; use pre-seeded cookies or configure
-  additional static fields when appropriate.
+- **JavaScript-heavy applications:** Pages are rendered only in
+  [browser mode](#browser-mode). Without it, content that appears after scripts
+  run may not be discovered; an OpenAPI description helps for APIs.
+- **Authentication flows:** Logins with several steps and one-time codes are
+  supported. CAPTCHAs and codes sent by SMS or e-mail are not; use pre-seeded
+  cookies for such accounts.
 - **Heuristic detections:** Timing, signature, and differential checks may
   require manual confirmation. Treat confidence levels as guidance and inspect
   evidence.

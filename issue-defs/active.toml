@@ -299,3 +299,23 @@ cwe = ["CWE-90"]
 phase = "A2"
 summary = "Input is concatenated into an LDAP search filter. An attacker can change which directory entries match, bypass authentication built on the search, and read directory data."
 references = ["https://owasp.org/www-community/attacks/LDAP_Injection"]
+
+[[def]]
+id = 9000428
+slug = "xss-dom"
+name = "Cross-site scripting (DOM-based)"
+typical_severity = "high"
+cwe = ["CWE-79"]
+phase = "A2"
+summary = "A script of the page writes part of its address into the document, into code, or into a navigation without encoding it. An attacker who gets a user to open a prepared link runs code in that user's session. Use safe properties such as textContent, and validate values used as addresses."
+references = ["https://owasp.org/www-community/attacks/DOM_Based_XSS"]
+
+[[def]]
+id = 9000429
+slug = "broken-access-control"
+name = "Broken access control"
+typical_severity = "high"
+cwe = ["CWE-639", "CWE-862"]
+phase = "A2"
+summary = "A page that belongs to one account is also returned to another account that has no link to it. Check on the server, for every request, that the signed-in user may read the requested record."
+references = ["https://owasp.org/Top10/A01_2021-Broken_Access_Control/"]

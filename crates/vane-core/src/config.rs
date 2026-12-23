@@ -28,6 +28,84 @@ pub struct ScanConfig {
     pub rewrite: RewriteConfig,
     pub api: ApiConfig,
     pub scope: ScopeConfig,
+    pub browser: BrowserConfig,
+    pub access_control: AccessControlConfig,
+}
+
+/// A second account, to test whether it can read the first one's pages.
+/// The test runs when any credential is set, and only sends GET requests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AccessControlConfig {
+    /// Logs in the way `[session]` describes.
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub totp_secret: Option<String>,
+    /// Session cookies, instead of a login.
+    pub cookies: BTreeMap<String, String>,
+    /// Headers that identify the account, such as `Authorization`.
+    pub headers: BTreeMap<String, String>,
+    /// Pages of the first account tested at most.
+    pub max_pages: usize,
+}
+
+impl Default for AccessControlConfig {
+    fn default() -> Self {
+        Self {
+            username: None,
+            password: None,
+            totp_secret: None,
+            cookies: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            max_pages: 200,
+        }
+    }
+}
+
+impl AccessControlConfig {
+    pub fn is_configured(&self) -> bool {
+        self.username.is_some() || !self.cookies.is_empty() || !self.headers.is_empty()
+    }
+}
+
+/// Optional discovery with an installed Chrome or Chromium.
+///
+/// Off by default: a browser needs several hundred megabytes of memory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BrowserConfig {
+    pub enabled: bool,
+    /// Browser executable. Default: the first one found in the usual places.
+    pub path: Option<String>,
+    /// Pages opened at most.
+    pub max_pages: usize,
+    /// Pages open at the same time.
+    pub tabs: usize,
+    /// Longest time spent waiting for one page to settle.
+    pub page_timeout_ms: u64,
+    /// The browser is closed when it uses more than this (Linux). 0: no limit.
+    pub memory_limit_mb: usize,
+    /// Other hosts pages may load scripts and data from, such as a CDN the
+    /// application needs. Everything else off the target stays blocked.
+    pub allow_hosts: Vec<String>,
+    /// Local storage entries set before pages run. `{token}` stands for the
+    /// token captured at login.
+    pub local_storage: BTreeMap<String, String>,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: None,
+            max_pages: 30,
+            tabs: 2,
+            page_timeout_ms: 10_000,
+            memory_limit_mb: 1500,
+            allow_hosts: Vec::new(),
+            local_storage: BTreeMap::new(),
+        }
+    }
 }
 
 /// Crawl scope and discovery behaviour.
@@ -302,6 +380,31 @@ pub struct SessionConfig {
     pub check_url: Option<String>,
     /// Minimum seconds between automatic re-logins (login storm guard).
     pub reauth_min_interval_secs: u64,
+    /// Shared secret of an authenticator app (base32, as shown next to the QR
+    /// code). `{totp}` in a field value becomes the current one-time code.
+    pub totp_secret: Option<String>,
+    pub totp_digits: u32,
+    pub totp_period_secs: u64,
+    /// Requests that complete the login after the credentials were sent, in
+    /// order: a one-time code, a tenant choice, a consent page.
+    pub steps: Vec<LoginStep>,
+}
+
+/// One further request of a login. Field values may contain `{username}`,
+/// `{password}`, `{totp}`, and `{token}` (see `token_json_path`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoginStep {
+    /// Address, absolute or relative to `login_url`. Without one, the form on
+    /// the page the previous request led to is submitted.
+    pub url: Option<String>,
+    /// Default: `POST`, or `GET` for a `url` without `fields`.
+    pub method: Option<String>,
+    pub fields: BTreeMap<String, String>,
+    /// `"form"` (default) or `"json"`.
+    pub body_format: Option<String>,
+    /// Text the response must contain for the login to go on.
+    pub expect: Option<String>,
 }
 
 impl Default for SessionConfig {
@@ -327,6 +430,10 @@ impl Default for SessionConfig {
             logged_out_indicator: None,
             check_url: None,
             reauth_min_interval_secs: 10,
+            totp_secret: None,
+            totp_digits: 6,
+            totp_period_secs: 30,
+            steps: Vec::new(),
         }
     }
 }
@@ -754,6 +861,22 @@ impl ScanConfig {
         if sess.reauth_min_interval_secs != sd_sess.reauth_min_interval_secs {
             out.session.reauth_min_interval_secs = sess.reauth_min_interval_secs;
         }
+        if sess.totp_secret.is_some() {
+            out.session.totp_secret = sess.totp_secret.clone();
+        }
+        pick!(
+            out.session.totp_digits,
+            sess.totp_digits,
+            sd_sess.totp_digits
+        );
+        pick!(
+            out.session.totp_period_secs,
+            sess.totp_period_secs,
+            sd_sess.totp_period_secs
+        );
+        if !sess.steps.is_empty() {
+            out.session.steps = sess.steps.clone();
+        }
 
         let t = &overlay.tls;
         let td = &od.tls;
@@ -824,6 +947,35 @@ impl ScanConfig {
             scd.crawl_concurrency
         );
 
+        if overlay.access_control != od.access_control {
+            out.access_control = overlay.access_control.clone();
+        }
+        if overlay.browser != od.browser {
+            let (b, bd) = (&overlay.browser, &od.browser);
+            pick!(out.browser.enabled, b.enabled, bd.enabled);
+            if b.path.is_some() {
+                out.browser.path = b.path.clone();
+            }
+            pick!(out.browser.max_pages, b.max_pages, bd.max_pages);
+            pick!(out.browser.tabs, b.tabs, bd.tabs);
+            pick!(
+                out.browser.page_timeout_ms,
+                b.page_timeout_ms,
+                bd.page_timeout_ms
+            );
+            pick!(
+                out.browser.memory_limit_mb,
+                b.memory_limit_mb,
+                bd.memory_limit_mb
+            );
+            if !b.allow_hosts.is_empty() {
+                out.browser.allow_hosts = b.allow_hosts.clone();
+            }
+            if !b.local_storage.is_empty() {
+                out.browser.local_storage = b.local_storage.clone();
+            }
+        }
+
         let px = &overlay.proxy;
         let pxd = &od.proxy;
         if px.url != pxd.url {
@@ -884,6 +1036,28 @@ impl ScanConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The examples of docs/07-sessions.md, merged over the defaults.
+    #[test]
+    fn documented_login_and_account_settings_load() {
+        let guide = include_str!("../../../docs/07-sessions.md");
+        let example = |marker: &str| {
+            guide
+                .split("```toml\n")
+                .filter_map(|part| part.split("```").next())
+                .find(|block| block.contains(marker))
+                .unwrap_or_else(|| panic!("no example with {marker}"))
+        };
+        let login: ScanConfig = toml::from_str(example("[[session.steps]]")).unwrap();
+        let merged = ScanConfig::default().overlay(&login);
+        assert_eq!(merged.session.steps.len(), 2);
+        assert_eq!(merged.session.steps[0].fields["code"], "{totp}");
+        assert!(merged.session.totp_secret.is_some() && !merged.access_control.is_configured());
+
+        let second: ScanConfig = toml::from_str(example("[access_control]\n")).unwrap();
+        let merged = merged.overlay(&second);
+        assert!(merged.access_control.is_configured() && merged.session.enabled);
+    }
 
     #[test]
     fn defaults_are_light_profile() {

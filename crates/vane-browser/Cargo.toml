@@ -1,0 +1,23 @@
+[package]
+name = "vane-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional browser-based discovery and DOM XSS testing for Vane"
+
+[dependencies]
+vane-core = { workspace = true }
+vane-http = { workspace = true }
+vane-crawl = { path = "../vane-crawl" }
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures = "0.3"
+anyhow = { workspace = true }
+bytes = { workspace = true }
+url = { workspace = true }
+tracing = { workspace = true }
+serde_json = "1"
+base64 = "0.22"
+tempfile = { workspace = true }

@@ -13,6 +13,7 @@ vane-http = { workspace = true }
 vane-api = { path = "../vane-api" }
 vane-checks = { path = "../vane-checks" }
 vane-crawl = { path = "../vane-crawl" }
+vane-browser = { path = "../vane-browser" }
 vane-oast = { path = "../vane-oast" }
 vane-store = { path = "../vane-store" }
 tokio = { workspace = true }

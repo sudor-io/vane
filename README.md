@@ -15,9 +15,9 @@ seeding, resumable storage, and CI-ready reporting.
 
 **Experimental public preview — v0.1.0 (pre-1.0).**
 
-The repository contains a 13-crate Rust workspace, 79 built-in checks (34
-passive and 45 active) backed by 72 issue definitions, and a workspace test
-suite with 414 tests. The CI workflow runs formatting, clippy, workspace tests,
+The repository contains a 14-crate Rust workspace, 79 built-in checks (34
+passive and 45 active) backed by 74 issue definitions, and a workspace test
+suite with 429 tests. The CI workflow runs formatting, clippy, workspace tests,
 and a release build.
 
 Internal tests and local fixtures verify expected behavior in this repository;
@@ -29,8 +29,14 @@ The CLI, configuration schema, and library APIs may change before 1.0.
 ## Key capabilities
 
 - **Crawling and sessions** — same-origin HTML/robots/sitemap crawling,
-  authenticated login and re-authentication, cookie jar, and OpenAPI 3.x /
-  Swagger 2.0 (JSON/YAML) API seed requests.
+  authenticated login and re-authentication, multi-step logins with one-time
+  codes, cookie jar, and OpenAPI 3.x / Swagger 2.0 (JSON/YAML) API seed
+  requests.
+- **Browser mode (optional)** — `--browser` opens pages in an installed Chrome
+  or Chromium to find what only scripts show, and tests for DOM-based XSS. Its
+  requests go through Vane's own scope, session, and rate limits.
+- **Access control with two accounts** — pages of one account are requested as
+  a second one to find records that are not checked for their owner.
 - **Passive and active auditing** — 79 built-in checks covering header and
   cookie hygiene, content security policy, CORS, credentials, JWT, reflected
   and stored XSS, error/boolean/time-based SQL injection, path traversal, open
@@ -188,15 +194,17 @@ reports locally with the quick-start fixture above.
   first server only, and JSON or form-urlencoded bodies. Postman, HAR, and
   WSDL/SOAP import are not implemented. GraphQL operations are read from the
   server's introspection answer, not from a schema file.
-- **Browser and JavaScript scope:** API calls are read from JavaScript source,
-  but pages are not rendered: there is no headless browser, so DOM-based XSS
-  and content that only appears after scripts run are not covered.
+- **Browser and JavaScript scope:** without `--browser`, API calls are read
+  from JavaScript source but pages are not rendered. Browser mode needs an
+  installed Chrome or Chromium on Linux or macOS, does not run as root, and
+  covers DOM-based XSS from the page address only (not from messages, storage,
+  or the referrer).
 - **Extensions:** no scripting runtime or WASM check sandbox; Nuclei support
   covers a documented HTTP template subset only.
 - **Operations:** no distributed queue mode, Prometheus metrics export, or
   multi-platform prebuilt release matrix yet.
-- **Access-control depth:** broad BOLA/IDOR and full authorization-differential
-  automation are not implemented.
+- **Access-control depth:** the two-account test reads pages (`GET`) only.
+  Whether one account can change another's data is not tested.
 
 ## Contributing
 

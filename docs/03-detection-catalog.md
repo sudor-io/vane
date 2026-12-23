@@ -160,6 +160,8 @@ can enable the underlying phase directly.
 | Rule ID | Finding name | Phase | Minimum profile | What it evaluates |
 |---:|---|---|---|---|
 | `2097920` | Cross-site scripting (reflected) | A2 | Light | Whether user input breaks out of its reflection context into executable code. Confirmation parses the response as HTML5 and requires the canary to be live code (script element, event handler, or `javascript:` URL); encoded or inert reflections are not reported. |
+| `9000428` | Cross-site scripting (DOM-based) | A2 | Light, with `--browser` | Whether scripts of a page run code taken from its address. Reported only when the injected code ran in the browser. |
+| `9000429` | Broken access control | A2 | Light, with `[access_control]` | Whether a second account can read pages that belong to the first one. |
 | `2097936` | Cross-site scripting (stored) | S2 | Medium | Whether submitted marker content is later stored and rendered in an executable context on a crawled page. |
 | `1049088` | SQL injection | A2 / A4 | Light (A2), Medium (A4) | Database error signatures absent from the baseline (upgraded to Certain when a syntax-balanced control removes the error); boolean inference with dynamic-content-tolerant response diffing and an independent confirmation pair (`A2`); time delays that must scale across short, zero, and long probes (`A4`). |
 | `1049344` | File path traversal | A2 | Light | Whether path traversal input reaches file content outside the intended directory. When no system file can be read but the parameter demonstrably follows `..`, the finding is medium severity and asks for a manual check. |

@@ -160,6 +160,9 @@ Configure session behavior in `[session]`:
 | `login_body_format` | String | `"form"` | `"form"` for URL-encoded bodies or `"json"` for JSON login APIs. |
 | `token_json_path` | String | None | Dot path of a token in a JSON login response (`access_token`, `data.token`). The token is sent on every request in `token_header`. |
 | `token_header` / `token_prefix` | String | `Authorization` / `"Bearer "` | Header and prefix used for a captured token. |
+| `totp_secret` | String | Not set | Shared secret of an authenticator app (base32). `{totp}` in a field value becomes the current code. |
+| `totp_digits` / `totp_period_secs` | Integer | `6` / `30` | Length and lifetime of the codes. |
+| `steps` | List of tables | Empty | Further requests that complete the login. See [Logins with several steps](#logins-with-several-steps). |
 
 > **Note:** Setting `enabled = true` without a valid absolute `login_url` does
 > not perform a form login. The scan prints `session: no login configured` and
@@ -199,11 +202,78 @@ remember = "true"
 > copied into `extra_fields`: with `fetch_login_form = true` (the default)
 > hidden fields are read from the live login page.
 >
-> **Important:** `extra_fields` values are static configuration values. Vane
-> does not automatically fetch the login page, scrape a per-login CSRF token, or
-> solve MFA challenges. If a required token changes per session, generate a
-> fresh preset/session cookie closer to scan time, or use a pre-seeded cookie
-> from a controlled authenticated session.
+> `extra_fields` values may contain `{username}`, `{password}`, and `{totp}`.
+> Vane does not solve CAPTCHAs, and does not receive codes by SMS or e-mail; use
+> a pre-seeded cookie for such accounts.
+
+### Logins with several steps
+
+`[[session.steps]]` lists the requests that follow the user name and password,
+in order. Without a `url`, a step submits the form on the page the previous
+request led to, including its hidden fields:
+
+```toml
+[session]
+enabled = true
+login_url = "https://app.example.test/login"
+username = "tester"
+password = "use-a-protected-secret-file"
+success_indicator = "Dashboard"
+# Shown next to the QR code when the authenticator app is set up.
+totp_secret = "GEZDGNBVGY3TQOJQ"
+
+[[session.steps]]
+fields = { code = "{totp}" }
+
+[[session.steps]]
+url = "/tenants/42/select"
+expect = "Dashboard"
+```
+
+| Step key | Default | Description |
+|---|---|---|
+| `url` | Form of the previous page | Address, absolute or relative to `login_url`. |
+| `method` | `POST`, or `GET` for a `url` without `fields` | Request method. |
+| `fields` | Empty | Field values. `{username}`, `{password}`, `{totp}`, and `{token}` (the token of `token_json_path`) are filled in. |
+| `body_format` | `"form"` | `"form"` or `"json"`. |
+| `expect` | Not set | Text the response must contain. Otherwise the login has failed. |
+
+Each one-time code is used once. Logging in again within the same 30 seconds
+waits for the next code, so a login with codes audits with one session.
+
+### Form tokens during the scan
+
+Forms often carry a hidden token that is valid for one session or a single
+submission. The active audit recognises such fields, reads a current value from
+the page with the form, and puts it in place of the one seen during the crawl.
+This needs no configuration. Forms whose token is valid once are tested one
+request at a time per session, which takes longer.
+
+### Testing access control with two accounts
+
+Give Vane a second account with the same or fewer rights:
+
+```toml
+[access_control]
+username = "second-tester"
+password = "use-a-protected-secret-file"
+```
+
+or, for sessions without a login form, its cookies or headers:
+
+```toml
+[access_control.cookies]
+sid = "session-cookie-of-the-second-account"
+```
+
+The site is crawled again as the second account. Pages only the first account
+was led to are then requested as the second one. *Broken access control* is
+reported when the second account receives the page's own content, although no
+page it can see leads there and the page is refused without a login. The
+finding is firm when the content names the first account (`session.username`),
+and otherwise tentative: check whether the second account is meant to read it.
+
+Only `GET` requests are sent, and nothing is submitted as the second account.
 
 ### Pre-seeded cookies
 

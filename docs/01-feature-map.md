@@ -184,7 +184,10 @@ Authenticated scanning lets Vane reach protected application areas by signing
 in before discovery and carrying the resulting session across all scan
 activity.
 
-- Login flow supports form `POST` or `GET` submissions.
+- Login flow supports form `POST` or `GET` submissions, JSON logins, further
+  steps, and one-time codes of authenticator apps.
+- Form tokens that expire are renewed during the active audit.
+- With a second account, Vane tests whether it can read the first one's pages.
 - Session cookies are stored in a cookie jar and applied automatically to
   crawler requests, passive exchanges, active probes, and fuzz requests.
 - Pre-seeded cookies can be supplied when form login is not practical.
@@ -439,12 +442,10 @@ They should not be assumed to exist when designing workflows:
 - Mobile application testing or network-layer vulnerability scanning.
 - Exploit generation or automated exploitation.
 - Distributed scan queues or multi-node scan orchestration.
-- Headless browser execution, dynamic JavaScript rendering, or automatic
-  JavaScript endpoint extraction.
 - Form auto-submission during crawling or wordlist-based content discovery.
 - Postman collections, HAR files, WSDL/SOAP services, or GraphQL schema import.
 - Automatic API key, OAuth, or OpenAPI security-scheme credential generation.
-- Full authorization-differential/BOLA/IDOR automation.
+- Access-control tests that change data (reading is tested with two accounts).
 - Scripting runtime or arbitrary third-party check sandbox.
 - HTTP/3/QUIC transport.
 - Environment-variable proxy auto-discovery, SOCKS proxies, or HTTPS proxy

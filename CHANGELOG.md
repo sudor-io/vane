@@ -76,6 +76,18 @@ All notable changes to Vane are documented in this file. The format follows
 
 ### Added
 
+- Browser mode (`--browser`, `[browser]`): pages are opened in an installed
+  Chrome or Chromium, their scripts run, and their buttons are pressed. Every
+  request goes through Vane's own HTTP stack, so scope, session, and limits
+  apply. The browser is closed when it uses more than `memory_limit_mb`.
+- DOM-based XSS is tested in browser mode, for the URL fragment, query
+  parameters, and parameters of script routes. A finding means that injected
+  code ran.
+- Logins with further steps (`[[session.steps]]`) and one-time codes of
+  authenticator apps (`session.totp_secret`, `{totp}`).
+- Probes carry a current form token. Tokens that are valid once or for one
+  session are read again from the page with the form.
+- Broken access control is tested with a second account (`[access_control]`).
 - API calls are reconstructed from JavaScript with their method, path, query,
   and body fields. API descriptions served by the site itself are imported.
 - GraphQL: every operation of the server's schema that takes arguments is

@@ -23,13 +23,14 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use vane_core::active::RawProbeOutcome;
-use vane_core::config::{HttpConfig, TlsConfig};
+use vane_core::config::{HttpConfig, LoginStep, TlsConfig};
 use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
 use vane_core::SessionConfig;
 use vane_core::{RedirectPolicy, ScanConfig};
 
 pub mod cookie;
 mod gate;
+mod onetime;
 mod proxy;
 mod rewrite;
 
@@ -139,6 +140,20 @@ pub struct SessionInfo {
 struct SessionRuntime {
     cfg: SessionConfig,
     login_url: url::Url,
+    /// One-time codes, or what is wrong with their configuration.
+    codes: Option<Result<onetime::OneTimeCodes, String>>,
+}
+
+impl SessionRuntime {
+    /// Whether logging in takes a one-time code.
+    fn wants_code(&self) -> bool {
+        let steps = self.cfg.steps.iter().flat_map(|s| s.fields.values());
+        self.cfg
+            .extra_fields
+            .values()
+            .chain(steps)
+            .any(|v| v.contains("{totp}"))
+    }
 }
 
 type DirectClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -301,6 +316,13 @@ impl HttpStack {
                 stack.session = Some(SessionRuntime {
                     cfg: cfg.session.clone(),
                     login_url: login,
+                    codes: cfg.session.totp_secret.as_ref().map(|secret| {
+                        onetime::OneTimeCodes::new(
+                            secret,
+                            cfg.session.totp_digits,
+                            cfg.session.totp_period_secs,
+                        )
+                    }),
                 });
             }
         }
@@ -499,7 +521,9 @@ impl HttpStack {
             *left = Some(Instant::now());
             *slot.cookies.lock().unwrap() = CookieJar::default();
         }
-        if self.session.is_some() {
+        if self.session.is_none() {
+            slot.login_epoch.fetch_add(1, Ordering::Relaxed);
+        } else {
             self.try_reauth(epoch).await;
         }
     }
@@ -549,6 +573,8 @@ impl HttpStack {
             if !logged_in
                 || runtime.cfg.check_url.is_none()
                 || runtime.cfg.token_json_path.is_some()
+                // Each login would wait for a new code.
+                || runtime.wants_code()
             {
                 return 1;
             }
@@ -621,6 +647,16 @@ impl HttpStack {
         request: Request,
         policy: &SendPolicy,
     ) -> Result<(Response, bool), SendError> {
+        let (response, to_login, _) = self.walk_to(request, policy).await?;
+        Ok((response, to_login))
+    }
+
+    /// [`Self::walk`], also returning the address of the final response.
+    async fn walk_to(
+        &self,
+        request: Request,
+        policy: &SendPolicy,
+    ) -> Result<(Response, bool, url::Url), SendError> {
         let home = request.url.clone();
         let mut current = request;
         let mut login_redirect = false;
@@ -640,11 +676,11 @@ impl HttpStack {
                         login_redirect = true;
                     }
                     if !policy.follow_off_site && !self.is_trusted(&next_url, &home) {
-                        return Ok((response, login_redirect));
+                        return Ok((response, login_redirect, current.url));
                     }
                     current = Request::get(next_url);
                 }
-                None => return Ok((response, login_redirect)),
+                None => return Ok((response, login_redirect, current.url)),
             }
         }
         unreachable!("loop returns via depth check")
@@ -657,6 +693,37 @@ impl HttpStack {
 
     pub fn session_info(&self) -> Option<SessionInfo> {
         self.session_info.lock().unwrap().clone()
+    }
+
+    /// Token captured from a JSON login response, without its prefix.
+    pub fn session_token(&self) -> Option<String> {
+        let runtime = self.session.as_ref()?;
+        let (_, value) = self.auth_token.lock().unwrap().clone()?;
+        Some(
+            value
+                .strip_prefix(runtime.cfg.token_prefix.as_str())
+                .unwrap_or(&value)
+                .to_string(),
+        )
+    }
+
+    /// The current session: its number, and how often it has logged in.
+    pub fn session_state(&self) -> (usize, u64) {
+        let open = self.open_slots.load(Ordering::Relaxed);
+        let slot = SESSION_SLOT.try_with(|s| *s).unwrap_or(0);
+        let slot = if slot < open { slot } else { 0 };
+        (slot, self.slots[slot].login_epoch.load(Ordering::Relaxed))
+    }
+
+    /// Cookies the session sends to `url`.
+    pub fn cookies_for(&self, url: &url::Url) -> Vec<(String, String)> {
+        let header = self.slot().cookies.lock().unwrap().apply(url, None, true);
+        header
+            .unwrap_or_default()
+            .split("; ")
+            .filter_map(|c| c.split_once('='))
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
     }
 
     /// Cookie names currently held (never values).
@@ -681,6 +748,34 @@ impl HttpStack {
             follow_off_site: true,
             label: "session-login".into(),
         };
+        let failed = |status: Option<u16>, message: String| SessionInfo {
+            authenticated: false,
+            login_status: status,
+            cookie_count: self.slot().cookies.lock().unwrap().len(),
+            message,
+        };
+        // Everything the configured values may refer to.
+        let mut values = vec![
+            (
+                "{username}",
+                runtime.cfg.username.clone().unwrap_or_default(),
+            ),
+            (
+                "{password}",
+                runtime.cfg.password.clone().unwrap_or_default(),
+            ),
+        ];
+        let wants_code = runtime.wants_code();
+        match &runtime.codes {
+            Some(Ok(codes)) if wants_code => values.push(("{totp}", codes.next().await)),
+            Some(Err(problem)) => return Ok(self.record_login(failed(None, problem.clone()))),
+            None if wants_code => {
+                let message = "{totp} is used but session.totp_secret is not set";
+                return Ok(self.record_login(failed(None, message.into())));
+            }
+            _ => {}
+        }
+
         // Pre-login fetch: collect the login form's hidden fields (CSRF
         // tokens, view state, nonces) and any pre-session cookies, and post
         // to the form's own action when it has one.
@@ -704,22 +799,40 @@ impl HttpStack {
                 }
             }
         }
-        let request = build_login_request(&runtime.cfg, &runtime.login_url, &prefill)?;
-        let (response, _) = self.walk(request, &policy).await?;
-        let status = response.status();
-        // Token-based sessions: capture the token from the JSON response.
-        let mut token_ok = true;
-        if let Some(path) = runtime.cfg.token_json_path.as_deref() {
-            match json_token(response.body(), path) {
-                Some(token) => {
-                    *self.auth_token.lock().unwrap() = Some((
-                        runtime.cfg.token_header.clone(),
-                        format!("{}{}", runtime.cfg.token_prefix, token),
-                    ));
+        let request = build_login_request(&runtime.cfg, &runtime.login_url, &prefill, &values)?;
+        let (mut response, _, mut page_url) = self.walk_to(request, &policy).await?;
+        let mut token_ok = self.capture_token(&runtime.cfg, &response);
+
+        for (i, step) in runtime.cfg.steps.iter().enumerate() {
+            if let Some(token) = self.session_token() {
+                values.retain(|(name, _)| *name != "{token}");
+                values.push(("{token}", token));
+            }
+            let request = match build_step(step, &runtime.login_url, &page_url, &response, &values)
+            {
+                Ok(request) => request,
+                Err(problem) => {
+                    let message = format!("login step {}: {problem}", i + 1);
+                    return Ok(self.record_login(failed(Some(response.status()), message)));
                 }
-                None => token_ok = false,
+            };
+            (response, _, page_url) = self.walk_to(request, &policy).await?;
+            token_ok |= self.capture_token(&runtime.cfg, &response);
+            let expected = step
+                .expect
+                .as_ref()
+                .is_none_or(|text| response.body_contains(text.as_bytes()));
+            if response.status() >= 400 || !expected {
+                let message = format!(
+                    "login step {} did not succeed (status {})",
+                    i + 1,
+                    response.status()
+                );
+                return Ok(self.record_login(failed(Some(response.status()), message)));
             }
         }
+        let status = response.status();
+        let token_ok = token_ok || runtime.cfg.token_json_path.is_none();
 
         let status_ok = runtime
             .cfg
@@ -746,11 +859,31 @@ impl HttpStack {
             cookie_count,
             message,
         };
+        Ok(self.record_login(info))
+    }
+
+    fn record_login(&self, info: SessionInfo) -> SessionInfo {
         *self.session_info.lock().unwrap() = Some(info.clone());
-        if authenticated {
+        if info.authenticated {
             self.slot().login_epoch.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(info)
+        info
+    }
+
+    /// Keep the token of a JSON login response, if this is one.
+    fn capture_token(&self, cfg: &SessionConfig, response: &Response) -> bool {
+        let token = cfg
+            .token_json_path
+            .as_deref()
+            .and_then(|path| json_token(response.body(), path));
+        let Some(token) = token else {
+            return false;
+        };
+        *self.auth_token.lock().unwrap() = Some((
+            cfg.token_header.clone(),
+            format!("{}{}", cfg.token_prefix, token),
+        ));
+        true
     }
 
     /// Re-login after an unauthenticated response. Concurrent callers share a
@@ -1620,26 +1753,37 @@ struct LoginForm {
 /// and any other named input that carries a value (submit buttons, tenant
 /// selectors). Credential inputs are left to the configured values.
 fn extract_login_form(html: &str, page_url: &url::Url, password_field: &str) -> LoginForm {
+    extract_form(html, page_url, |ty, name| {
+        ty.eq_ignore_ascii_case("password") || name == password_field
+    })
+    .unwrap_or_default()
+}
+
+/// The first form with an input for which `wanted(type, name)` holds.
+fn extract_form(
+    html: &str,
+    page_url: &url::Url,
+    wanted: impl Fn(&str, &str) -> bool,
+) -> Option<LoginForm> {
     let doc = scraper::Html::parse_document(html);
     let form_sel = scraper::Selector::parse("form").expect("static selector");
     let input_sel =
         scraper::Selector::parse("input, button[name], select[name]").expect("static selector");
     let mut chosen = None;
     for form in doc.select(&form_sel) {
-        let has_password = form.select(&input_sel).any(|i| {
+        let has_input = form.select(&input_sel).any(|i| {
             let v = i.value();
-            v.attr("type")
-                .is_some_and(|t| t.eq_ignore_ascii_case("password"))
-                || v.attr("name") == Some(password_field)
+            wanted(
+                v.attr("type").unwrap_or("text"),
+                v.attr("name").unwrap_or(""),
+            )
         });
-        if has_password {
+        if has_input {
             chosen = Some(form);
             break;
         }
     }
-    let Some(form) = chosen else {
-        return LoginForm::default();
-    };
+    let form = chosen?;
     let mut fields = Vec::new();
     for input in form.select(&input_sel) {
         let v = input.value();
@@ -1664,7 +1808,7 @@ fn extract_login_form(html: &str, page_url: &url::Url, password_field: &str) -> 
         .filter(|a| !a.trim().is_empty())
         .and_then(|a| page_url.join(a.trim()).ok())
         .filter(|u| matches!(u.scheme(), "http" | "https"));
-    LoginForm { fields, action }
+    Some(LoginForm { fields, action })
 }
 
 /// Resolve a dot path (`data.token`, `tokens.0.value`) in a JSON body to a
@@ -1698,6 +1842,7 @@ fn build_login_request(
     cfg: &SessionConfig,
     login_url: &url::Url,
     prefill: &LoginForm,
+    values: &[(&str, String)],
 ) -> Result<Request, SendError> {
     let mut fields: Vec<(String, String)> = Vec::new();
     let mut set = |k: &str, v: &str| {
@@ -1717,16 +1862,84 @@ fn build_login_request(
         set(&cfg.password_field, pass);
     }
     for (k, v) in &cfg.extra_fields {
-        set(k, v);
+        set(k, &fill_in(v, values));
     }
     let target = prefill.action.as_ref().unwrap_or(login_url);
     let json = cfg.login_body_format.trim().eq_ignore_ascii_case("json");
+    Ok(form_request(target, &cfg.login_method, &fields, json))
+}
 
-    let method = cfg.login_method.trim().to_ascii_uppercase();
-    let raw = if method == "GET" {
+/// `text` with every placeholder replaced by its value.
+fn fill_in(text: &str, values: &[(&str, String)]) -> String {
+    values
+        .iter()
+        .fold(text.to_string(), |t, (name, value)| t.replace(name, value))
+}
+
+/// The request of one further login step. `page` is what the previous request
+/// led to, at `page_url`.
+fn build_step(
+    step: &LoginStep,
+    login_url: &url::Url,
+    page_url: &url::Url,
+    page: &Response,
+    values: &[(&str, String)],
+) -> Result<Request, String> {
+    let form = extract_form(
+        &String::from_utf8_lossy(page.body()),
+        page_url,
+        |ty, name| match step.fields.is_empty() {
+            true => !name.is_empty() || ty.eq_ignore_ascii_case("submit"),
+            false => step.fields.contains_key(name),
+        },
+    );
+    let url = match &step.url {
+        Some(url) => Some(
+            login_url
+                .join(&fill_in(url, values))
+                .map_err(|e| format!("invalid url: {e}"))?,
+        ),
+        None => None,
+    };
+    let default = match url.is_some() && step.fields.is_empty() {
+        true => "GET",
+        false => "POST",
+    };
+    let method = step.method.as_deref().unwrap_or(default);
+    // Opening a page takes nothing from the previous one.
+    let opens = url.is_some() && step.fields.is_empty();
+    let form = match (form, &url) {
+        (_, Some(_)) if opens => LoginForm::default(),
+        (Some(form), _) => form,
+        (None, Some(_)) => LoginForm::default(),
+        (None, None) => {
+            return Err("the previous page has no form with these fields; set its url".into());
+        }
+    };
+    let target = url.or(form.action).unwrap_or_else(|| page_url.clone());
+    let mut fields = form.fields;
+    for (name, value) in &step.fields {
+        fields.retain(|(n, _)| n != name);
+        fields.push((name.clone(), fill_in(value, values)));
+    }
+    let json = step
+        .body_format
+        .as_deref()
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("json"));
+    Ok(form_request(&target, method, &fields, json))
+}
+
+fn form_request(
+    target: &url::Url,
+    method: &str,
+    fields: &[(String, String)],
+    json: bool,
+) -> Request {
+    let method = method.trim().to_ascii_uppercase();
+    if method == "GET" {
         let encoded = {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-            for (k, v) in &fields {
+            for (k, v) in fields {
                 serializer.append_pair(k, v);
             }
             serializer.finish()
@@ -1757,21 +1970,20 @@ fn build_login_request(
             )
         } else {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-            for (k, v) in &fields {
+            for (k, v) in fields {
                 serializer.append_pair(k, v);
             }
             ("application/x-www-form-urlencoded", serializer.finish())
         };
         let head = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             origin_form(target),
             host_header(target),
             body.len(),
             body
         );
         Request::from_raw(target.clone(), Bytes::from(head.into_bytes()))
-    };
-    Ok(raw)
+    }
 }
 
 fn origin_form(url: &url::Url) -> String {
@@ -2322,6 +2534,64 @@ mod tests {
         cfg.session.password = Some("selene".into());
         cfg.session.success_indicator = Some("Welcome".into());
         cfg
+    }
+
+    #[tokio::test]
+    async fn a_login_can_take_a_one_time_code_and_further_steps() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (head, body) = read_http(&mut stream).await;
+                let line = head.lines().next().unwrap_or("").to_string();
+                log.lock().unwrap().push(format!("{line} {body}"));
+                let page = match line.split(' ').nth(1).unwrap_or("/") {
+                    "/login" if body.contains("password=selene") => {
+                        "<form method=post action=/code><input type=hidden name=state value=s1><input name=code></form>"
+                    }
+                    "/code" if body.contains("state=s1") => "choose a tenant",
+                    "/tenant/7" => "Welcome",
+                    _ => "login form",
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut cfg = session_cfg(&base);
+        cfg.session.totp_secret = Some("GEZDGNBVGY3TQOJQ".into());
+        cfg.session.steps = vec![
+            LoginStep {
+                fields: [("code".to_string(), "{totp}".to_string())].into(),
+                expect: Some("tenant".into()),
+                ..Default::default()
+            },
+            LoginStep {
+                url: Some("/tenant/7".into()),
+                ..Default::default()
+            },
+        ];
+        let info = HttpStack::new(&cfg).unwrap().login().await.unwrap();
+        let log = seen.lock().unwrap().join("\n");
+        assert!(info.authenticated, "{info:?}\n{log}");
+        let code = log.split("&code=").nth(1).unwrap_or("");
+        let digits = code.bytes().take_while(u8::is_ascii_digit).count();
+        assert_eq!(digits, 6, "{log}");
+        assert!(log.contains("GET /tenant/7"), "{log}");
+
+        // A step that fails is named, and the login does not count.
+        cfg.session.totp_secret = None;
+        let info = HttpStack::new(&cfg).unwrap().login().await.unwrap();
+        assert!(!info.authenticated && info.message.contains("totp_secret"));
+        cfg.session.steps.remove(0);
+        cfg.session.steps[0].expect = Some("something else".into());
+        let info = HttpStack::new(&cfg).unwrap().login().await.unwrap();
+        assert!(!info.authenticated && info.message.contains("step 1"));
     }
 
     #[tokio::test]
@@ -4116,14 +4386,14 @@ mod hardening_tests {
             ],
             action: None,
         };
-        let req = build_login_request(&cfg, &url, &prefill).unwrap();
+        let req = build_login_request(&cfg, &url, &prefill, &[]).unwrap();
         let text = String::from_utf8_lossy(req.raw()).to_string();
         assert!(
             text.ends_with("csrf=abc&username=alice&password=pw"),
             "{text}"
         );
         cfg.login_body_format = "json".into();
-        let req = build_login_request(&cfg, &url, &LoginForm::default()).unwrap();
+        let req = build_login_request(&cfg, &url, &LoginForm::default(), &[]).unwrap();
         let text = String::from_utf8_lossy(req.raw()).to_string();
         assert!(text.contains("Content-Type: application/json"));
         assert!(

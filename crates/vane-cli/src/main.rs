@@ -501,6 +501,11 @@ enum Commands {
         /// become scan seed requests.
         #[arg(long, value_name = "PATH")]
         openapi: Option<String>,
+        /// Also open pages in an installed Chrome or Chromium: finds what
+        /// only scripts show, and tests for DOM XSS. Needs about 1 GB of
+        /// memory; settings are in the preset's [browser] section.
+        #[arg(long)]
+        browser: bool,
     },
     /// Fuzz decoded insertion points with payload sets, attacks, and matchers.
     Fuzz(Box<FuzzArgs>),
@@ -1136,6 +1141,7 @@ async fn main() -> Result<()> {
             proxy,
             rewrite,
             openapi,
+            browser,
         } => {
             let fail_threshold = match fail_on.as_deref() {
                 Some(raw) => Some(Severity::parse(raw).ok_or_else(|| {
@@ -1222,6 +1228,7 @@ async fn main() -> Result<()> {
             if let Some(path) = openapi {
                 cfg.api.openapi = Some(path);
             }
+            cfg.browser.enabled |= browser;
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_signal = cancel.clone();
             let signal_task = tokio::spawn(async move {
