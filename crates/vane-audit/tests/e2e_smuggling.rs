@@ -25,6 +25,14 @@ fn empty_response(status: u16, reason: &str) -> String {
     format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Server {
+    Healthy,
+    Vulnerable,
+    /// Stalls only when it is told `Transfer-Encoding: xchunked`.
+    FooledByDisguise,
+}
+
 /// Raw TCP fixture. In vulnerable mode:
 /// - POST with CL=4 + TE:chunked stalls (CL.TE timing probe)
 /// - POST with CL=6 + TE:chunked stalls (TE.CL timing probe)
@@ -32,8 +40,10 @@ fn empty_response(status: u16, reason: &str) -> String {
 ///   (response-early client-side desync)
 /// - POST CL=0 (control) and all GETs respond normally.
 ///
-/// `probe_count` counts the three malformed probe patterns, not control/GET.
-async fn fixture(vulnerable: bool) -> (String, Arc<AtomicUsize>) {
+/// `probe_count` counts the three malformed probe patterns, not control/GET,
+/// nor probes with a disguised `Transfer-Encoding`.
+async fn fixture(server: Server) -> (String, Arc<AtomicUsize>) {
+    let vulnerable = server == Server::Vulnerable;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let probe_count = Arc::new(AtomicUsize::new(0));
@@ -85,10 +95,14 @@ async fn fixture(vulnerable: bool) -> (String, Arc<AtomicUsize>) {
 
                 if method == "POST" && path == "/" {
                     let timing_probe = chunked && matches!(content_length, 4 | 6);
-                    if timing_probe {
+                    let plain = head.matches("Transfer-Encoding").count() == 1
+                        && head.contains("\r\nTransfer-Encoding: chunked\r\n");
+                    if timing_probe && plain {
                         probe_count.fetch_add(1, Ordering::SeqCst);
                     }
-                    if vulnerable && timing_probe {
+                    let fooled =
+                        server == Server::FooledByDisguise && head.contains(": xchunked\r\n");
+                    if timing_probe && (vulnerable || fooled) {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         return;
                     }
@@ -149,7 +163,7 @@ fn intrusive_cfg() -> ScanConfig {
 
 #[tokio::test]
 async fn smuggling_and_desync_probes_report_once_per_host() {
-    let (base, probes) = fixture(true).await;
+    let (base, probes) = fixture(Server::Vulnerable).await;
     let output = run_passive_scan(
         base.parse().unwrap(),
         intrusive_cfg(),
@@ -165,8 +179,12 @@ async fn smuggling_and_desync_probes_report_once_per_host() {
     );
     assert_eq!(
         probes.load(Ordering::SeqCst),
-        5,
-        "A5 probes should run once for the host, not once per page (CL.TE and TE.CL each confirm over two rounds, plus one desync probe)"
+        7,
+        "A5 probes should run once for the host, not once per page (CL.TE and TE.CL each confirm over two rounds and are compared once with disguised probes, plus one desync probe)"
+    );
+    assert!(
+        !output.findings.iter().any(|f| f.issue_def_id == 9000203),
+        "a stall that needs no disguise is reported once, as CL.TE or TE.CL"
     );
 
     let finding = |id: u32| {
@@ -215,7 +233,7 @@ async fn smuggling_and_desync_probes_report_once_per_host() {
 #[tokio::test]
 async fn a5_probes_are_gated_and_healthy_servers_stay_clean() {
     // Light tier: A5 checks never run.
-    let (base, probes) = fixture(true).await;
+    let (base, probes) = fixture(Server::Vulnerable).await;
     let output = run_passive_scan(
         base.parse().unwrap(),
         ScanConfig::default(),
@@ -229,12 +247,12 @@ async fn a5_probes_are_gated_and_healthy_servers_stay_clean() {
         !output
             .findings
             .iter()
-            .any(|f| matches!(f.issue_def_id, 9000200..=9000202)),
+            .any(|f| matches!(f.issue_def_id, 9000200..=9000205)),
         "light tier must not run A5 probes"
     );
 
     // Healthy intrusive server: probes are sent but produce no findings.
-    let (base, probes) = fixture(false).await;
+    let (base, probes) = fixture(Server::Healthy).await;
     let output = run_passive_scan(
         base.parse().unwrap(),
         intrusive_cfg(),
@@ -248,7 +266,30 @@ async fn a5_probes_are_gated_and_healthy_servers_stay_clean() {
         !output
             .findings
             .iter()
-            .any(|f| matches!(f.issue_def_id, 9000200..=9000202)),
+            .any(|f| matches!(f.issue_def_id, 9000200..=9000205)),
         "healthy server must not produce smuggling findings"
     );
+}
+
+#[tokio::test]
+async fn stalls_caused_by_a_disguised_header_are_reported_as_such() {
+    let (base, _) = fixture(Server::FooledByDisguise).await;
+    let output = run_passive_scan(
+        base.parse().unwrap(),
+        intrusive_cfg(),
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let mut found: Vec<(u32, &str)> = output
+        .findings
+        .iter()
+        .filter(|f| matches!(f.issue_def_id, 9000200..=9000205))
+        .map(|f| (f.issue_def_id, f.detail.as_str()))
+        .collect();
+    let (id, detail) = found.pop().expect("the disguised stall is found");
+    assert_eq!(id, 9000203);
+    assert!(detail.contains("an unknown value"), "{detail}");
+    assert!(found.is_empty(), "{found:?}");
 }

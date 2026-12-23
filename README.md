@@ -17,7 +17,7 @@ seeding, resumable storage, and CI-ready reporting.
 
 The repository contains a 14-crate Rust workspace, 90 built-in checks (35
 passive and 55 active) backed by 85 issue definitions, and a workspace test
-suite with 458 tests. The CI workflow runs formatting, clippy, workspace tests,
+suite with 459 tests. The CI workflow runs formatting, clippy, workspace tests,
 and a release build, and builds the program on Windows and macOS.
 
 Internal tests and local fixtures verify expected behavior in this repository;

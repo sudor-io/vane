@@ -393,22 +393,32 @@ impl ActiveCheck for SmugglingTete {
         Box::pin(async move {
             let url = &ctx.exchange.request.url;
             let (origin, authority) = (origin_form(url), authority(url));
-            for (how, header) in DISGUISES {
-                for (order, probe) in [
-                    ("CL.TE", clte_probe(&origin, &authority)),
-                    ("TE.CL", tecl_probe(&origin, &authority)),
-                ] {
+            for (order, plain) in [
+                ("CL.TE", clte_probe(&origin, &authority)),
+                ("TE.CL", tecl_probe(&origin, &authority)),
+            ] {
+                for (how, header) in DISGUISES {
                     let found = run_timing_probe(
                         ctx,
                         self.issue_def_id(),
-                        disguised(&probe, header),
+                        disguised(&plain, header),
                         &format!(
                             "A {order} timing probe whose Transfer-Encoding header is disguised with {how} stalled."
                         ),
                     )
                     .await;
-                    if !found.is_empty() {
-                        return found;
+                    if found.is_empty() {
+                        continue;
+                    }
+                    // If the undisguised probe stalls as well, the disguise
+                    // has no part in it, and the check for it reports this.
+                    let undisguised = ctx
+                        .http
+                        .send_raw(url.clone(), plain.clone(), probe_timeout(ctx))
+                        .await;
+                    match undisguised {
+                        Ok(o) if !o.timed_out => return found,
+                        _ => break,
                     }
                 }
             }
