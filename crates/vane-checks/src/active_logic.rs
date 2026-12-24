@@ -1127,13 +1127,13 @@ impl ActiveCheck for CacheDeception {
                 let Some(stolen) = as_stranger(ctx, &url).await else {
                     continue;
                 };
-                if !stolen.response.as_ref().is_some_and(&same) {
+                if !stolen.response.as_ref().is_some_and(same) {
                     continue;
                 }
                 let Some(control) = as_stranger(ctx, &address(&unique())).await else {
                     continue;
                 };
-                if control.response.as_ref().is_none_or(&same) {
+                if control.response.as_ref().is_none_or(same) {
                     continue; // everybody may read this page
                 }
                 let mut f = ctx.finding(

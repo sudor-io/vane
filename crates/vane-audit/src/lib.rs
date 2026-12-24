@@ -814,7 +814,7 @@ async fn run_scan_inner(
                 .into_iter()
                 .chain(units.into_iter().map(scheduler::Work::Item)),
         )
-        .map(&run_work)
+        .map(run_work)
         // More checks than request slots: a check waiting for a callback
         // sends nothing, and must not keep the network idle.
         .buffer_unordered(concurrency * 4);
