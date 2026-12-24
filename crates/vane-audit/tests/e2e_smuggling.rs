@@ -31,6 +31,9 @@ enum Server {
     Vulnerable,
     /// Stalls only when it is told `Transfer-Encoding: xchunked`.
     FooledByDisguise,
+    /// Understands every request, but sends an answer only once the next
+    /// request on the connection is complete.
+    HoldsAnswers,
 }
 
 /// Raw TCP fixture. In vulnerable mode:
@@ -102,7 +105,9 @@ async fn fixture(server: Server) -> (String, Arc<AtomicUsize>) {
                     }
                     let fooled =
                         server == Server::FooledByDisguise && head.contains(": xchunked\r\n");
-                    if timing_probe && (vulnerable || fooled) {
+                    let more_follows = chunked && buf.ends_with(b"0\r\n\r\nG");
+                    let holds = server == Server::HoldsAnswers && more_follows;
+                    if holds || (timing_probe && (vulnerable || fooled)) {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         return;
                     }
@@ -292,4 +297,24 @@ async fn stalls_caused_by_a_disguised_header_are_reported_as_such() {
     assert_eq!(id, 9000203);
     assert!(detail.contains("an unknown value"), "{detail}");
     assert!(found.is_empty(), "{found:?}");
+}
+
+#[tokio::test]
+async fn an_answer_held_back_for_the_next_request_is_not_smuggling() {
+    let (base, _) = fixture(Server::HoldsAnswers).await;
+    let output = run_passive_scan(
+        base.parse().unwrap(),
+        intrusive_cfg(),
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let smuggling: Vec<_> = output
+        .findings
+        .iter()
+        .filter(|f| (9000200..=9000205).contains(&f.issue_def_id))
+        .map(|f| &f.name)
+        .collect();
+    assert!(smuggling.is_empty(), "{smuggling:?}");
 }

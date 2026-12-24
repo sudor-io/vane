@@ -123,7 +123,7 @@ fn finding(found: DomFinding, catalog: &dyn Catalog) -> Finding {
         false => (Severity::High, ""),
         true => (
             Severity::Low,
-            " An attacker needs another way to fill this storage first, and the code then runs at every visit.",
+            " An attacker needs another way to put the value there first, or has to talk the visitor into it.",
         ),
     };
     Finding {

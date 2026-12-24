@@ -85,6 +85,14 @@ fn endpoints(pages: &[CrawledPage], target: &url::Url) -> Vec<url::Url> {
     found.into_iter().take(MAX_ENDPOINTS).collect()
 }
 
+/// Stands for what the user would type.
+const PLAIN_TEXT: &str = "vane";
+
+/// `socket.send(box.value)`: the message is whatever the user typed.
+static TYPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\.send\(\s*[A-Za-z_$][\w$.\[\]]*\s*\)").unwrap()
+});
+
 /// Messages the scripts send, with a sample where a value is not written out.
 fn sent_messages(pages: &[CrawledPage]) -> Vec<String> {
     let mut found = BTreeSet::new();
@@ -95,6 +103,9 @@ fn sent_messages(pages: &[CrawledPage]) -> Vec<String> {
         let source = String::from_utf8_lossy(response.body());
         if !source.contains("WebSocket") {
             continue;
+        }
+        if TYPED.is_match(&source) {
+            found.insert(PLAIN_TEXT.to_string());
         }
         for m in SENT.captures_iter(&source) {
             if let Some(object) = m.name("object") {
@@ -396,6 +407,9 @@ mod tests {
         )];
         let messages = sent_messages(&pages);
         assert_eq!(messages[0], "PING");
+        let typed = [page("new WebSocket(u); s.send(box.value);")];
+        assert_eq!(sent_messages(&typed), ["vane"]);
+        assert_eq!(messages.len(), 2);
         assert_eq!(
             messages[1],
             r#"{"email":"vane@example.com","id":7,"type":"search"}"#

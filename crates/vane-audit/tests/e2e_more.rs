@@ -131,8 +131,10 @@ async fn handle(
         // The database error is hidden: `quotes` fails on an unbalanced quote
         // like a SQL string would, `quotes-safe` fails on any quote.
         ("GET", "/quotes") | ("GET", "/quotes-safe") => {
-            let n = param("q").matches('\'').count();
-            if (path == "/quotes" && n % 2 == 1) || (path == "/quotes-safe" && n > 0) {
+            let q = param("q");
+            if (path == "/quotes" && !is_sql_string(&q))
+                || (path == "/quotes-safe" && q.contains('\''))
+            {
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nError".into()
             } else {
                 ok("text/plain", "no results")
@@ -148,6 +150,72 @@ async fn handle(
                 _ => id == "1",
             };
             ok("application/json", &format!("{{ \"isPresent\": {found}}}"))
+        }
+        // The record is looked up by query, then the raw value is compared
+        // again: with any condition the page is not the normal one. The word
+        // search finds one more page for every known word.
+        ("GET", "/page-by-id") => {
+            let id = param("id");
+            let holds = |c: &str| {
+                let at = c.find(['=', '<', '>']).unwrap_or(c.len());
+                let (a, b) = (&c[..at], c.get(at + 1..).unwrap_or(""));
+                match c.as_bytes().get(at) {
+                    Some(b'=') => a == b,
+                    Some(b'<') => a < b,
+                    Some(b'>') => a > b,
+                    _ => false,
+                }
+            };
+            let body = match id.split_once(" AND ") {
+                None if id == "1" => "<h1>Welcome</h1><p>All about the first page</p>",
+                Some(("1", c)) if holds(c) => "<h1></h1><p></p>",
+                _ => "<h1>Nothing here</h1><p>That page does not exist</p>",
+            };
+            ok("text/html", body)
+        }
+        // The database error becomes a sentence on a normal page. The other
+        // one refuses every quote, which is no injection.
+        ("GET", "/user-search") | ("GET", "/user-search-safe") => {
+            let failed = match path {
+                "/user-search" => !is_sql_string(&param("id")),
+                _ => param("id").contains('\''),
+            };
+            let message = if failed { "Internal problem" } else { "User not found" };
+            // The page repeats what was searched for, as it stood in the URL.
+            ok("text/html", &format!("<h1>Search</h1><p>{message}</p>{query}"))
+        }
+        // A command line instead of a statement, with the value bare or
+        // between quotes: an open quote is an error here as well.
+        ("GET", "/ping") | ("GET", "/ping-quoted") => {
+            let line = match path {
+                "/ping" => param("id"),
+                _ => format!("'{}'", param("id")),
+            };
+            // Like a command that accepts nothing but the right value.
+            let message = match shell_word(&line).as_deref() {
+                Some("ann") => "Host found",
+                _ => "Internal problem",
+            };
+            ok("text/html", &format!("<h1>Ping</h1><p>{message}</p>{line}"))
+        }
+        // The right password is what makes this one fail.
+        ("GET", "/confirm") => {
+            let password = param("id");
+            match password == "secret" || !is_sql_string(&password) {
+                true => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                false => ok("text/html", "<p>wrong password</p>"),
+            }
+        }
+        ("GET", "/word-search") => {
+            let mut words: Vec<String> = param("id")
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(|w| format!("<li>entry about {w}</li>"))
+                .collect();
+            words.sort();
+            words.dedup();
+            let rows = "<li>found another match here</li>".repeat(words.len());
+            ok("text/html", &format!("<ul>{rows}</ul>"))
         }
         // `files` reads from an archive: `..` is followed, but no system file
         // can be reached. `files-stripped` removes `../`, `files-base` keeps
@@ -364,6 +432,28 @@ async fn run(
     check.run(&ctx).await
 }
 
+/// Whether `'value'` is one complete SQL string.
+fn is_sql_string(value: &str) -> bool {
+    !value.replace("''", "").contains('\'')
+}
+
+/// The word a shell makes of `line`, or `None` for a syntax error.
+fn shell_word(line: &str) -> Option<String> {
+    let (mut word, mut quoted, mut chars) = (String::new(), false, line.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            _ if quoted => word.push(c),
+            ')' => return None,
+            // No variable is set.
+            '$' => while chars.next_if(char::is_ascii_alphanumeric).is_some() {},
+            '\\' => word.extend(chars.next()),
+            _ => word.push(c),
+        }
+    }
+    (!quoted).then_some(word)
+}
+
 #[tokio::test]
 async fn command_injection_output_and_time() {
     let base = fixture().await;
@@ -549,6 +639,39 @@ async fn blind_sql_injection_is_found_when_one_word_changes() {
     assert_eq!(f.len(), 1, "{f:?}");
     let f = findings(&base, "sqli.boolean", "/exists-safe?id=1", Some("id")).await;
     assert!(f.is_empty(), "{f:?}");
+}
+
+#[tokio::test]
+async fn blind_sql_injection_is_found_when_no_condition_gives_the_normal_page() {
+    let base = fixture().await;
+    let f = findings(&base, "sqli.boolean", "/page-by-id?id=1", Some("id")).await;
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(f[0].detail.contains("a page of its own"), "{}", f[0].detail);
+    let f = findings(&base, "sqli.boolean", "/word-search?id=1", Some("id")).await;
+    assert!(f.is_empty(), "{f:?}");
+}
+
+#[tokio::test]
+async fn a_database_error_in_other_words_shows_by_counting_quotes() {
+    let base = fixture().await;
+    let f = findings(&base, "sqli.error", "/user-search?id=ann", Some("id")).await;
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(
+        f[0].detail.contains("led to the same page"),
+        "{}",
+        f[0].detail
+    );
+    let f = findings(&base, "sqli.error", "/confirm?id=secret", Some("id")).await;
+    assert_eq!(f.len(), 1, "{f:?}");
+    for page in [
+        "/user-search-safe?id=ann",
+        "/word-search?id=ann",
+        "/ping?id=ann",
+        "/ping-quoted?id=ann",
+    ] {
+        let f = findings(&base, "sqli.error", page, Some("id")).await;
+        assert!(f.is_empty(), "{page}: {f:?}");
+    }
 }
 
 #[tokio::test]

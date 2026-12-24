@@ -190,6 +190,11 @@ pub trait ActiveCheck: Send + Sync {
     fn uses_oast(&self) -> bool {
         false
     }
+    /// Whether the check makes sense for this site. `mentions` tells whether
+    /// the site's pages contain a word. Only asked for `CheckScope::Host`.
+    fn relevant(&self, _mentions: &dyn Fn(&str) -> bool) -> bool {
+        true
+    }
     /// Run over one (exchange, insertion point) unit. For
     /// `CheckScope::Request` checks the insertion point is None.
     fn run<'a>(

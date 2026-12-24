@@ -126,6 +126,20 @@ templates share an id, the first is kept and the rest are reported as skipped.
 > skip messages and remove or replace unsupported templates so coverage is not
 > silently reduced.
 
+### Which templates run
+
+A few templates send more requests than all others together, because they try
+long lists of names. By default:
+
+- Templates tagged for WordPress run only if a page of the site, or
+  `/wp-login.php`, shows signs of WordPress.
+- Templates that send more than 300 requests run only if a page mentions the
+  product named in their tags, or if their tags name no product.
+- Templates that send more than 5000 requests do not run.
+
+The scan says how many templates it left out. `--all-templates` runs all of
+them. A template file passed by name, instead of in a directory, always runs.
+
 ### Template phase gating
 
 Each loaded template is assigned a Vane phase:

@@ -41,6 +41,30 @@ addEventListener('hashchange', show); show();
 fetch('http://other.invalid/track').catch(() => {});
 "##;
 
+const MENU: &str = r##"
+const item = (parent, text, f) => {
+  const e = document.createElement('div');
+  e.textContent = text;
+  e.addEventListener('click', f);
+  document.getElementById(parent).append(e);
+};
+for (const kind of ['Files', 'Tokens', 'Pictures'])
+  item('kinds', kind, () => {
+    levels.innerHTML = detail.innerHTML = '';
+    for (const level of ['LEVEL_1', 'LEVEL_2'])
+      item('levels', level, () => {
+        detail.innerHTML = '<input id=name><input type=file id=file><b id=load>Load</b>';
+        document.getElementById('load').addEventListener('click', () => {
+          const url = ['', 'api', kind, level].join('/');
+          if (kind !== 'Pictures') return fetch(url + '?name=' + document.getElementById('name').value);
+          const form = new FormData();
+          form.append('picture', document.getElementById('file').files[0]);
+          const x = new XMLHttpRequest(); x.open('POST', url); x.send(form);
+        });
+      });
+  });
+"##;
+
 fn answer(target: &str) -> String {
     match target.split('?').next().unwrap_or("/") {
         "/" => html("<div id=out></div><script src=/app.js></script>"),
@@ -54,7 +78,13 @@ fn answer(target: &str) -> String {
         "/kept" => html("<p id=p></p><script>p.innerHTML = 'Theme: ' + (localStorage.getItem('theme') || 'none')</script>"),
         "/from" => html("<p id=p></p><script>p.innerHTML = 'You came from ' + decodeURIComponent(document.referrer)</script>"),
         "/named" => html("<p id=p></p><script>p.innerHTML = window.name</script>"),
-        "/built-by-script" => html("<a href='/lang?lang=en'>l</a><a href='/encoded?lang=en'>e</a><a href='/jump'>j</a>\
+        // Two menus deep, without a single button or link.
+        "/menu" => html("<div id=kinds></div><div id=levels></div><div id=detail></div><script src=/menu.js></script>"),
+        "/menu.js" => reply("200 OK", "application/javascript", MENU),
+        "/greet" => html("<input id=who><button id=go>Go</button><p id=p></p><script>go.addEventListener('click', () => { p.innerHTML = 'Hello ' + who.value })</script>"),
+        "/greet-safe" => html("<input id=whom><button id=go>Go</button><p id=p></p><script>go.addEventListener('click', () => { p.textContent = whom.value })</script>"),
+        "/built-by-script" => html("<a href='/menu'>m</a><a href='/greet'>g</a><a href='/greet-safe'>h</a>\
+            <a href='/lang?lang=en'>l</a><a href='/encoded?lang=en'>e</a><a href='/jump'>j</a>\
             <a href='/inbox'>i</a><a href='/inbox-safe'>s</a><a href='/kept'>k</a><a href='/from'>f</a><a href='/named'>n</a>"),
         t if t.starts_with("/api/") => reply("200 OK", "application/json", "{\"ok\":1}"),
         _ => reply("404 Not Found", "text/plain", "none"),
@@ -145,6 +175,10 @@ async fn pages_built_by_scripts_are_explored_and_tested() {
         "/api/find?q=1",
         "/api/buy",
         "/lang?lang=en",
+        "/api/Files/LEVEL_1?name=Vane",
+        "/api/Files/LEVEL_2?name=Vane",
+        "/api/Tokens/LEVEL_2?name=Vane",
+        "/api/Pictures/LEVEL_2",
     ] {
         assert!(
             urls.iter().any(|u| u == expected),
@@ -153,6 +187,10 @@ async fn pages_built_by_scripts_are_explored_and_tested() {
     }
     assert!(log.contains(r#"POST /api/buy {"amount":"1"}"#), "{log}");
     assert!(!log.contains("/api/wipe"), "destructive button was pressed");
+    assert!(
+        log.contains(r#"name="picture"; filename="vane.txt""#),
+        "{log}"
+    );
 
     let mut dom: Vec<(String, String)> = output
         .findings
@@ -169,6 +207,7 @@ async fn pages_built_by_scripts_are_explored_and_tested() {
     let expected = [
         ("/#/find?q=a", "q"),
         ("/from", "(referrer)"),
+        ("/greet", "who"),
         ("/inbox", "(message)"),
         ("/jump", "(fragment)"),
         ("/kept", "(local storage) theme"),

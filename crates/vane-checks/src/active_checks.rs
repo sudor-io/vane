@@ -33,8 +33,26 @@ fn marker(check: &str, nonce: u32) -> String {
 /// Build a probe with the payload encoded for the insertion point's syntax
 /// (see [`crate::helpers::encode_splice`]).
 fn probe_request(ip: &InsertionPoint, base: &Request, payload: &[u8]) -> Request {
-    let encoded = crate::helpers::encode_splice(ip, &String::from_utf8_lossy(payload));
+    let mut encoded = Vec::new();
+    if takes_raw_bytes(ip) {
+        for chunk in payload.utf8_chunks() {
+            encoded.extend(crate::helpers::encode_splice(ip, chunk.valid()));
+            for byte in chunk.invalid() {
+                encoded.extend(format!("%{byte:02X}").into_bytes());
+            }
+        }
+    } else {
+        encoded = crate::helpers::encode_splice(ip, &String::from_utf8_lossy(payload));
+    }
     ip.build_request(base, &encoded)
+}
+
+/// Whether bytes that are not text can be sent here, percent-encoded.
+fn takes_raw_bytes(ip: &InsertionPoint) -> bool {
+    matches!(
+        ip.kind,
+        vane_core::InsertionKind::ParamUrl | vane_core::InsertionKind::ParamBody
+    )
 }
 
 // ------------------------------------------------------------- reflected XSS
@@ -220,6 +238,15 @@ impl ActiveCheck for StoredXss {
                 return vec![];
             };
             let base = &ctx.exchange.request;
+            let mut findings = Vec::new();
+            // A form that changes one record overwrites its values each time,
+            // also when other checks send it. What it saved is looked for at
+            // once; the final pass would come too late.
+            let changes_record = base.parsed().method != "GET" || base.query_pairs().len() > 1;
+            let near = match changes_record {
+                true => registry.near(&base.url),
+                false => Vec::new(),
+            };
 
             for ip in ctx.insertion_points {
                 // Only positions that a server plausibly persists and later
@@ -247,7 +274,8 @@ impl ActiveCheck for StoredXss {
                     // pages place the parameter at the same byte offset.
                     let nonce =
                         STORED_MARKER_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let marker = format!("vaneStored{nonce:x}{vi}");
+                    // The end is marked, or number 35 would be found inside 352.
+                    let marker = format!("vaneStored{nonce:x}v{vi}z");
                     let payload = template.replace("{m}", &marker);
                     let request =
                         ip.build_request(base, &crate::helpers::encode_splice(ip, &payload));
@@ -268,11 +296,43 @@ impl ActiveCheck for StoredXss {
                             name
                         ),
                         reflected_at_injection,
-                        injection: vane_core::http::HttpExchange::observed(request, resp),
+                        injection: vane_core::http::HttpExchange::observed(
+                            request.clone(),
+                            resp.clone(),
+                        ),
                     });
+                    if vi + 1 < variants.len() {
+                        continue;
+                    }
+                    for page in &near {
+                        let get = Request::get(page.clone());
+                        let Ok(shown) = ctx.http.send(get.clone()).await else {
+                            continue;
+                        };
+                        if !renders_as_html(&shown)
+                            || !crate::reflection::detonates(shown.body(), marker.as_bytes())
+                        {
+                            continue;
+                        }
+                        let mut f = ctx.finding(
+                            self.issue_def_id(),
+                            format!(
+                                "The value of parameter '{}' is stored, and {page} shows it as part of the page's code. Marker '{marker}' was found there in an executable position right after it was submitted.",
+                                ip.name
+                            ),
+                            Confidence::Certain,
+                        );
+                        f.parameter = Some(ip.name.clone());
+                        f.evidence = vec![
+                            vane_core::http::HttpExchange::observed(request, resp),
+                            vane_core::http::HttpExchange::observed(get, shown),
+                        ];
+                        findings.push(f);
+                        break;
+                    }
                 }
             }
-            vec![]
+            findings
         })
     }
 }
@@ -360,7 +420,12 @@ const SQL_ERROR_PATTERNS: &[(&str, &str)] = &[
     (r"db2 sql error", "IBM DB2"),
     (r"cli driver.{0,40}db2", "IBM DB2"),
     (r"com\.ibm\.db2\.jcc", "IBM DB2"),
+    // Java databases
+    (r"syntax error in sql statement \x22", "H2"),
+    (r"unexpected token: .{1,80} in statement \[", "HSQLDB"),
+    (r"syntax error: encountered \x22", "Derby"),
     // Generic driver layers that only appear in database exceptions
+    (r"\bbad sql grammar \[", "JDBC"),
     (r"java\.sql\.sqlsyntaxerrorexception", "JDBC"),
     (
         r"microsoft ole db provider for (odbc drivers|sql server)",
@@ -426,53 +491,124 @@ pub fn sql_error_signature(body: &[u8], baseline: &[u8]) -> Option<(String, &'st
     None
 }
 
+/// `bytes` for a report: text as it is, other bytes as `\xNN`.
+fn printable(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out
+}
+
 /// Error-inducing payloads and their syntax-balanced controls. When the
 /// balanced control (`''`, `""`) no longer produces the signature, the quote
 /// is provably interpreted by a SQL parser.
-const SQL_ERROR_PROBES: &[(&str, Option<&str>)] = &[
-    ("'", Some("''")),
-    ("\"", Some("\"\"")),
-    ("\\", Some("\\\\")),
-    ("')", Some("'')")),
-    ("'\"(", None),
-    ("`", Some("``")),
+const SQL_ERROR_PROBES: &[(&[u8], Option<&[u8]>)] = &[
+    (b"'", Some(b"''")),
+    (b"\"", Some(b"\"\"")),
+    (b"\\", Some(b"\\\\")),
+    (b"')", Some(b"'')")),
+    (b"'\"(", None),
+    (b"`", Some(b"``")),
+    SWALLOWS_BACKSLASH,
 ];
 
-/// Whether 1 and 3 quotes cause the same server error while 0, 2 and 4 do not.
-/// Returns that error's status and the exchanges for 1 and 2 quotes.
+/// Where quotes are escaped with a backslash, and the database reads a
+/// character set such as GBK, this byte and the backslash become one
+/// character, and the quote is free again. The byte alone is harmless.
+const SWALLOWS_BACKSLASH: (&[u8], Option<&[u8]>) = (b"\xdf'", Some(b"\xdf"));
+
+/// What a quote that breaks the statement looks like from outside.
+#[derive(Clone, Copy, PartialEq)]
+enum Broken {
+    /// A server error.
+    Status,
+    /// A normal answer with other content, such as "internal error".
+    Page,
+}
+
+/// Whether 1 and 3 quotes break the request the same way while 0, 2 and 4 do
+/// not. Returns the status of the broken answer and the exchanges for 1 and 2
+/// quotes.
 async fn alternates_with_quotes(
     http: &dyn vane_core::active::AuditHttp,
-    ctx: &ActiveCheckContext<'_>,
+    base: &Request,
     ip: &InsertionPoint,
     orig: &str,
     quote: &str,
+    kind: Broken,
 ) -> Option<(u16, Vec<vane_core::http::HttpExchange>)> {
-    let base = &ctx.exchange.request;
-    if http.send(base.clone()).await.ok()?.status() >= 500 {
-        return None;
+    use crate::diff::{encoding_residue, Baseline, Fingerprint};
+    let mut normal = Vec::new();
+    for _ in 0..if kind == Broken::Page { 2 } else { 1 } {
+        let resp = http.send(base.clone()).await.ok()?;
+        if resp.status() >= 500 {
+            return None;
+        }
+        normal.push(Fingerprint::of(&resp));
     }
+    let normal = Baseline::from_samples(&normal)?;
+    let ignore = normal.ignore_with(&encoding_residue());
     let mut evidence = Vec::new();
-    let mut broken_status = None;
+    let mut broken: Option<(u16, Baseline)> = None;
     // The most telling count first: most endpoints that fail on one quote
     // fail on two as well.
     for count in [2, 1, 3, 4] {
         let payload = format!("{orig}{}", quote.repeat(count));
         let probe = probe_request(ip, base, payload.as_bytes());
         let resp = http.send(probe.clone()).await.ok()?;
-        let expected = if count % 2 == 1 {
-            resp.status() >= 500 && *broken_status.get_or_insert(resp.status()) == resp.status()
-        } else {
-            resp.status() < 500
+        let page = Fingerprint::of(&resp);
+        let odd = count % 2 == 1;
+        let expected = match kind {
+            Broken::Status if odd => {
+                resp.status() >= 500 && broken.as_ref().is_none_or(|(s, _)| *s == resp.status())
+            }
+            Broken::Status => resp.status() < 500,
+            Broken::Page if odd => {
+                normal.different(&page, &ignore)
+                    && broken
+                        .as_ref()
+                        .is_none_or(|(_, first)| first.equivalent(&page, &ignore))
+            }
+            Broken::Page => normal.equivalent(&page, &ignore),
         };
         if !expected {
             return None;
+        }
+        if odd && broken.is_none() {
+            broken = Some((resp.status(), Baseline::from_samples(&[page])?));
         }
         if count <= 2 {
             evidence.push(vane_core::http::HttpExchange::observed(probe, resp));
         }
     }
+    let (status, broken) = broken?;
+    // Pages that print the value back show this word, or its encoded form.
+    let mut ignore = ignore;
+    ignore.extend(["vane", "24vane", "x24vane", "u0024vane", "36"].map(String::from));
+    // A command line pairs its quotes as well. Inside an SQL string a bracket is
+    // data, but it breaks a command that holds the value without quotes. The
+    // other way round, `'x'$vane''` is no SQL, while a shell reads it as `x`,
+    // because the variable does not exist.
+    for (payload, breaks_sql) in [
+        (format!("{orig})"), false),
+        (format!("{orig}{quote}$vane{quote}"), true),
+    ] {
+        let probe = probe_request(ip, base, payload.as_bytes());
+        let resp = http.send(probe).await.ok()?;
+        let is_broken = match kind {
+            Broken::Status => resp.status() == status,
+            Broken::Page => broken.equivalent(&Fingerprint::of(&resp), &ignore),
+        };
+        if is_broken != breaks_sql {
+            return None;
+        }
+    }
     evidence.reverse(); // one quote, then two
-    Some((broken_status?, evidence))
+    Some((status, evidence))
 }
 
 /// Applications often hide the database error behind a generic 500 page. What
@@ -481,14 +617,16 @@ async fn alternates_with_quotes(
 /// crash on "any quote" does not alternate like that.
 async fn quote_parity(
     ctx: &ActiveCheckContext<'_>,
+    base: &Request,
     ip: &InsertionPoint,
     orig: &str,
     quote: &str,
+    kind: Broken,
     issue_def_id: u32,
 ) -> Vec<Finding> {
     // Pausing all other traffic holds up the whole scan. Plenty of endpoints
     // fail on any odd input, so the pattern has to show up without it first.
-    if alternates_with_quotes(ctx.http, ctx, ip, orig, quote)
+    if alternates_with_quotes(ctx.http, base, ip, orig, quote, kind)
         .await
         .is_none()
     {
@@ -496,7 +634,7 @@ async fn quote_parity(
     }
     let quiet = ctx.http.quiet().await;
     let Some((broken_status, exchanges)) =
-        alternates_with_quotes(quiet.as_ref(), ctx, ip, orig, quote).await
+        alternates_with_quotes(quiet.as_ref(), base, ip, orig, quote, kind).await
     else {
         return vec![];
     };
@@ -506,9 +644,12 @@ async fn quote_parity(
     let mut f = ctx.finding(
         issue_def_id,
         format!(
-            "Parameter '{}' reaches a query parser: 1 and 3 appended {quote} characters each caused a server error ({}), while 2 and 4, which SQL reads as escaped quotes, were processed normally. The response hides the database error itself. Measured with no other scan traffic running.",
+            "Parameter '{}' reaches a query parser: 1 and 3 appended {quote} characters each {}, while 2 and 4, which SQL reads as escaped quotes, were processed normally. The response hides the database error itself. Measured with no other scan traffic running.",
             ip.name,
-            broken_status
+            match kind {
+                Broken::Status => format!("caused a server error ({broken_status})"),
+                Broken::Page => "led to the same page, different from the normal one".to_string(),
+            }
         ),
         Confidence::Firm,
     );
@@ -516,6 +657,9 @@ async fn quote_parity(
     f.evidence = evidence;
     vec![f]
 }
+
+/// Sent where the original value makes the application fail.
+const NEUTRAL_VALUE: &str = "vane";
 
 struct SqlInjectionError;
 impl ActiveCheck for SqlInjectionError {
@@ -540,24 +684,50 @@ impl ActiveCheck for SqlInjectionError {
             let Some(ip) = ctx.insertion_point else {
                 return vec![];
             };
-            let base = &ctx.exchange.request;
+            let mut base = ctx.exchange.request.clone();
+            let mut orig = ip.original_text().trim_matches('"').to_string();
             // Fresh baseline so signatures already on the page are excluded.
-            let fresh = ctx.http.send(base.clone()).await.ok();
+            let mut fresh = ctx.http.send(base.clone()).await.ok();
+            if fresh.as_ref().is_some_and(|r| r.status() >= 500) {
+                // Fails with its own value (a password that is right, a record
+                // that is broken). Another value may still be processed.
+                let other = probe_request(ip, &base, NEUTRAL_VALUE.as_bytes());
+                let answer = ctx.http.send(other.clone()).await.ok();
+                if answer.as_ref().is_some_and(|r| r.status() < 500) {
+                    (base, orig, fresh) = (other, NEUTRAL_VALUE.to_string(), answer);
+                }
+            }
+            let base = &base;
             let normal = fresh.as_ref().or(ctx.exchange.response.as_ref());
             let baseline = normal.map(|r| r.body().to_vec()).unwrap_or_default();
             let base_status = normal.map(|r| r.status());
-            let orig = ip.original_text().trim_matches('"').to_string();
 
             for (suffix, control) in SQL_ERROR_PROBES {
-                let payload = format!("{orig}{suffix}");
-                let probe = probe_request(ip, base, payload.as_bytes());
+                if suffix.starts_with(SWALLOWS_BACKSLASH.0) && !takes_raw_bytes(ip) {
+                    continue;
+                }
+                let bytes = [orig.as_bytes(), suffix].concat();
+                let probe = probe_request(ip, base, &bytes);
+                let payload = printable(&bytes);
                 let Ok(resp) = ctx.http.send(probe.clone()).await else {
                     continue;
                 };
                 let Some((sig, backend)) = sql_error_signature(resp.body(), &baseline) else {
                     let broke = resp.status() >= 500 && base_status.is_some_and(|s| s < 500);
-                    if broke && matches!(*suffix, "'" | "\"") {
-                        let found = quote_parity(ctx, ip, &orig, suffix, self.issue_def_id()).await;
+                    // Or the page says so in the application's own words.
+                    let differs = normal.is_some_and(|n| {
+                        use crate::diff::{encoding_residue, Baseline, Fingerprint};
+                        n.status() == resp.status()
+                            && Baseline::from_samples(&[Fingerprint::of(n)]).is_some_and(|b| {
+                                b.different(&Fingerprint::of(&resp), &encoding_residue())
+                            })
+                    });
+                    if (broke || differs) && matches!(*suffix, b"'" | b"\"") {
+                        let kind = if broke { Broken::Status } else { Broken::Page };
+                        let suffix = if *suffix == b"'" { "'" } else { "\"" };
+                        let found =
+                            quote_parity(ctx, base, ip, &orig, suffix, kind, self.issue_def_id())
+                                .await;
                         if !found.is_empty() {
                             return found;
                         }
@@ -593,14 +763,18 @@ impl ActiveCheck for SqlInjectionError {
                 ];
                 let mut control_note = String::new();
                 if let Some(control) = control {
-                    let cpayload = format!("{orig}{control}");
-                    let creq = probe_request(ip, base, cpayload.as_bytes());
+                    let bytes = [orig.as_bytes(), control].concat();
+                    let creq = probe_request(ip, base, &bytes);
+                    let cpayload = printable(&bytes);
                     if let Ok(cresp) = quiet.send(creq.clone()).await {
                         if sql_error_signature(cresp.body(), &baseline).is_none() {
                             confidence = Confidence::Certain;
                             control_note = format!(
                                 " The syntax-balanced control '{cpayload}' did not produce the error, so the input is parsed as SQL."
                             );
+                        } else if *suffix == SWALLOWS_BACKSLASH.0 {
+                            // The database minds the byte, not the quote.
+                            continue;
                         } else {
                             control_note = format!(
                                 " The syntax-balanced control '{cpayload}' also produced an error."
@@ -631,6 +805,24 @@ mod sql_error_tests {
     use super::sql_error_signature;
 
     #[test]
+    fn a_raw_byte_is_sent_percent_encoded() {
+        use vane_core::http::Request;
+        let base = Request::get("http://t.test/?id=1".parse().unwrap());
+        let ips = vane_core::derive_insertion_points(&base, &Default::default());
+        let ip = ips
+            .iter()
+            .find(|ip| ip.kind == vane_core::InsertionKind::ParamUrl)
+            .unwrap();
+        let probe = super::probe_request(ip, &base, b"1\xdf'");
+        let target = &probe.parsed().target;
+        assert!(
+            ["/?id=1%DF'", "/?id=1%DF%27"].contains(&target.as_str()),
+            "{target}"
+        );
+        assert_eq!(super::printable(b"1\xdf'"), "1\\xdf'");
+    }
+
+    #[test]
     fn generic_words_do_not_match() {
         for page in [
             "Download our ODBC and JDBC drivers",
@@ -656,6 +848,27 @@ mod sql_error_tests {
                 "SQLite"
             );
         }
+    }
+
+    #[test]
+    fn java_databases_are_recognised() {
+        for (page, name) in [
+            (
+                r#"{"content":"Syntax error in SQL statement \"SELECT 1 '[*]x'\""}"#,
+                "H2",
+            ),
+            ("Unexpected token: X in statement [SELECT 1 X]", "HSQLDB"),
+            (
+                r#"Syntax error: Encountered "x" at line 1, column 9."#,
+                "Derby",
+            ),
+            ("StatementCallback; bad SQL grammar [SELECT 'x'']", "JDBC"),
+        ] {
+            assert_eq!(sql_error_signature(page.as_bytes(), b"").unwrap().1, name);
+        }
+        // The database refused the value, not the statement.
+        let refused = br#"Data conversion error converting "1'"; SQL statement: SELECT 1"#;
+        assert!(sql_error_signature(refused, b"").is_none());
     }
 
     #[test]

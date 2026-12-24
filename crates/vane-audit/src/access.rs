@@ -160,8 +160,29 @@ pub async fn findings(
         |_| {},
     )
     .await;
+    // Compared with pages the first account's browser found, so this one needs
+    // a browser too: otherwise every page linked by scripts looks private.
+    let own = if config.browser.enabled {
+        crate::browse::extend(
+            target,
+            &second_config(config),
+            own,
+            &mut Vec::new(),
+            &stacks.second,
+            policy,
+            &quiet,
+            cancel,
+            &|_| {},
+        )
+        .await
+    } else {
+        own
+    };
     let mut linked: HashSet<String> = HashSet::new();
+    // Pages with a record number, without that number.
+    let mut kinds: HashSet<String> = HashSet::new();
     let mut seen: Words = Words::new();
+    let fill = limits.scope.fill(first.account_password());
     for page in &own.sitemap.pages {
         linked.insert(request_key(&page.exchange.request));
         let Some(response) = &page.exchange.response else {
@@ -169,7 +190,17 @@ pub async fn findings(
         };
         seen.extend(words(response));
         let links = vane_crawl::links::extract(&page.exchange.request.url, response);
-        linked.extend(links.into_iter().map(|u| request_key(&Request::get(u))));
+        // Its forms are not submitted, but it has them: what the first account
+        // got by sending the same form with the same values is no secret.
+        let forms = vane_crawl::links::forms_as(&page.exchange.request.url, response, true, fill)
+            .into_iter()
+            .filter(|r| r.parsed().method.eq_ignore_ascii_case("GET"));
+        let led_to = links.into_iter().map(Request::get).chain(forms);
+        for request in led_to {
+            linked.insert(request_key(&request));
+            kinds.extend(record_kind(&request.url));
+        }
+        kinds.extend(record_kind(&page.exchange.request.url));
     }
 
     let candidates: Vec<&Request> = sitemap
@@ -196,12 +227,18 @@ pub async fn findings(
     let found: Vec<Option<Finding>> = futures::stream::iter(candidates)
         .map(|request| {
             let (stacks, seen) = (&stacks, &seen);
+            let other_record = record_kind(&request.url).is_some_and(|k| kinds.contains(&k));
             async move {
                 if cancel.is_cancelled() {
                     return None;
                 }
                 let foreign = without_identity(request, config);
-                test(request, &foreign, stacks, policy, seen, name, catalog).await
+                let known = Known {
+                    seen,
+                    first_name: name,
+                    other_record,
+                };
+                test(request, &foreign, stacks, policy, known, catalog).await
             }
         })
         .buffer_unordered(PARALLEL)
@@ -292,15 +329,44 @@ async fn changes(
         .collect()
 }
 
+/// `url` with its record numbers blanked, or `None` if it has none.
+fn record_kind(url: &url::Url) -> Option<String> {
+    use crate::scheduler::is_record_id;
+    let mut found = false;
+    let mut blank = |value: &str| {
+        // One or two digits are more often a page or a level.
+        let id = value.len() > 2 && is_record_id(value.as_bytes());
+        found |= id;
+        if id { "#" } else { value }.to_string()
+    };
+    let path: Vec<String> = url.path().split('/').map(&mut blank).collect();
+    let query: Vec<String> = url
+        .query_pairs()
+        .map(|(name, value)| format!("{name}={}", blank(&value)))
+        .collect();
+    found.then(|| format!("{}?{}", path.join("/"), query.join("&")))
+}
+
+/// What is known about the accounts when a page is tested.
+struct Known<'a> {
+    /// Words the second account sees on its own pages.
+    seen: &'a Words,
+    first_name: &'a str,
+    /// The second account has the same page with another record number.
+    other_record: bool,
+}
+
 async fn test(
     request: &Request,
     foreign: &Request,
     stacks: &Stacks<'_>,
     policy: &SendPolicy,
-    seen: &Words,
-    first_name: &str,
+    known: Known<'_>,
     catalog: &dyn Catalog,
 ) -> Option<Finding> {
+    let Known {
+        seen, first_name, ..
+    } = known;
     // Words of this page alone, and stable over two requests.
     let one = stacks.first.send(request.clone(), policy).await.ok()?;
     let two = stacks.first.send(request.clone(), policy).await.ok()?;
@@ -345,7 +411,12 @@ async fn test(
         name: def
             .as_ref()
             .map_or_else(|| "Broken access control".into(), |d| d.name.clone()),
-        severity: Severity::High,
+        // A page that nothing linked to is often just that: a help text or a
+        // search result that anybody with an account may open.
+        severity: match personal || known.other_record {
+            true => Severity::High,
+            false => Severity::Medium,
+        },
         confidence: match personal {
             true => Confidence::Firm,
             false => Confidence::Tentative,
@@ -375,6 +446,15 @@ async fn test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_numbers_are_told_from_other_values() {
+        let kind = |u: &str| record_kind(&format!("http://t.test{u}").parse().unwrap());
+        assert_eq!(kind("/account?id=800002"), kind("/account?id=800004"));
+        assert_eq!(kind("/orders/1234/view"), kind("/orders/98765/view"));
+        assert_ne!(kind("/account?id=800002"), kind("/invoice?id=800004"));
+        assert_eq!(kind("/help?id=xss&level=2"), None);
+    }
 
     #[test]
     fn recorded_credentials_are_taken_out() {

@@ -316,6 +316,10 @@ fn derive_path_filename(raw: &[u8], parsed: &ParsedRequest, ips: &mut Vec<Insert
 /// Expand nested points, processing only the points added by the previous
 /// iteration so a depth bound terminates recursion.
 fn derive_nested_points(raw: &[u8], ips: &mut Vec<InsertionPoint>, depth: usize) {
+    // The fields of a body that was understood are points already.
+    let body_known = ips
+        .iter()
+        .any(|ip| matches!(ip.kind, InsertionKind::ParamBody | InsertionKind::ParamJson));
     let mut processed = 0;
     for _ in 0..depth.max(1) {
         let end = ips.len();
@@ -325,6 +329,9 @@ fn derive_nested_points(raw: &[u8], ips: &mut Vec<InsertionPoint>, depth: usize)
         let parents: Vec<InsertionPoint> = ips[processed..end].to_vec();
         processed = end;
         for parent in parents {
+            if body_known && parent.kind == InsertionKind::EntireBody {
+                continue;
+            }
             derive_nested_for(raw, &parent, ips);
         }
     }

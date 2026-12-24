@@ -66,6 +66,64 @@ pub fn forms(
     response: &Response,
     skip_destructive: bool,
 ) -> Vec<vane_core::http::Request> {
+    forms_as(base, response, skip_destructive, Fill::default())
+}
+
+/// What is known about the values that forms expect.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Fill<'a> {
+    /// The account's own password, so that submitting its settings does not
+    /// change the login.
+    pub password: Option<&'a str>,
+    /// Values given by the user, by field name.
+    pub values: Option<&'a std::collections::BTreeMap<String, String>>,
+}
+
+impl Fill<'_> {
+    fn given(&self, name: &str) -> Option<&str> {
+        self.values?
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Value for an empty field of type `ty`.
+    pub fn value(&self, ty: &str, name: &str) -> String {
+        self.given(name)
+            .or(self.password.filter(|_| ty == "password"))
+            .map_or_else(|| smart_value(ty, name), str::to_string)
+    }
+}
+
+/// [`forms`], filled in with what is known.
+pub fn forms_as(
+    base: &Url,
+    response: &Response,
+    skip_destructive: bool,
+    fill: Fill<'_>,
+) -> Vec<vane_core::http::Request> {
+    read_forms(base, response, skip_destructive, fill, &mut Vec::new())
+}
+
+/// Names of lists that change a setting instead of opening something.
+static SETTING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)level|lang|locale|currency|theme|security|role|status|sort|order|country|state|city|month|day|year|zone|size|limit|qty|quantity|amount",
+    )
+    .expect("static regex")
+});
+const MENU_ENTRIES: std::ops::RangeInclusive<usize> = 5..=250;
+
+/// [`forms_as`], also filling `menus` with one request for every entry of a
+/// list that serves as a menu: a form with nothing to type in and a long
+/// `<select>`, whose entries open different pages.
+pub fn read_forms(
+    base: &Url,
+    response: &Response,
+    skip_destructive: bool,
+    fill: Fill<'_>,
+    menus: &mut Vec<vane_core::http::Request>,
+) -> Vec<vane_core::http::Request> {
     let body = String::from_utf8_lossy(response.body());
     let doc = Html::parse_document(&body);
     // Besides real forms: groups of fields a script submits.
@@ -123,6 +181,8 @@ pub fn forms(
                 continue;
             }
         }
+        let mut entries: Option<(String, Vec<String>)> = None;
+        let mut lists = 0;
         for el in form.select(&field_sel) {
             let ev = el.value();
             let Some(name) = ev.attr("name").filter(|n| !n.is_empty()) else {
@@ -140,6 +200,18 @@ pub fn forms(
             let value = match (tag, ty.as_str()) {
                 ("select", _) => {
                     let opts: Vec<_> = el.select(&option_sel).collect();
+                    lists += 1;
+                    if MENU_ENTRIES.contains(&opts.len()) && !SETTING.is_match(name) {
+                        let values = opts
+                            .iter()
+                            .map(|o| (o.value().attr("value"), o.text().collect::<String>()))
+                            .filter(|(_, text)| {
+                                !(skip_destructive && crate::looks_destructive(text))
+                            })
+                            .map(|(value, text)| value.unwrap_or(text.trim()).to_string())
+                            .filter(|value| !value.is_empty());
+                        entries = Some((name.to_string(), values.collect()));
+                    }
                     let chosen = opts
                         .iter()
                         .find(|o| o.value().attr("selected").is_some())
@@ -185,13 +257,30 @@ pub fn forms(
                 (_, "hidden") => FieldValue::Text(current.unwrap_or_default()),
                 (_, t) => FieldValue::Text(match current.filter(|c| !c.is_empty()) {
                     Some(c) => c,
-                    None => smart_value(t, name),
+                    None => fill.value(t, name),
                 }),
+            };
+            let value = match (value, fill.given(name)) {
+                (FieldValue::Text(_), Some(given)) => FieldValue::Text(given.to_string()),
+                (value, _) => value,
             };
             fields.push((name.to_string(), value));
         }
         if v.name() != "form" && fields.is_empty() {
             continue;
+        }
+        let typed = form.select(&field_sel).any(|el| is_typed_in(el.value()));
+        if let Some((list, values)) = entries.filter(|_| lists == 1 && !typed) {
+            for value in values {
+                let chosen: Vec<_> = fields
+                    .iter()
+                    .map(|(name, old)| match *name == list {
+                        true => (name.clone(), FieldValue::Text(value.clone())),
+                        false => (name.clone(), old.clone()),
+                    })
+                    .collect();
+                menus.extend(build_form_request(&action, &method, multipart, &chosen));
+            }
         }
         if let Some(req) = build_form_request(&action, &method, multipart, &fields) {
             out.push(req);
@@ -202,6 +291,19 @@ pub fn forms(
         }
     }
     out
+}
+
+/// Whether a visitor enters something into this field.
+fn is_typed_in(field: &scraper::node::Element) -> bool {
+    let kind = field.attr("type").unwrap_or("text").to_ascii_lowercase();
+    match field.name() {
+        "textarea" => true,
+        "input" => !matches!(
+            kind.as_str(),
+            "hidden" | "submit" | "image" | "button" | "reset"
+        ),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -418,6 +520,59 @@ mod tests {
             )),
             ResponseMeta::unmeasured(),
         )
+    }
+
+    #[test]
+    fn a_logged_in_user_keeps_the_password() {
+        let base: Url = "http://t.test/".parse().unwrap();
+        let r = resp(
+            r#"<form action="/me" method="post"><input name="mail" type="email">
+            <input name="new" type="password"><input name="again" type="password"></form>"#,
+        );
+        let body = |forms: Vec<vane_core::http::Request>| {
+            String::from_utf8_lossy(forms[0].body()).into_owned()
+        };
+        let own = Fill {
+            password: Some("s3cret"),
+            values: None,
+        };
+        assert_eq!(
+            body(forms_as(&base, &r, true, own)),
+            "mail=vane%40example.com&new=s3cret&again=s3cret"
+        );
+        let given = [("MAIL".to_string(), "jo@t.test".to_string())].into();
+        let own = Fill {
+            values: Some(&given),
+            ..own
+        };
+        assert!(body(forms_as(&base, &r, true, own)).starts_with("mail=jo%40t.test&new=s3cret"));
+        assert!(!body(forms(&base, &r, true)).contains("s3cret"));
+    }
+
+    #[test]
+    fn only_long_lists_without_text_fields_are_menus() {
+        let base: Url = "http://t.test/".parse().unwrap();
+        let options: String = (0..6)
+            .map(|n| format!("<option value={n}>n{n}</option>"))
+            .collect();
+        let menus = |fields: &str| {
+            let r = resp(&format!("<form method=post action=/go>{fields}</form>"));
+            let mut menus = Vec::new();
+            read_forms(&base, &r, true, Fill::default(), &mut menus);
+            menus
+        };
+        let list = |name: &str| format!("<select name={name}>{options}</select>");
+        let found = menus(&list("bug"));
+        assert_eq!(found.len(), 6);
+        assert!(found[5].body().ends_with(b"bug=5"));
+        assert!(menus(&list("security_level")).is_empty(), "a setting");
+        assert!(
+            menus(&(list("bug") + "<input name=q>")).is_empty(),
+            "a search"
+        );
+        assert!(menus("<select name=bug><option>1<option>2</select>").is_empty());
+        let risky = menus(&list("bug").replace(">n5<", ">Delete all<"));
+        assert_eq!(risky.len(), 5, "destructive entries are left out");
     }
 
     #[test]

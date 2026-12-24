@@ -61,6 +61,16 @@ pub fn normalize(u: &url::Url) -> String {
     out.to_string()
 }
 
+/// True when a redirect only corrected the spelling of the address, for
+/// example by adding the slash of a directory.
+fn same_resource(from: &url::Url, to: &url::Url) -> bool {
+    from.query().unwrap_or("") == to.query().unwrap_or("")
+        && from
+            .path()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(to.path().trim_end_matches('/'))
+}
+
 fn same_origin(u: &url::Url, origin: &Option<(String, u16)>) -> bool {
     origin
         .as_ref()
@@ -122,6 +132,7 @@ pub struct Scope {
     pub max_variants_per_path: usize,
     pub js_discovery: bool,
     pub concurrency: usize,
+    form_values: std::collections::BTreeMap<String, String>,
 }
 
 /// Whether a URL path or button label ends the session.
@@ -189,6 +200,7 @@ impl Scope {
             max_variants_per_path: cfg.max_variants_per_path.max(1),
             js_discovery: cfg.js_discovery,
             concurrency: cfg.crawl_concurrency.max(1),
+            form_values: cfg.form_values.clone(),
         }
     }
 
@@ -200,6 +212,14 @@ impl Scope {
             "GET" => true,
             "POST" => self.submit_forms,
             _ => self.submit_forms && !self.avoid_destructive,
+        }
+    }
+
+    /// How to fill in forms, given the account's password.
+    pub fn fill<'a>(&'a self, password: Option<&'a str>) -> links::Fill<'a> {
+        links::Fill {
+            password,
+            values: Some(&self.form_values),
         }
     }
 
@@ -255,8 +275,24 @@ pub fn request_key(request: &Request) -> String {
     let url = normalize(&request.url);
     match graphql::document(request) {
         Some(document) => format!("{method} {url} {document}"),
+        // Forms that post different fields to one address are different.
+        None if method != "GET" => format!("{method} {url} {}", field_names(request)),
         None => format!("{method} {url}"),
     }
+}
+
+/// Names of the fields in an urlencoded body.
+fn field_names(request: &Request) -> String {
+    let is_form = request
+        .header("content-type")
+        .is_some_and(|c| c.contains("x-www-form-urlencoded"));
+    if !is_form {
+        return String::new();
+    }
+    let names: std::collections::BTreeSet<String> = url::form_urlencoded::parse(request.body())
+        .map(|(name, _)| name.into_owned())
+        .collect();
+    names.into_iter().collect::<Vec<_>>().join("&")
 }
 
 /// Run a bounded crawl from `start` under `limits`, using `stack` for all I/O.
@@ -459,17 +495,42 @@ async fn crawl_from(
             };
             let key = request_key(&request);
             in_flight.push_back(async move {
-                let result = stack.send(request.clone(), policy).await;
+                let result = stack.send_to(request.clone(), policy).await;
                 (request, depth, key, result)
             });
         }
-        let Some((request, depth, key, result)) = in_flight.next().await else {
+        let Some((request, depth, mut key, result)) = in_flight.next().await else {
             break;
         };
         {
-            let url = request.url.clone();
+            let mut url = request.url.clone();
             match result {
-                Ok(response) => {
+                Ok((response, address)) => {
+                    // Links and forms are relative to the page that answered.
+                    // Tests go to its address as well: probes do not follow
+                    // redirects, so at the old one they would only meet the
+                    // redirect.
+                    let mut request = request;
+                    let moved = normalize(&address) != normalize(&url)
+                        && same_origin(&address, &start_origin)
+                        && (depth == 0 || scope.allows(&address));
+                    if moved {
+                        let is_get = request.parsed().method.eq_ignore_ascii_case("GET");
+                        let target = Request::get(address.clone());
+                        if is_get && same_resource(&url, &address) {
+                            sitemap.seen.insert(key);
+                            key = request_key(&target);
+                            queued.insert(key.clone());
+                            if sitemap.visited(&key) {
+                                continue;
+                            }
+                            request = target;
+                        } else if !sitemap.visited(&request_key(&target)) {
+                            // A redirecting script is an input of its own.
+                            enqueue(&mut queue, &mut queued, target, depth, false);
+                        }
+                        url = address;
+                    }
                     let content_type = response
                         .header("content-type")
                         .map(|c| c.to_ascii_lowercase())
@@ -484,6 +545,7 @@ async fn crawl_from(
                     // API calls carry the parameters worth testing: they go
                     // ahead of links, before the page budget runs out.
                     let mut calls: Vec<Request> = Vec::new();
+                    let mut menus: Vec<Request> = Vec::new();
                     if scope.js_discovery && !is_html {
                         calls.extend(described_operations(&start, response.body(), scope));
                     }
@@ -514,10 +576,12 @@ async fn crawl_from(
                                 .map(Request::get),
                         );
                         if scope.submit_forms {
-                            discovered.extend(links::forms(
+                            discovered.extend(links::read_forms(
                                 &url,
                                 &response,
                                 scope.avoid_destructive,
+                                scope.fill(stack.account_password()),
+                                &mut menus,
                             ));
                         }
                         if scope.js_discovery {
@@ -555,9 +619,29 @@ async fn crawl_from(
                                 enqueue(&mut queue, &mut queued, next, depth + 1, false);
                             }
                         }
+                        for entry in menus {
+                            let body = String::from_utf8_lossy(entry.body()).into_owned();
+                            let key = format!("{} {body}", request_key(&entry));
+                            if same_origin(&entry.url, &start_origin)
+                                && scope.allows(&entry.url)
+                                && queued.insert(key)
+                            {
+                                queue.push_back((entry, depth + 1));
+                            }
+                        }
                     }
-                    on_page(&page);
-                    sitemap.record(key, page);
+                    // Another entry of a menu: only what it leads to is new.
+                    let again = !page
+                        .exchange
+                        .request
+                        .parsed()
+                        .method
+                        .eq_ignore_ascii_case("GET")
+                        && sitemap.visited(&key);
+                    if !again {
+                        on_page(&page);
+                        sitemap.record(key, page);
+                    }
                 }
                 Err(_) if retried.insert(key.clone()) => failed.push_back((request, depth)),
                 Err(e) => {
@@ -665,6 +749,16 @@ mod tests {
         assert_eq!(normalize(&a), normalize(&b));
         let c: url::Url = "http://t.test/x?b=2&a=1".parse().unwrap();
         assert_ne!(normalize(&c), normalize(&b), "query order is significant");
+    }
+
+    #[test]
+    fn a_corrected_address_is_the_same_resource() {
+        let same = |a: &str, b: &str| same_resource(&a.parse().unwrap(), &b.parse().unwrap());
+        assert!(same("http://t.test/Less-1", "http://t.test/Less-1/"));
+        assert!(same("http://t.test/a?id=1", "http://t.test/a/?id=1"));
+        assert!(!same("http://t.test/go?url=/x", "http://t.test/x"));
+        assert!(!same("http://t.test/", "http://t.test/login"));
+        assert!(!same("http://t.test/a?id=1", "http://t.test/a/"));
     }
 
     #[test]

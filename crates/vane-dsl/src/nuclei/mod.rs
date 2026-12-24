@@ -670,6 +670,68 @@ struct CompiledTemplate {
     /// Some field refers to an earlier response (`body_1`), so every response
     /// of a run has to be kept.
     needs_history: bool,
+    /// Requests a run sends if nothing matches early.
+    requests: usize,
+    /// Products the template is about, from its tags.
+    products: Vec<String>,
+}
+
+/// Templates that send more requests than this guess names from a word list.
+/// They run only on sites that mention the product they are about.
+const WORD_LIST: usize = 300;
+/// And beyond this one template takes longer than all others together.
+const HUGE_WORD_LIST: usize = 5_000;
+
+/// Tags that say what kind of problem a template looks for, not where.
+const GENERAL_TAGS: &[&str] = &[
+    "auth-bypass",
+    "backup",
+    "bruteforce",
+    "cache",
+    "config",
+    "cve",
+    "default-login",
+    "disclosure",
+    "discovery",
+    "edb",
+    "enum",
+    "exposure",
+    "file",
+    "files",
+    "fuzz",
+    "fuzzing",
+    "headers",
+    "injection",
+    "intrusive",
+    "kev",
+    "lfi",
+    "lfr",
+    "login",
+    "logs",
+    "misconfig",
+    "oast",
+    "packetstorm",
+    "panel",
+    "poisoning",
+    "rce",
+    "sqli",
+    "ssrf",
+    "tech",
+    "unauth",
+    "vkev",
+    "vuln",
+    "xss",
+];
+
+fn products(tags: Option<&YamlValue>) -> Vec<String> {
+    let tags = tags.map(yaml_strings).unwrap_or_default();
+    tags.iter()
+        .flat_map(|t| t.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| t.len() > 2 || t == "wp")
+        .filter(|t| !GENERAL_TAGS.contains(&t.as_str()))
+        .filter(|t| !(t.starts_with("cve") && t[3..].bytes().all(|b| b.is_ascii_digit())))
+        .collect()
 }
 
 /// The supported `flow` subset: block invocations combined with `&&`,
@@ -798,6 +860,7 @@ fn parse_flow(src: &str, block_ids: &[Option<String>]) -> Result<Flow> {
 pub struct NucleiCheck {
     template: CompiledTemplate,
     phase: Phase,
+    always: bool,
 }
 
 impl NucleiCheck {
@@ -812,6 +875,12 @@ impl NucleiCheck {
     /// Override the Vane phase gate for this template.
     pub fn with_phase(mut self, phase: Phase) -> Self {
         self.phase = phase;
+        self
+    }
+
+    /// Run on every site, however many requests it takes.
+    pub fn always(mut self) -> Self {
+        self.always = true;
         self
     }
 }
@@ -1464,6 +1533,11 @@ fn compile_template(
     let _ = (&raw.info.reference, &raw.info.tags, &raw.info.extra);
 
     let template = CompiledTemplate {
+        requests: blocks
+            .iter()
+            .map(|b| (b.paths.len() + b.raw_requests.len()) * b.payload_combos.len())
+            .sum(),
+        products: products(raw.info.tags.as_ref()),
         issue_def_id: synthetic_issue_id(&id),
         id,
         name,
@@ -1480,7 +1554,11 @@ fn compile_template(
         uses_oast,
         flow,
     };
-    Ok(NucleiCheck { template, phase })
+    Ok(NucleiCheck {
+        template,
+        phase,
+        always: false,
+    })
 }
 
 // ------------------------------------------------------------------ loading
@@ -1675,7 +1753,9 @@ pub fn load_nuclei_templates_lenient_with_vars<P: AsRef<Path>>(
         } else {
             let checks =
                 load_template_file_with(path, path.parent().unwrap_or(Path::new(".")), vars)?;
-            loaded.extend(checks.into_iter().map(|c| (c, path.to_path_buf())));
+            // Named one by one, a template is wanted.
+            let checks = checks.into_iter().map(NucleiCheck::always);
+            loaded.extend(checks.map(|c| (c, path.to_path_buf())));
         }
     }
     // Libraries contain the occasional duplicate id: keep the first and skip
@@ -2226,10 +2306,15 @@ fn add_response_fields(expr: &Expr, view: &ResponseCtx<'_>, vars: &mut BTreeMap<
         if vars.contains_key(&name) || !is_response_field(&name) {
             continue;
         }
-        let value = numbered_field(&name)
-            .and_then(|(base, n)| Some((base, view.history.get(n - 1)?)))
-            .map(|(base, snap)| snap.dsl_value(base))
-            .unwrap_or_else(|| Value::Str(String::new()));
+        let value = match numbered_field(&name) {
+            Some((base, n)) => match view.history.get(n - 1) {
+                Some(snap) => snap.dsl_value(base),
+                // Left undefined: `status_code_2 != status_code_1` must not
+                // match because there was no second answer.
+                None => continue,
+            },
+            None => Value::Str(String::new()),
+        };
         vars.insert(name, value);
     }
 }
@@ -2802,6 +2887,29 @@ impl ActiveCheck for NucleiCheck {
     fn uses_oast(&self) -> bool {
         self.template.uses_oast
     }
+    fn relevant(&self, mentions: &dyn Fn(&str) -> bool) -> bool {
+        let CompiledTemplate {
+            requests, products, ..
+        } = &self.template;
+        if self.always {
+            return true;
+        }
+        let about_wordpress = products
+            .iter()
+            .any(|p| matches!(p.as_str(), "wordpress" | "wp" | "wp-plugin" | "wp-theme"));
+        if about_wordpress
+            && !["wordpress", "wp-content", "wp-includes", "wp-json"]
+                .iter()
+                .any(|word| mentions(word))
+        {
+            return false;
+        }
+        match *requests {
+            0..=WORD_LIST => true,
+            n if n > HUGE_WORD_LIST => false,
+            _ => about_wordpress || products.is_empty() || products.iter().any(|p| mentions(p)),
+        }
+    }
 
     fn run<'a>(
         &'a self,
@@ -2860,6 +2968,30 @@ pub fn parse_active_phase(s: &str) -> Result<Phase> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_word_lists_run_only_where_the_product_is() {
+        let relevant = |tags: &str, names: usize, page: &str| {
+            let list: Vec<String> = (0..names).map(|n| format!("n{n}")).collect();
+            let yaml = format!(
+                "id: t\ninfo:\n  name: t\n  tags: {tags}\nhttp:\n  - path: ['{{{{BaseURL}}}}/{{{{n}}}}']\n    payloads:\n      n: [{}]\n    matchers:\n      - type: status\n        status: [200]\n",
+                list.join(",")
+            );
+            let check = load_nuclei_templates(&yaml).unwrap().remove(0);
+            assert!(check.clone().always().relevant(&|_| false));
+            check.relevant(&|word| page.contains(word))
+        };
+        assert!(relevant("cve,cve2021,grafana", 2, ""));
+        assert!(!relevant("cve,cve2021,grafana", 400, ""));
+        assert!(relevant("cve,cve2021,grafana", 400, "grafana v8"));
+        assert!(
+            relevant("exposure,backup", 400, ""),
+            "no product to look for"
+        );
+        assert!(!relevant("wordpress,wp-plugin", 1, "a shop"));
+        assert!(relevant("wordpress,wp-plugin", 1, "/wp-content/x.css"));
+        assert!(!relevant("wordpress", 5001, "/wp-content/x.css"));
+    }
 
     const BASIC: &str = r#"
 id: basic-sqli-signature
@@ -3362,6 +3494,26 @@ http:
     fn mock(routes: &[(&'static str, String)]) -> MockHttp {
         let pairs: Vec<(&str, &str)> = routes.iter().map(|(p, r)| (*p, r.as_str())).collect();
         MockHttp::new(&pairs)
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_never_came_matches_nothing() {
+        const TEMPLATE: &str = r#"
+id: one-answer
+info: { name: One answer, author: vane, severity: high }
+http:
+  - raw:
+      - |
+        GET /go HTTP/1.1
+        Host: {{Hostname}}
+    matchers:
+      - type: dsl
+        dsl: ["status_code_2 != status_code_1"]
+"#;
+        let http = mock(&version_routes("1.4.2"));
+        let findings = run_template(TEMPLATE, &http).await;
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(http.seen(), vec!["/go"]);
     }
 
     #[tokio::test]

@@ -144,6 +144,9 @@ pub struct ScopeConfig {
     pub guess_parameters: bool,
     /// Concurrent crawl requests in flight.
     pub crawl_concurrency: usize,
+    /// Values for form fields, by name: a test account, a customer number, or
+    /// anything else without which a form only answers "unknown".
+    pub form_values: BTreeMap<String, String>,
 }
 
 impl Default for ScopeConfig {
@@ -158,6 +161,7 @@ impl Default for ScopeConfig {
             js_discovery: true,
             guess_parameters: true,
             crawl_concurrency: 20,
+            form_values: BTreeMap::new(),
         }
     }
 }
@@ -964,6 +968,8 @@ impl ScanConfig {
             sc.crawl_concurrency,
             scd.crawl_concurrency
         );
+
+        out.scope.form_values.extend(sc.form_values.clone());
 
         if overlay.access_control != od.access_control {
             out.access_control = overlay.access_control.clone();

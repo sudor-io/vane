@@ -36,11 +36,42 @@ pub struct StoredProbe {
 #[derive(Default)]
 pub struct StoredRegistry {
     probes: Mutex<Vec<StoredProbe>>,
+    pages: Vec<url::Url>,
 }
+
+/// Pages looked at right after a value was stored.
+const NEAR: usize = 4;
 
 impl StoredRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// `pages` are the known pages that may show stored values.
+    pub fn with_pages(pages: Vec<url::Url>) -> Self {
+        Self {
+            pages,
+            ..Self::default()
+        }
+    }
+
+    /// Pages in the same folder as `url`: the ones most likely to show what a
+    /// form there has saved.
+    pub fn near(&self, url: &url::Url) -> Vec<url::Url> {
+        let folder = |u: &url::Url| {
+            let path = u.path();
+            path[..path.rfind('/').map_or(0, |i| i + 1)].to_string()
+        };
+        let mut out: Vec<url::Url> = Vec::new();
+        for page in &self.pages {
+            if page.origin() == url.origin() && folder(page) == folder(url) && !out.contains(page) {
+                out.push(page.clone());
+            }
+        }
+        // The form's own page first.
+        out.sort_by_key(|page| page.path() != url.path());
+        out.truncate(NEAR);
+        out
     }
 
     pub fn register(&self, probe: StoredProbe) {
@@ -71,7 +102,12 @@ mod tests {
 
     #[test]
     fn registry_round_trips() {
-        let reg = StoredRegistry::new();
+        let urls = ["/a/show", "/b/other", "/a/edit"].map(|p| format!("http://t.test{p}"));
+        let pages = urls.iter().map(|u| u.parse().unwrap()).collect();
+        let reg = StoredRegistry::with_pages(pages);
+        let near = reg.near(&"http://t.test/a/edit?x=1".parse().unwrap());
+        assert_eq!(near.len(), 2);
+        assert_eq!(near[0].path(), "/a/edit");
         assert!(reg.is_empty());
         // A StoredProbe requires an exchange; build one with an unsent request.
         let url = url::Url::parse("http://t.test/guestbook").unwrap();

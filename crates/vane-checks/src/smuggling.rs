@@ -123,6 +123,13 @@ fn tecl_probe(origin: &str, authority: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// [`tecl_probe`] without the `Content-Length` that contradicts its body.
+fn chunked_then_more(origin: &str, authority: &str) -> Vec<u8> {
+    String::from_utf8_lossy(&tecl_probe(origin, authority))
+        .replacen("Content-Length: 6\r\n", "", 1)
+        .into_bytes()
+}
+
 fn control_probe(origin: &str, authority: &str) -> Vec<u8> {
     format!(
         "POST {origin} HTTP/1.1\r\n\
@@ -280,14 +287,26 @@ impl ActiveCheck for SmugglingTecl {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Finding>> + Send + 'a>> {
         Box::pin(async move {
             let url = &ctx.exchange.request.url;
-            let probe = tecl_probe(&origin_form(url), &authority(url));
-            run_timing_probe(
+            let (origin, authority) = (origin_form(url), authority(url));
+            let found = run_timing_probe(
                 ctx,
                 self.issue_def_id(),
-                probe,
+                tecl_probe(&origin, &authority),
                 "A TE.CL timing probe (Content-Length: 6 with a chunked body ending early) stalled.",
             )
-            .await
+            .await;
+            if found.is_empty() {
+                return found;
+            }
+            // Some servers hold an answer back while the start of another
+            // request is waiting on the connection. Without a contradiction
+            // in the headers such a server stalls just the same.
+            let harmless = chunked_then_more(&origin, &authority);
+            let timeout = probe_timeout(ctx);
+            match ctx.http.send_raw(url.clone(), harmless, timeout).await {
+                Ok(o) if !o.timed_out => found,
+                _ => vec![],
+            }
         })
     }
 }

@@ -25,10 +25,11 @@ fn reply(status: &str, body: &str) -> String {
     )
 }
 
-fn answer(method: &str, path: &str, user: Option<&str>, body: &str, texts: &Texts) -> String {
+fn answer(method: &str, target: &str, user: Option<&str>, body: &str, texts: &Texts) -> String {
     let Some(user) = user else {
         return reply("403 Forbidden", "sign in first");
     };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut texts = texts.lock().unwrap();
     let page = |place: &str, text: &str| {
         let safe = text
@@ -47,11 +48,23 @@ fn answer(method: &str, path: &str, user: Option<&str>, body: &str, texts: &Text
     match (method, path) {
         ("GET", "/") if user == "a1" => reply(
             "200 OK",
-            r#"<a href=/note>note</a> <a href=/diary>diary</a><script>
+            r#"<a href=/note>note</a> <a href=/diary>diary</a>
+               <form action=/find><input name=q value=recipes></form>
+               <a href="/account?id=80002">account</a><a href="/hints">hints</a><script>
                const s = new WebSocket("ws://" + location.host + "/feed");
                s.onopen = () => s.send(JSON.stringify({q: "news"}));</script>"#,
         ),
-        ("GET", "/") => reply("200 OK", "nothing here yet"),
+        ("GET", "/") => reply(
+            "200 OK",
+            r#"nothing here yet <form action=/find><input name=q value=recipes></form>
+               <a href="/account?id=80004">account</a>"#,
+        ),
+        // The same form as everybody's, a record of one account, and a text
+        // that only the first account's pages link to.
+        ("GET", "/find") => reply("200 OK", "pancakes waffles porridge"),
+        ("GET", "/account") if query == "id=80002" => reply("200 OK", "balance fortythousand"),
+        ("GET", "/account") => reply("200 OK", "balance nothing"),
+        ("GET", "/hints") => reply("200 OK", "remember watering plants"),
         ("GET", "/note") => page("note", &texts[0]),
         ("GET", "/diary") => page("diary", &texts[1]),
         ("POST", "/note/save") => {
@@ -136,12 +149,12 @@ async fn notebook() -> url::Url {
                             .find(|u| cookie.contains(&format!("sid={u}")));
                         let mut line = head.lines().next().unwrap_or("").split(' ');
                         let method = line.next().unwrap_or("");
-                        let path = line.next().unwrap_or("/");
-                        let path = path.split('?').next().unwrap_or("/");
+                        let target = line.next().unwrap_or("/");
+                        let path = target.split('?').next().unwrap_or("/");
                         if path == "/feed" && user.is_some() && header("upgrade").is_some() {
                             return feed(stream).await;
                         }
-                        let out = answer(method, path, user, body, &texts);
+                        let out = answer(method, target, user, body, &texts);
                         let _ = stream.write_all(out.as_bytes()).await;
                         let _ = stream.shutdown().await;
                         return;
@@ -188,6 +201,16 @@ async fn records_the_second_account_can_overwrite_are_found_and_restored() {
         f.detail
     );
     assert!(!f.detail.contains("without any login"), "{}", f.detail);
+
+    let read = |path: &str| {
+        let mut at = findings
+            .iter()
+            .filter(|f| f.issue_def_id == ACCESS && f.url.path() == path && f.parameter.is_none());
+        at.next().map(|f| f.severity)
+    };
+    assert_eq!(read("/account"), Some(Severity::High), "{messages}");
+    assert_eq!(read("/hints"), Some(Severity::Medium), "{messages}");
+    assert_eq!(read("/find"), None, "both accounts have this form");
 
     let (findings, messages) = scan(false).await;
     assert!(

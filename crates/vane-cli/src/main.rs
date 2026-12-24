@@ -478,10 +478,20 @@ enum Commands {
         /// (default: template x-vane-phase or A2).
         #[arg(long = "nuclei-phase", value_name = "PHASE")]
         nuclei_phase: Option<String>,
+        /// Run every loaded template. By default, templates for WordPress and
+        /// templates that try long word lists run only on sites that use the
+        /// product, and lists of more than 5000 names never: a few of them can
+        /// take hours.
+        #[arg(long)]
+        all_templates: bool,
         /// Template variable `name=value` (repeatable): supplies inputs such
         /// as credentials or tokens that templates expect from the user.
         #[arg(long = "var", value_name = "NAME=VALUE")]
         template_vars: Vec<String>,
+        /// Value for a form field, by field name (repeatable): for example a
+        /// customer number without which a form only answers "unknown".
+        #[arg(long = "form-value", value_name = "NAME=VALUE")]
+        form_values: Vec<String>,
         /// Scan pace options.
         #[command(flatten)]
         pace: PaceArgs,
@@ -1151,8 +1161,10 @@ async fn main() -> Result<()> {
             fail_on,
             checks,
             nuclei_templates,
+            all_templates,
             nuclei_phase,
             template_vars,
+            form_values,
             pace,
             tls,
             http,
@@ -1230,6 +1242,7 @@ async fn main() -> Result<()> {
                         Some(phase) => check.with_phase(phase),
                         None => check,
                     };
+                    let check = if all_templates { check.always() } else { check };
                     extra_checks.push(Box::new(check));
                 }
                 eprintln!(
@@ -1242,6 +1255,13 @@ async fn main() -> Result<()> {
             if nuclei_oast && !cfg.oast.enabled {
                 cfg.oast.enabled = true;
                 eprintln!("· OAST listener enabled for Nuclei interactsh placeholders");
+            }
+            for given in &form_values {
+                let (name, value) = given
+                    .split_once('=')
+                    .filter(|(name, _)| !name.is_empty())
+                    .with_context(|| format!("--form-value expects NAME=VALUE, got '{given}'"))?;
+                cfg.scope.form_values.insert(name.into(), value.into());
             }
             pace.apply(&mut cfg)?;
             tls.apply(&mut cfg);
@@ -1284,7 +1304,7 @@ async fn main() -> Result<()> {
                     .await;
                     signal_task.abort();
                     let outcome = outcome?;
-                    (outcome.scan, Some(outcome.recorded), outcome.resumed)
+                    (outcome.scan, outcome.recorded, outcome.resumed)
                 }
                 None => {
                     if resume {

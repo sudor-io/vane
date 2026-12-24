@@ -31,9 +31,13 @@ use tab::{Shared, Tab};
 
 /// Pages opened per kind of address (`/item/1`, `/item/2`, …).
 const PER_SHAPE: usize = 2;
-/// Buttons pressed per page, and per label over the whole site.
-const CLICKS_PER_PAGE: usize = 12;
+/// Buttons pressed on a page without learning anything new, in all, and per
+/// label over the whole site.
+const IDLE_CLICKS: usize = 12;
+const CLICKS_PER_PAGE: usize = 400;
 const CLICKS_PER_LABEL: usize = 2;
+/// Menus inside menus: how many presses may lead to a button.
+const MENU_DEPTH: usize = 4;
 
 const PAGE_SCRIPT: &str = include_str!("page.js");
 
@@ -85,9 +89,54 @@ fn shape(url: &url::Url) -> String {
     )
 }
 
-/// `#/login` and `#!/login` are pages of their own; `#top` is not.
+/// What a request is for: records of one list differ only in a number.
+fn kind(request: &Request) -> String {
+    let path: Vec<&str> = request
+        .url
+        .path()
+        .split('/')
+        .map(|part| match part.parse::<u64>() {
+            Ok(_) => "0",
+            Err(_) => part,
+        })
+        .collect();
+    let mut names: Vec<_> = request.url.query_pairs().map(|(n, _)| n).collect();
+    names.sort();
+    names.dedup();
+    let method = &request.parsed().method;
+    format!("{method} {}?{}", path.join("/"), names.join("&"))
+}
+
+/// A button on the page: its number there, and what led to it.
+struct Button {
+    index: u64,
+    label: String,
+    /// Labels of the buttons pressed before it appeared, and its own.
+    path: String,
+    depth: usize,
+}
+
+async fn fresh_buttons(tab: &mut Tab<'_>, path: &str, depth: usize) -> Result<Vec<Button>> {
+    let found = tab.evaluate(&script("api.fresh()")).await?;
+    Ok(found
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            let label = b[1].as_str()?.to_string();
+            Some(Button {
+                index: b[0].as_u64()?,
+                path: format!("{path}\n{label}"),
+                label,
+                depth,
+            })
+        })
+        .collect())
+}
+
+/// `#/login`, `#!/login`, and `#lesson/3` are pages of their own; `#top` is not.
 fn is_route(fragment: &str) -> bool {
-    fragment.starts_with('/') || fragment.starts_with("!/")
+    fragment.split('?').next().unwrap_or("").contains('/')
 }
 
 /// HTML pages worth opening, those with scripts that read their address first.
@@ -132,6 +181,8 @@ struct Progress {
     opening: usize,
     opened: usize,
     known: HashSet<String>,
+    /// Kinds of requests seen, see [`kind`].
+    kinds: HashSet<String>,
     clicked: HashMap<String, usize>,
     out: Explored,
 }
@@ -253,40 +304,70 @@ async fn explore_page(
         return Ok(());
     }
     let here = tab.evaluate("location.href").await?;
-    let labels = tab.evaluate(&script("api.clickable()")).await?;
-    let mut presses = 0;
-    for label in labels.as_array().into_iter().flatten() {
-        let Some(label) = label.as_str() else {
-            continue;
-        };
-        if presses == CLICKS_PER_PAGE
-            || looks_like_logout(label)
-            || (shared.scope.avoids_destructive() && looks_destructive(label))
+    let mut waiting: VecDeque<Button> = fresh_buttons(tab, "", 0).await?.into();
+    let (mut presses, mut idle) = (0, 0);
+    while let Some(button) = waiting.pop_front() {
+        if presses == CLICKS_PER_PAGE || idle == IDLE_CLICKS {
+            break;
+        }
+        if looks_like_logout(&button.label)
+            || (shared.scope.avoids_destructive() && looks_destructive(&button.label))
         {
             continue;
         }
-        {
+        let kinds_before = {
             let mut p = progress.lock().unwrap();
-            let clicked = p.clicked.entry(label.to_string()).or_insert(0);
+            let clicked = p.clicked.entry(button.path.clone()).or_insert(0);
             if *clicked == CLICKS_PER_LABEL {
                 continue;
             }
             *clicked += 1;
-        }
-        presses += 1;
+            p.kinds.len()
+        };
+        let mut index = Some(button.index);
         if tab.evaluate("location.href").await? != here {
             tab.goto(url.as_str()).await?;
+            // The same buttons, numbered anew. What a menu had opened is gone.
+            let mut again = fresh_buttons(tab, "", 0).await?;
+            let mut renumber = |path: &str| {
+                let at = again.iter().position(|b| b.path == path)?;
+                Some(again.remove(at).index)
+            };
+            index = renumber(&button.path);
+            waiting = waiting
+                .into_iter()
+                .filter_map(|b| {
+                    let index = renumber(&b.path)?;
+                    Some(Button { index, ..b })
+                })
+                .collect();
         }
-        fill(tab).await?;
-        tab.act(&script(&format!("api.click({})", Value::from(label))))
-            .await?;
+        let Some(index) = index else {
+            continue;
+        };
+        fill(tab, shared).await?;
+        let pressed = tab.act(&script(&format!("api.click({index})"))).await?;
+        if pressed == false {
+            continue; // replaced by something else in the meantime
+        }
+        presses += 1;
         collect(tab, shared, progress, depth, max_depth).await?;
+        let learned = progress.lock().unwrap().kinds.len() > kinds_before;
+        idle = if learned { 0 } else { idle + 1 };
+        if button.depth < MENU_DEPTH && tab.evaluate("location.href").await? == here {
+            // What a menu entry opened comes before the next entry replaces it.
+            let opened = fresh_buttons(tab, &button.path, button.depth + 1).await?;
+            for button in opened.into_iter().rev() {
+                waiting.push_front(button);
+            }
+        }
     }
     Ok(())
 }
 
 /// Give every empty field a value that fits it.
-async fn fill(tab: &mut Tab<'_>) -> Result<()> {
+async fn fill(tab: &mut Tab<'_>, shared: &Shared<'_>) -> Result<()> {
+    let known = shared.scope.fill(shared.stack.account_password());
     let fields = tab.evaluate(&script("api.fields()")).await?;
     let values: Vec<Value> = fields
         .as_array()
@@ -294,13 +375,11 @@ async fn fill(tab: &mut Tab<'_>) -> Result<()> {
         .flatten()
         .map(|f| {
             let part = |i: usize| f[i].as_str().unwrap_or("");
-            vane_crawl::links::smart_value(part(0), part(1)).into()
+            known.value(part(0), part(1)).into()
         })
         .collect();
-    if !values.is_empty() {
-        tab.evaluate(&script(&format!("api.fill({})", Value::Array(values))))
-            .await?;
-    }
+    tab.evaluate(&script(&format!("api.fill({})", Value::Array(values))))
+        .await?;
     Ok(())
 }
 
@@ -317,6 +396,7 @@ async fn collect(
     let opened = std::mem::take(&mut tab.opened);
     let mut p = progress.lock().unwrap();
     for exchange in exchanges {
+        p.kinds.insert(kind(&exchange.request));
         if p.known.insert(request_key(&exchange.request)) {
             p.out.pages.push(CrawledPage {
                 exchange,
@@ -358,10 +438,11 @@ async fn collect(
         .map(Request::get)
         .collect();
     if shared.scope.submit_forms {
-        follow.extend(vane_crawl::links::forms(
+        follow.extend(vane_crawl::links::forms_as(
             &at,
             &rendered,
             shared.scope.avoids_destructive(),
+            shared.scope.fill(shared.stack.account_password()),
         ));
     }
     for request in follow {
@@ -375,6 +456,17 @@ async fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_are_of_one_kind_and_named_pages_are_not() {
+        let k = |u: &str| kind(&Request::get(u.parse().unwrap()));
+        assert_eq!(
+            k("http://t.test/cart/1?q=a"),
+            k("http://t.test/cart/22?q=b")
+        );
+        assert_ne!(k("http://t.test/LEVEL_1"), k("http://t.test/LEVEL_2"));
+        assert_ne!(k("http://t.test/x?a=1"), k("http://t.test/x?b=1"));
+    }
 
     #[test]
     fn similar_pages_share_a_shape() {

@@ -95,7 +95,7 @@ impl<'a> Shared<'a> {
 
 pub struct Tab<'a> {
     browser: &'a Browser,
-    shared: &'a Shared<'a>,
+    pub shared: &'a Shared<'a>,
     id: String,
     events: mpsc::UnboundedReceiver<Event>,
     /// Requests made by pages since the last [`Tab::take_exchanges`].

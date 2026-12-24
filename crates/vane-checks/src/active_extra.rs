@@ -115,14 +115,21 @@ fn with_origin(base: &Request, origin: &str) -> Request {
 // unmodified page while the page for a FALSE condition must be materially
 // different — measured with the response-diff engine against a baseline built
 // from repeated fresh loads (so CSRF tokens, timestamps, and other dynamic
-// content never decide the outcome). A second, independent TRUE/FALSE pair
-// with different literals must reproduce the same split before reporting.
+// content never decide the outcome). Independent TRUE/FALSE pairs with
+// different literals must reproduce the same split before reporting.
+//
+// Some applications look the value up and then compare it again themselves, so
+// no condition gives the normal page back. There the page for TRUE is the
+// reference instead. As that proves less, one more pair is needed whose
+// payloads differ only in `<` and `>`: a word search cannot tell them apart.
 
 /// One boolean syntax family: builds (true, false) payloads from the original
 /// value and two distinct literals.
 struct BoolFamily {
     label: &'static str,
     build: fn(&str, &str, &str) -> (String, String),
+    /// The same with a condition on the order of the two literals.
+    order: fn(&str, &str, &str) -> (String, String),
 }
 
 const BOOL_FAMILIES: &[BoolFamily] = &[
@@ -134,6 +141,12 @@ const BOOL_FAMILIES: &[BoolFamily] = &[
                 format!("{o}' AND '{a}'='{b}"),
             )
         },
+        order: |o, a, b| {
+            (
+                format!("{o}' AND '{a}'<'{b}"),
+                format!("{o}' AND '{a}'>'{b}"),
+            )
+        },
     },
     BoolFamily {
         label: "double-quoted string",
@@ -143,12 +156,22 @@ const BOOL_FAMILIES: &[BoolFamily] = &[
                 format!("{o}\" AND \"{a}\"=\"{b}"),
             )
         },
+        order: |o, a, b| {
+            (
+                format!("{o}\" AND \"{a}\"<\"{b}"),
+                format!("{o}\" AND \"{a}\">\"{b}"),
+            )
+        },
     },
     BoolFamily {
         label: "numeric",
         build: |o, a, b| {
             let (x, y) = (literal_number(a), literal_number(b));
             (format!("{o} AND {x}={x}"), format!("{o} AND {x}={y}"))
+        },
+        order: |o, a, b| {
+            let (x, y) = ordered_numbers(a, b);
+            (format!("{o} AND {x}<{y}"), format!("{o} AND {x}>{y}"))
         },
     },
     BoolFamily {
@@ -159,12 +182,22 @@ const BOOL_FAMILIES: &[BoolFamily] = &[
                 format!("{o}' AND '{a}'='{b}'-- -"),
             )
         },
+        order: |o, a, b| {
+            (
+                format!("{o}' AND '{a}'<'{b}'-- -"),
+                format!("{o}' AND '{a}'>'{b}'-- -"),
+            )
+        },
     },
     BoolFamily {
         label: "parenthesised numeric",
         build: |o, a, b| {
             let (x, y) = (literal_number(a), literal_number(b));
             (format!("{o}) AND ({x}={x}"), format!("{o}) AND ({x}={y}"))
+        },
+        order: |o, a, b| {
+            let (x, y) = ordered_numbers(a, b);
+            (format!("{o}) AND ({x}<{y}"), format!("{o}) AND ({x}>{y}"))
         },
     },
 ];
@@ -177,9 +210,15 @@ fn literal_number(s: &str) -> u32 {
         + 1000
 }
 
-/// Two-letter literal pairs: the first pair builds the probe, the second the
-/// confirmation, so a coincidental page difference cannot reproduce.
-const LITERALS: [(&str, &str); 2] = [("vq", "vz"), ("kw", "kx")];
+fn ordered_numbers(a: &str, b: &str) -> (u32, u32) {
+    let (x, y) = (literal_number(a), literal_number(b));
+    (x.min(y), x.max(y))
+}
+
+/// Two-letter literal pairs: the first pair builds the probe, the others the
+/// confirmation. A page that shows an encrypted or hashed copy of the value
+/// differs at random, which one repetition does not rule out.
+const LITERALS: [(&str, &str); 4] = [("vq", "vz"), ("kw", "kx"), ("pd", "ph"), ("tj", "tn")];
 
 async fn fingerprint(
     http: &dyn vane_core::AuditHttp,
@@ -248,6 +287,9 @@ impl ActiveCheck for SqliBoolean {
                 let mut ok = true;
                 let mut quiet = None;
                 let mut baseline = baseline.clone();
+                // Set once the page for TRUE replaces the normal page as the
+                // reference: the request that loads it.
+                let mut own_page: Option<Request> = None;
                 for (round, (a, b)) in LITERALS.into_iter().enumerate() {
                     // The confirming round runs with all other scan traffic
                     // paused, against a baseline measured the same way: other
@@ -255,10 +297,11 @@ impl ActiveCheck for SqliBoolean {
                     // loads must not look like a query condition.
                     if round == 1 {
                         let http = quiet.insert(ctx.http.quiet().await);
+                        let reference = own_page.as_ref().unwrap_or(base);
                         let mut samples = Vec::new();
                         for _ in 0..2 {
-                            samples
-                                .extend(fingerprint(http.as_ref(), base).await.map(|(fp, _)| fp));
+                            let sample = fingerprint(http.as_ref(), reference).await;
+                            samples.extend(sample.map(|(fp, _)| fp));
                         }
                         match Baseline::from_samples(&samples) {
                             Some(fresh) if samples.len() == 2 => baseline = fresh,
@@ -280,8 +323,23 @@ impl ActiveCheck for SqliBoolean {
                         break;
                     };
                     if !baseline.equivalent(&t_fp, &ignore) {
-                        ok = false;
-                        break;
+                        // A refused or failing request says nothing.
+                        if round > 0 || t_fp.status >= 400 {
+                            ok = false;
+                            break;
+                        }
+                        let again = fingerprint(http, &f_req).await;
+                        let same = [t_fp.clone(), t_fp.clone()];
+                        match (Baseline::from_samples(&same), again) {
+                            (Some(own), Some((f, _))) if own.different(&f, &ignore) => {
+                                baseline = own;
+                                own_page = Some(t_req.clone());
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
                     }
                     let Some((f_fp, f_resp)) = fingerprint(http, &f_req).await else {
                         ok = false;
@@ -306,15 +364,39 @@ impl ActiveCheck for SqliBoolean {
                 if !ok || rounds.len() != LITERALS.len() {
                     continue;
                 }
+                if own_page.is_some() {
+                    let http = quiet.as_deref().unwrap_or(ctx.http);
+                    let (a, b) = LITERALS[0];
+                    let (t_payload, f_payload) = (family.order)(&orig, a, b);
+                    let mut ignore = baseline
+                        .ignore_with(&payload_tokens([t_payload.as_str(), f_payload.as_str()]));
+                    ignore.extend(encoding_residue());
+                    let load = |payload: &str| {
+                        let request = ip.build_request(base, &encode_splice(ip, payload));
+                        async move { fingerprint(http, &request).await }
+                    };
+                    let holds = load(&t_payload).await;
+                    let fails = load(&f_payload).await;
+                    if !holds.is_some_and(|(fp, _)| baseline.equivalent(&fp, &ignore))
+                        || !fails.is_some_and(|(fp, _)| baseline.different(&fp, &ignore))
+                    {
+                        continue;
+                    }
+                }
                 let (t_payload, f_payload, t_req, t_resp, f_req, f_resp) = rounds.remove(0);
                 let (t2, f2, ..) = &rounds[0];
                 let mut f = ctx.finding(
                     self.issue_def_id(),
                     format!(
-                        "Parameter '{}' behaves as a {} SQL boolean condition: the boolean-true payload '{}' returned a page equivalent to the baseline while the boolean-false payload '{}' returned a materially different page (status {}). An independent pair ('{}' / '{}') reproduced the split with no other scan traffic running; the baseline was measured over {} fresh loads with dynamic content excluded.",
+                        "Parameter '{}' behaves as a {} SQL boolean condition: the boolean-true payload '{}' returned {} while the boolean-false payload '{}' returned a materially different page (status {}). An independent pair ('{}' / '{}') reproduced the split with no other scan traffic running; the baseline was measured over {} fresh loads with dynamic content excluded.",
                         ip.name,
                         family.label,
                         t_payload,
+                        if own_page.is_some() {
+                            "a page of its own that every true condition returns"
+                        } else {
+                            "a page equivalent to the baseline"
+                        },
                         f_payload,
                         baseline.reference.status,
                         t2,
@@ -356,11 +438,24 @@ const TIME_TEMPLATES: &[TimeTemplate] = &[
     },
     TimeTemplate {
         dbms: "MySQL",
-        build: |o, d| format!("{o} AND SLEEP({d})"),
+        // `x AND SLEEP(2)` alone is valid PHP too; the comparison is not.
+        build: |o, d| format!("{o} AND SLEEP({d})=0"),
+    },
+    // Without a comment, so that it also works inside brackets and lists. The
+    // result is NULL, which selects no record, whatever the statement does.
+    TimeTemplate {
+        dbms: "MySQL",
+        build: |o, d| format!("{o}'-NULLIF((SELECT * FROM (SELECT SLEEP({d}))x),0)-'"),
     },
     TimeTemplate {
         dbms: "MySQL",
-        build: |o, d| format!("{o}' AND (SELECT 1 FROM (SELECT SLEEP({d}))x)-- -"),
+        build: |o, d| format!("{o}\"-NULLIF((SELECT * FROM (SELECT SLEEP({d}))x),0)-\""),
+    },
+    // In place of the value: the column to sort by, or a number where the
+    // application removes AND and OR.
+    TimeTemplate {
+        dbms: "MySQL",
+        build: |_, d| format!("NULLIF((SELECT * FROM (SELECT SLEEP({d}))x),0)"),
     },
     TimeTemplate {
         dbms: "PostgreSQL",
@@ -368,11 +463,15 @@ const TIME_TEMPLATES: &[TimeTemplate] = &[
     },
     TimeTemplate {
         dbms: "PostgreSQL",
-        build: |o, d| format!("{o}' AND 1=(SELECT 1 FROM pg_sleep({d}))-- -"),
+        build: |o, d| format!("{o}'||(SELECT NULL FROM pg_sleep({d}))||'"),
     },
     TimeTemplate {
         dbms: "PostgreSQL",
         build: |o, d| format!("{o} AND 1=(SELECT 1 FROM pg_sleep({d}))"),
+    },
+    TimeTemplate {
+        dbms: "PostgreSQL",
+        build: |_, d| format!("(SELECT NULL::int FROM pg_sleep({d}))"),
     },
     TimeTemplate {
         dbms: "Microsoft SQL Server",
@@ -384,7 +483,7 @@ const TIME_TEMPLATES: &[TimeTemplate] = &[
     },
     TimeTemplate {
         dbms: "Oracle",
-        build: |o, d| format!("{o}' AND 1=DBMS_PIPE.RECEIVE_MESSAGE('vn',{d})-- -"),
+        build: |o, d| format!("{o}'||DBMS_PIPE.RECEIVE_MESSAGE('vn',{d})||'"),
     },
 ];
 
@@ -1276,6 +1375,13 @@ mod tests {
         assert!(times.iter().any(|t| t.contains("SLEEP(2)")));
         assert!(times.iter().any(|t| t.contains("pg_sleep(2)")));
         assert!(times.iter().any(|t| t.contains("WAITFOR DELAY '0:0:2'")));
+        // An OR would make an UPDATE or DELETE touch every record.
+        assert!(times.iter().all(|t| !t.contains(" OR ")));
+        // Filters that remove these words must leave one payload usable.
+        assert!(times
+            .iter()
+            .map(|t| t.to_lowercase())
+            .any(|t| t.contains("sleep(2)") && !t.contains("or") && !t.contains("and")));
 
         assert!(looks_like_env("APP_ENV=prod\nDB_PASSWORD=hunter2\n"));
         assert!(!looks_like_env("<html>hello</html>"));

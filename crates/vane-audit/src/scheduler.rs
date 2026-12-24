@@ -32,10 +32,21 @@ use vane_core::task::CheckScope;
 use vane_core::{InsertionPoint, Phase, Request, Response};
 use vane_crawl::CrawledPage;
 
+/// How long a target may stay silent, and how many requests must have failed
+/// meanwhile, before the audit gives up on it.
+const SILENCE: Duration = Duration::from_secs(60);
+const SILENT_FAILURES: u32 = 10;
+/// During confirmations only one request is under way, so that few failures
+/// add up; after this long, a handful is enough.
+const LONG_SILENCE: Duration = Duration::from_secs(120);
+const LONG_SILENT_FAILURES: u32 = 3;
+
 /// Global consecutive-transport-failure circuit breaker.
 pub struct Breaker {
     consecutive: AtomicU32,
     threshold: u32,
+    /// When the current run of failures began.
+    silent_since: Mutex<Option<Instant>>,
 }
 
 impl Breaker {
@@ -43,23 +54,49 @@ impl Breaker {
         Self {
             consecutive: AtomicU32::new(0),
             threshold,
+            silent_since: Mutex::default(),
         }
     }
 
     pub fn tripped(&self) -> bool {
-        self.threshold > 0 && self.consecutive.load(Ordering::Relaxed) >= self.threshold
+        let failures = self.consecutive.load(Ordering::Relaxed);
+        self.threshold > 0 && (failures >= self.threshold || self.silent(failures))
     }
 
-    pub fn threshold(&self) -> u32 {
-        self.threshold
+    /// A dead server lets requests time out one by one, so counting alone
+    /// takes far too long to notice it.
+    fn silent(&self, failures: u32) -> bool {
+        (failures >= SILENT_FAILURES && self.silence() >= SILENCE)
+            || (failures >= LONG_SILENT_FAILURES && self.silence() >= LONG_SILENCE)
+    }
+
+    fn silence(&self) -> Duration {
+        let since = *self.silent_since.lock().unwrap();
+        since.map(|t| t.elapsed()).unwrap_or_default()
+    }
+
+    pub fn reason(&self) -> String {
+        let failures = self.consecutive.load(Ordering::Relaxed);
+        if failures >= self.threshold {
+            return format!("{failures} consecutive transport failures");
+        }
+        format!(
+            "no answer for {} seconds, {failures} requests failed",
+            self.silence().as_secs()
+        )
     }
 
     fn success(&self) {
         self.consecutive.store(0, Ordering::Relaxed);
+        *self.silent_since.lock().unwrap() = None;
     }
 
     fn failure(&self) {
         self.consecutive.fetch_add(1, Ordering::Relaxed);
+        self.silent_since
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
     }
 }
 
@@ -438,7 +475,8 @@ pub async fn drop_fixed_path_points(
     let mut points: Vec<(usize, usize, url::Url)> = Vec::new();
     for (index, item) in items.iter().enumerate().skip(1) {
         let base = &item.page.exchange.request;
-        for (k, ip) in item.ips.iter().enumerate().filter(|(_, ip)| is_path(ip)) {
+        let points_here = item.ips.iter().enumerate();
+        for (k, ip) in points_here.filter(|(_, ip)| is_path(ip) && !is_record_id(&ip.base_value)) {
             let probe = ip.build_request(base, NONSENSE[0].as_bytes());
             let target = probe.parsed().target.clone();
             let path = target.split('?').next().unwrap_or("/");
@@ -500,6 +538,14 @@ pub async fn drop_fixed_path_points(
     dropped
 }
 
+/// A path segment naming a record: a number or a UUID. Nonsense there leads to
+/// the "not found" page too, but because there is no such record.
+pub(crate) fn is_record_id(segment: &[u8]) -> bool {
+    let number = !segment.is_empty() && segment.iter().all(u8::is_ascii_digit);
+    let uuid = segment.len() == 36 && segment.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-');
+    number || uuid
+}
+
 const STATIC_EXTENSIONS: &[&str] = &[
     "css", "js", "mjs", "map", "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico", "bmp",
     "woff", "woff2", "ttf", "otf", "eot", "mp4", "webm", "mp3", "ogg", "wav", "pdf", "zip", "gz",
@@ -537,6 +583,24 @@ pub fn is_static_asset(page: &CrawledPage) -> bool {
     ext_static || ct_static
 }
 
+/// Parameters by which one script serves many pages.
+fn chooses_page(name: &str) -> bool {
+    [
+        "page",
+        "action",
+        "view",
+        "module",
+        "controller",
+        "route",
+        "op",
+        "do",
+        "cmd",
+        "section",
+    ]
+    .iter()
+    .any(|n| name.eq_ignore_ascii_case(n))
+}
+
 /// Endpoint + parameter-shape signature used to audit repeated shapes once.
 fn item_signature(page: &CrawledPage, ips: &[InsertionPoint]) -> String {
     let req = &page.exchange.request;
@@ -547,9 +611,23 @@ fn item_signature(page: &CrawledPage, ips: &[InsertionPoint]) -> String {
         .collect();
     names.sort();
     names.dedup();
+    // `index.php?page=a&id=` and `?page=b&id=` are different programs. With
+    // nothing but the page's name to test, one of them is enough.
+    let mut script = String::new();
+    if ips.iter().any(|ip| {
+        use vane_core::InsertionKind::{ParamBody, ParamJson, ParamUrl};
+        matches!(ip.kind, ParamUrl | ParamBody | ParamJson) && !chooses_page(&ip.name)
+    }) {
+        for (name, value) in url.query_pairs() {
+            let is_name = value.starts_with(|c: char| c.is_ascii_alphabetic());
+            if chooses_page(&name) && is_name {
+                script.push_str(&format!("{name}={value}&"));
+            }
+        }
+    }
     let ct = req.header("content-type").unwrap_or("");
     format!(
-        "{} {}://{}:{}{} [{}] {} {}",
+        "{} {}://{}:{}{}?{script} [{}] {} {}",
         req.parsed().method.to_ascii_uppercase(),
         url.scheme(),
         url.host_str().unwrap_or(""),
@@ -785,6 +863,68 @@ pub fn first_page_per_host(pages: &[CrawledPage]) -> Vec<usize> {
         .collect()
 }
 
+/// Whether `text` contains `word` on its own, not inside a longer word.
+fn has_word(text: &str, word: &str) -> bool {
+    let inside = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    text.match_indices(word).any(|(at, _)| {
+        !inside(text[..at].chars().next_back()) && !inside(text[at + word.len()..].chars().next())
+    })
+}
+
+/// Remove host checks for products the site shows no sign of. Returns how
+/// many checks were removed.
+pub async fn drop_irrelevant(
+    hosts: &mut Vec<Work>,
+    pages: &[CrawledPage],
+    checks: &[&dyn ActiveCheck],
+    http: &dyn AuditHttp,
+) -> usize {
+    let choosy = |work: &Work| matches!(work, Work::Host { check, .. } if !checks[*check].relevant(&|_| false));
+    let mut starts: Vec<usize> = hosts
+        .iter()
+        .filter(|w| choosy(w))
+        .filter_map(|w| match w {
+            Work::Host { page, .. } => Some(*page),
+            Work::Item(_) => None,
+        })
+        .collect();
+    starts.dedup();
+    let mut removed = HashSet::new();
+    for start in starts {
+        let root = &pages[start].exchange.request.url;
+        let lower = |r: &Response| String::from_utf8_lossy(r.raw()).to_ascii_lowercase();
+        let mut texts: Vec<String> = pages
+            .iter()
+            .filter(|p| p.exchange.request.url.origin() == root.origin())
+            .filter_map(|p| p.exchange.response.as_ref())
+            .map(lower)
+            .collect();
+        // The most common product may sit behind a front page that hides it.
+        if let Ok(login) = root.join("/wp-login.php") {
+            texts.extend(http.send(Request::get(login)).await.ok().map(|r| lower(&r)));
+        }
+        let known: Mutex<HashMap<String, bool>> = Mutex::default();
+        let mentions = |word: &str| {
+            *known
+                .lock()
+                .unwrap()
+                .entry(word.to_string())
+                .or_insert_with(|| texts.iter().any(|t| has_word(t, word)))
+        };
+        hosts.retain(|work| match work {
+            Work::Host { page, check } if *page == start => {
+                let keep = checks[*check].relevant(&mentions);
+                if !keep {
+                    removed.insert(*check);
+                }
+                keep
+            }
+            _ => true,
+        });
+    }
+    removed.len()
+}
+
 /// Checks that find the most serious problems with the fewest requests.
 const FIRST_CHECKS: &[&str] = &[
     "sqli.error",
@@ -794,6 +934,7 @@ const FIRST_CHECKS: &[&str] = &[
     "traversal.file",
     "xxe.inband",
     "redirect.open",
+    "graphql.introspection",
 ];
 
 /// Every check run the audit needs, breadth first: one check on all pages,
@@ -898,6 +1039,47 @@ mod tests {
     }
 
     #[test]
+    fn product_names_are_matched_as_whole_words() {
+        assert!(has_word("x-powered-by: asp.net", "asp"));
+        assert!(has_word("/wp-content/themes", "wp-content"));
+        assert!(!has_word("every aspect of it", "asp"));
+        assert!(!has_word("", "asp"));
+    }
+
+    #[test]
+    fn numbers_and_uuids_name_records() {
+        assert!(is_record_id(b"42"));
+        assert!(is_record_id(b"0b5e2f5c-1d2a-4c3b-9a77-0123456789ab"));
+        assert!(!is_record_id(b"v1"));
+        assert!(!is_record_id(b"users"));
+        assert!(!is_record_id(b""));
+    }
+
+    #[test]
+    fn a_front_controller_serves_different_pages() {
+        let cfg = InsertionPointConfig::default();
+        let signature = |url: &str| {
+            let page = page(url, "text/html");
+            let ips = vane_core::derive::derive_insertion_points(&page.exchange.request, &cfg);
+            item_signature(&page, &ips)
+        };
+        let base = "http://t.test/index.php";
+        assert_ne!(
+            signature(&format!("{base}?page=a&id=1")),
+            signature(&format!("{base}?page=b&id=1"))
+        );
+        assert_eq!(
+            signature(&format!("{base}?page=a")),
+            signature(&format!("{base}?page=b"))
+        );
+        assert_eq!(
+            signature(&format!("{base}?page=1&id=1")),
+            signature(&format!("{base}?page=2&id=1")),
+            "page numbers are not programs"
+        );
+    }
+
+    #[test]
     fn breaker_trips_and_resets() {
         let b = Breaker::new(3);
         b.failure();
@@ -909,6 +1091,24 @@ mod tests {
         b.failure();
         assert!(b.tripped());
         assert!(!Breaker::new(0).tripped());
+
+        let slow = Breaker::new(1000);
+        for _ in 0..SILENT_FAILURES {
+            slow.failure();
+        }
+        assert!(!slow.tripped(), "a short pause is no reason to stop");
+        *slow.silent_since.lock().unwrap() = Some(Instant::now() - SILENCE);
+        assert!(slow.tripped());
+        assert!(slow.reason().starts_with("no answer for 6"));
+        slow.success();
+        assert!(!slow.tripped());
+        for _ in 0..LONG_SILENT_FAILURES {
+            slow.failure();
+        }
+        *slow.silent_since.lock().unwrap() = Some(Instant::now() - SILENCE);
+        assert!(!slow.tripped());
+        *slow.silent_since.lock().unwrap() = Some(Instant::now() - LONG_SILENCE);
+        assert!(slow.tripped());
     }
 
     /// Counts sends and tracks how many overlap.

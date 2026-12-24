@@ -553,7 +553,9 @@ They are never sent to another host, including after a redirect.
 
 Many servers, including PHP with its default session storage, process one
 request per session at a time. With a single login, one slow page then blocks
-the whole scan. When `check_url` is set, Vane logs in up to 10 times and
-spreads the active audit over those sessions. If the application ends the
-first session when a second one begins, Vane notices through `check_url` and
-continues with one. Unauthenticated scans use separate cookie sessions too.
+the whole scan. Vane therefore logs in up to 10 times and spreads the active
+audit over those sessions. If the application ends the first session when a
+second one begins, Vane notices and continues with one. It notices through
+`check_url`, or, without one, through a crawled page that shows its content
+only with a login. When no page does, the scan stays on one session and says
+so. Unauthenticated scans use separate cookie sessions too.

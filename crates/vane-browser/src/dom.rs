@@ -19,13 +19,13 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use vane_core::config::BrowserConfig;
 use vane_core::http::HttpExchange;
-use vane_crawl::{CrawledPage, Scope};
+use vane_crawl::{looks_destructive, looks_like_logout, CrawledPage, Scope};
 use vane_http::{HttpStack, SendPolicy};
 
 use crate::cdp::Browser;
 use crate::messages;
 use crate::tab::{Shared, Tab};
-use crate::{html_pages, is_route, shape};
+use crate::{html_pages, is_route, script, shape};
 
 /// Parameters tested per page.
 const MAX_PARAMETERS: usize = 6;
@@ -75,6 +75,8 @@ enum Place {
     Stored(String, Option<String>),
     Referrer,
     WindowName,
+    /// Text box number, and its name.
+    Typed(usize, String),
 }
 
 impl Place {
@@ -102,13 +104,17 @@ impl Place {
                 "(referrer)".into(),
             ),
             Place::WindowName => ("the window name".into(), "(window name)".into()),
+            Place::Typed(_, name) => (format!("the text box '{name}'"), name.clone()),
         }
     }
 
     /// Whether the payload is part of a request, so that the server could
     /// have sent it back.
-    fn in_address(&self) -> bool {
-        matches!(self, Place::Fragment | Place::Query(_) | Place::Route(_))
+    fn is_sent(&self) -> bool {
+        matches!(
+            self,
+            Place::Fragment | Place::Query(_) | Place::Route(_) | Place::Typed(..)
+        )
     }
 }
 
@@ -232,7 +238,16 @@ pub async fn test_dom(
     let mut shapes = HashSet::new();
     let mut work: VecDeque<Job> = VecDeque::new();
     // Pages whose own scripts read the address come first in `known`.
-    for url in html_pages(known).into_iter().chain(visited.to_vec()) {
+    let mut candidates: Vec<url::Url> = html_pages(known);
+    candidates.extend(visited.iter().cloned());
+    // Then whatever has a value in it, such as `#/search?q=`.
+    candidates.sort_by_key(|url| {
+        let route = url
+            .fragment()
+            .is_some_and(|f| is_route(f) && f.contains('?'));
+        !(route || url.query().is_some())
+    });
+    for url in candidates {
         if shapes.len() == cfg.max_pages {
             break;
         }
@@ -313,7 +328,14 @@ async fn survey(tab: &mut Tab<'_>, url: &url::Url) -> Result<Vec<Place>> {
              return {...s, messages: m ? [...s.messages, String(m)] : s.messages}; })()",
         )
         .await?;
-    Ok(other_places(&state))
+    let mut places = other_places(&state);
+    // What a button does with the text is only known by pressing it.
+    if tab.shared.scope.submit_forms {
+        let boxes = tab.evaluate(&script("api.boxes()")).await?;
+        let names = boxes.as_array().into_iter().flatten().enumerate();
+        places.extend(names.filter_map(|(i, n)| Some(Place::Typed(i, n.as_str()?.into()))));
+    }
+    Ok(places)
 }
 
 /// Open the page with `payload` in `place`. Returns how to repeat it.
@@ -370,6 +392,11 @@ async fn deliver(
                 loaded,
             )
         }
+        Place::Typed(index, name) => {
+            let proof = format!("Type this into the text box '{name}' and confirm: {payload}");
+            let typed = type_into(tab, url, *index, payload).await;
+            (proof, typed)
+        }
         Place::WindowName => {
             let loaded = tab
                 .goto_with(url.as_str(), json!({ "name": payload }))
@@ -380,6 +407,22 @@ async fn deliver(
             (proof, loaded)
         }
     }
+}
+
+async fn type_into(tab: &mut Tab<'_>, url: &url::Url, index: usize, text: &str) -> Result<()> {
+    tab.goto(url.as_str()).await?;
+    let call = format!("api.type({index}, {})", Value::from(text));
+    let near = tab.act(&script(&call)).await?;
+    let careful = tab.shared.scope.avoids_destructive();
+    let button = near.as_array().into_iter().flatten().find(|b| {
+        let label = b[1].as_str().unwrap_or("");
+        !looks_like_logout(label) && !(careful && looks_destructive(label))
+    });
+    if let Some(button) = button {
+        tab.act(&script(&format!("api.click({})", button[0])))
+            .await?;
+    }
+    Ok(())
 }
 
 async fn test_place(
@@ -409,7 +452,7 @@ async fn test_place(
                     .as_ref()
                     .is_some_and(|r| r.body_contains(call.as_bytes()))
             });
-            if returned && place.in_address() {
+            if returned && place.is_sent() {
                 return Ok(None);
             }
             proven = Some((proof, exchanges.into_iter().next()));
@@ -421,7 +464,7 @@ async fn test_place(
                 place: words,
                 parameter,
                 proof,
-                needs_foothold: matches!(place, Place::Stored(..)),
+                needs_foothold: matches!(place, Place::Stored(..) | Place::Typed(..)),
                 exchange,
             }));
         }

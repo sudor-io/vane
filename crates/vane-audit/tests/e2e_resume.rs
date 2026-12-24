@@ -153,13 +153,10 @@ async fn resume_after_crawl_rehydrates_pages_and_finishes_the_scan() {
         },
     )
     .await;
-    let err = first
-        .err()
-        .expect("cancelled store-backed scan must return an error");
-    assert!(
-        err.to_string().contains("left unfinished"),
-        "unexpected error: {err}"
-    );
+    let first = first.expect("a stopped scan still reports what it found");
+    assert!(first.recorded.is_none(), "the run must stay open");
+    let reason = first.scan.incomplete.expect("the scan was stopped");
+    assert!(reason.contains("left unfinished"), "{reason}");
 
     let unfinished = store
         .unfinished_run(&fx.base)
@@ -187,9 +184,10 @@ async fn resume_after_crawl_rehydrates_pages_and_finishes_the_scan() {
     .unwrap();
 
     assert!(outcome.resumed, "must report the run was resumed");
-    assert_eq!(outcome.recorded.run.id, unfinished.id);
-    assert!(outcome.recorded.run.finished_at.is_some());
-    assert_eq!(outcome.recorded.delta.previous_run, None);
+    let recorded = outcome.recorded.as_ref().expect("the run must be recorded");
+    assert_eq!(recorded.run.id, unfinished.id);
+    assert!(recorded.run.finished_at.is_some());
+    assert_eq!(recorded.delta.previous_run, None);
     assert!(
         has_xss(&outcome.scan.findings),
         "active stage after resume must find the planted XSS: {:?}",
@@ -239,13 +237,10 @@ async fn resume_after_passive_reloads_findings_and_skips_passive() {
         },
     )
     .await;
-    let err = first
-        .err()
-        .expect("cancelled store-backed scan must return an error");
-    assert!(
-        err.to_string().contains("left unfinished"),
-        "unexpected error: {err}"
-    );
+    let first = first.expect("a stopped scan still reports what it found");
+    assert!(first.recorded.is_none(), "the run must stay open");
+    let reason = first.scan.incomplete.expect("the scan was stopped");
+    assert!(reason.contains("left unfinished"), "{reason}");
 
     let unfinished = store
         .unfinished_run(&fx.base)
@@ -275,8 +270,9 @@ async fn resume_after_passive_reloads_findings_and_skips_passive() {
     .unwrap();
 
     assert!(outcome.resumed);
-    assert_eq!(outcome.recorded.run.id, unfinished.id);
-    assert!(outcome.recorded.run.finished_at.is_some());
+    let recorded = outcome.recorded.as_ref().expect("the run must be recorded");
+    assert_eq!(recorded.run.id, unfinished.id);
+    assert!(recorded.run.finished_at.is_some());
     let log = progress.lock().unwrap().join("\n");
     assert!(
         log.contains("completed passive stage") && log.contains("passive skipped"),
@@ -318,7 +314,10 @@ async fn resume_goes_on_in_the_middle_of_the_active_audit() {
         |_| {},
     )
     .await;
-    assert!(first.is_err(), "the scan must be stopped before its end");
+    assert!(
+        first.unwrap().recorded.is_none(),
+        "the scan must be stopped before its end"
+    );
     let unfinished = store.unfinished_run(&fx.base).unwrap().unwrap();
     let done = store.progress(unfinished.id).unwrap().len();
     assert!(done > 0, "finished checks must be remembered");
@@ -343,8 +342,7 @@ async fn resume_goes_on_in_the_middle_of_the_active_audit() {
         "{log}"
     );
     assert!(has_xss(&outcome.scan.findings));
-    assert!(xss_stored(
-        &store.run_findings(outcome.recorded.run.id).unwrap()
-    ));
-    assert!(store.progress(outcome.recorded.run.id).unwrap().is_empty());
+    let recorded = outcome.recorded.as_ref().expect("the run must be recorded");
+    assert!(xss_stored(&store.run_findings(recorded.run.id).unwrap()));
+    assert!(store.progress(recorded.run.id).unwrap().is_empty());
 }

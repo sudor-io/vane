@@ -766,6 +766,9 @@ const PHP_CODE_INJECTION: CodeInjection = CodeInjection {
         "<?php echo shell_exec('curl {url}'); ?>",
         "<?php $vane=file_get_contents('{url}'); ?>",
         "system('curl {url}')",
+        "system('curl {url}');",
+        // Works on servers without curl, and in no other language.
+        "file_get_contents('{url}');",
     ],
 };
 
@@ -787,7 +790,8 @@ const PERL_CODE_INJECTION: CodeInjection = CodeInjection {
     templates: &[
         "open(my $vane, '-|', 'curl {url}');",
         "qx{{url}}",
-        "system('curl {url}');",
+        // `system('...');` would be valid PHP as well.
+        "system(qw(curl {url}));",
     ],
 };
 

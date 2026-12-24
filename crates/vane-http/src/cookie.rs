@@ -59,6 +59,11 @@ impl CookieJar {
         }
     }
 
+    /// Forget what the server set; configured cookies stay.
+    pub fn clear(&mut self) {
+        self.cookies.clear();
+    }
+
     /// Build the `Cookie` header value for `url`, merging any cookie header the
     /// caller already set. Jar cookies win on name collision (the session is
     /// authoritative over caller-supplied defaults).
@@ -179,11 +184,6 @@ impl CookieJar {
             Some(existing) => *existing = fresh,
             None => self.cookies.push(fresh),
         }
-    }
-
-    pub fn clear(&mut self) {
-        self.cookies.clear();
-        self.globals.clear();
     }
 
     pub fn is_empty(&self) -> bool {

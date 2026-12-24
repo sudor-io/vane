@@ -6,8 +6,61 @@ All notable changes to Vane are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Running a whole template library sends about an eighth of the requests on
+  sites without WordPress. Templates for WordPress, and templates that try more
+  than 300 names, run only on sites that show the product. Lists of more than
+  5000 names are left out. `--all-templates` runs everything.
+- Browser mode follows menus built by scripts, also menus inside menus and
+  elements that are neither button nor link. It chooses a file in upload fields
+  and goes on for as long as pressing leads to new kinds of requests.
+
+### Added
+
+- `--form-value NAME=VALUE` and `scope.form_values`: values for form fields,
+  such as a test account, without which a form only answers "unknown".
+- Browser mode types into text boxes that only a script reads.
+- Uploads: a parameter that names the stored file or its folder, and `../` in
+  the file name, are tested.
+
 ### Fixed
 
+- Time-based SQL injection is found inside brackets, in double quotes, in a
+  sort order, and where the application removes AND and OR.
+- Error-based SQL injection is found where quotes are escaped but the database
+  reads a character set such as GBK.
+- Stored XSS in a form that overwrites its own values is looked for right after
+  it was submitted.
+- GraphQL introspection is tested among the first checks.
+- Pages reached through a redirect are tested at their final address. Before,
+  every test of such a page only reached the redirect.
+- A form that is one list, such as a menu, is opened with each of its entries.
+- Password fields of the logged-in user's own forms are filled with the current
+  password, so that a settings form does not lock the scan out.
+- A hung request no longer costs the login: the old session stays in use until
+  the new one works, configured cookies are kept, and the new login does not
+  wait behind the requests that hang.
+- Several sessions are used without `session.check_url` when a crawled page
+  shows whether the login is alive.
+- Boolean SQL injection is found where no condition returns the normal page, and
+  a database error shown only as a sentence on a normal page is found by
+  counting quotes. Errors of H2, HSQLDB, and Derby are recognized directly.
+- Counting quotes no longer takes a command line for a SQL statement, and PHP
+  code injection is not called SQL injection when it runs `SLEEP`. It is also
+  found on servers without curl.
+- The same value reached in several ways is reported once.
+- TE.CL request smuggling is not reported for servers that hold back their
+  answer to any pipelined request.
+- Stored XSS is no longer attributed to a payload whose number begins with the
+  number of the one that was stored.
+- Template conditions that refer to an answer that never came do not match.
+- Access control: a page the second account reaches through its own forms is not
+  reported, and pages that merely had no link are rated medium.
+- Uploads are also tried with other spellings of the script extension.
+- WebSockets whose messages the user types are tested.
+- The scan stops when the target has not answered for one to two minutes, and a
+  stopped scan that is stored still writes its report.
 - Requests sent as the second account no longer carry credentials that a script
   of the first account had added to them.
 - SQL, NoSQL, and boolean injection findings must reproduce while all other

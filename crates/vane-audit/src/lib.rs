@@ -60,7 +60,8 @@ pub struct ScanOutput {
 /// its delta, and whether an unfinished run was resumed.
 pub struct ResumableScanOutput {
     pub scan: ScanOutput,
-    pub recorded: RecordedScan,
+    /// `None` when the scan was stopped: the run stays open for a resume.
+    pub recorded: Option<RecordedScan>,
     pub resumed: bool,
 }
 
@@ -125,7 +126,7 @@ pub async fn run_scan_with_checks(
 /// newest run is unfinished, the run continues from its phase checkpoints:
 /// completed crawl pages are rehydrated (no re-crawl) and completed passive
 /// findings are reloaded (no re-passive). A cancelled store-backed scan leaves
-/// the run unfinished and returns an error naming the resumable run id.
+/// the run unfinished and returns what was found so far, marked incomplete.
 pub async fn run_resumable_scan(
     target: url::Url,
     config: ScanConfig,
@@ -167,12 +168,9 @@ pub async fn run_resumable_scan_with_checks(
         extra_active,
     )
     .await?;
-    let recorded = inner
-        .recorded
-        .ok_or_else(|| anyhow::anyhow!("store-backed scan did not record a run"))?;
     Ok(ResumableScanOutput {
         scan: inner.scan,
-        recorded,
+        recorded: inner.recorded,
         resumed: inner.resumed,
     })
 }
@@ -404,7 +402,7 @@ async fn run_scan_inner(
                 findings.extend(raised);
             }
         }
-        findings = group_pages(consolidate(findings));
+        findings = group_pages(merge_repeated_points(consolidate(findings)));
         if let (Some((store, _)), Some(id)) = (persistence, run_id) {
             if !cancel.is_cancelled() {
                 store.save_findings(id, &findings)?;
@@ -430,7 +428,16 @@ async fn run_scan_inner(
         ));
         // Second-order probes register here; the revisit pass below consumes
         // them. Only populate when the S2 (second-order) phase is selected.
-        let stored = StoredRegistry::new();
+        let stored = StoredRegistry::with_pages(
+            result
+                .sitemap
+                .pages
+                .iter()
+                .filter(|p| p.exchange.request.parsed().method == "GET")
+                .filter(|p| !scheduler::is_static_asset(p))
+                .map(|p| p.exchange.request.url.clone())
+                .collect(),
+        );
         let stored_ref = if phases.contains(&Phase::S2) {
             Some(&stored)
         } else {
@@ -646,6 +653,18 @@ async fn run_scan_inner(
                     }
                     scheduler::Work::Item(_) => false,
                 });
+        let left_out = scheduler::drop_irrelevant(
+            &mut hosts,
+            &result.sitemap.pages,
+            &active_selected,
+            &audit_http,
+        )
+        .await;
+        if left_out > 0 {
+            on_progress(format!(
+                "active audit: {left_out} template(s) left out: made for products this site does not show, or guessing thousands of names (--all-templates runs them)"
+            ));
+        }
         // What an interrupted run has already finished.
         let requests: Vec<String> = items
             .iter()
@@ -684,14 +703,23 @@ async fn run_scan_inner(
             concurrency
         ));
 
-        let sessions = stack.open_sessions(&target).await;
+        // Any page may show whether the login is still alive.
+        let readable: Vec<url::Url> = result
+            .sitemap
+            .pages
+            .iter()
+            .filter(|p| p.exchange.request.parsed().method == "GET")
+            .filter(|p| !scheduler::is_static_asset(p))
+            .map(|p| p.exchange.request.url.clone())
+            .collect();
+        let sessions = stack.open_sessions(&target, &readable).await;
         if sessions > 1 {
             on_progress(format!(
                 "session: auditing with {sessions} parallel sessions"
             ));
         } else if config.session.enabled && config.session.check_url.is_none() {
             on_progress(
-                "session: auditing with one session; set session.check_url to allow parallel sessions, which is much faster on servers that handle one request per session"
+                "session: auditing with one session, because no page shows whether the login is alive; set session.check_url to allow parallel sessions, which is much faster on servers that handle one request per session"
                     .into(),
             );
         }
@@ -855,13 +883,10 @@ async fn run_scan_inner(
         drop(finished);
         save(&mut unsaved)?;
         if breaker.tripped() {
-            incomplete = Some(format!(
-                "active audit stopped after {} consecutive transport failures",
-                breaker.threshold()
-            ));
+            incomplete = Some(format!("active audit stopped: {}", breaker.reason()));
             on_progress(format!(
-                "active audit stopped early: {} consecutive transport failures (target unresponsive, blocking, or rate limiting)",
-                breaker.threshold()
+                "active audit stopped early: {} (target unresponsive, blocking, or rate limiting)",
+                breaker.reason()
             ));
         }
         // Deterministic order regardless of completion order.
@@ -920,12 +945,12 @@ async fn run_scan_inner(
                 Some(meta) => format!("run #{id} left unfinished for {}", meta.target),
                 None => format!("run #{id} left unfinished"),
             };
-            return Err(anyhow::anyhow!(
-                "scan cancelled: {state}; re-run with --resume to continue"
+            incomplete = Some(format!(
+                "scan cancelled: {state}; findings are partial; re-run with --resume to continue"
             ));
         }
     }
-    if let (Some((store, _)), Some(id)) = (persistence, run_id) {
+    if let (Some((store, _)), Some(id), false) = (persistence, run_id, cancel.is_cancelled()) {
         store.mark_phase_done(id, "active")?;
     }
 
@@ -942,16 +967,16 @@ async fn run_scan_inner(
         })
         .collect();
 
-    let findings = group_pages(consolidate(findings));
+    let findings = group_pages(merge_repeated_points(consolidate(findings)));
     on_progress(format!("{} findings after consolidation", findings.len()));
 
     let page_count = result.sitemap.pages.len();
     let recorded = match persistence {
-        Some((store, _)) => {
+        Some((store, _)) if !cancel.is_cancelled() => {
             let id = run_id.expect("run id in store mode");
             Some(store.complete_run(id, page_count, &findings)?)
         }
-        None => None,
+        _ => None,
     };
 
     let scan = ScanOutput {
@@ -1213,6 +1238,65 @@ pub fn consolidate(mut findings: Vec<Finding>) -> Vec<Finding> {
     out
 }
 
+/// Keep one finding when the same input was tested in several ways: moved to
+/// another place in the request (`id@param_cookie`), through the GraphQL
+/// variable that fills it (`variables.id`), or as part of the whole body.
+pub fn merge_repeated_points(findings: Vec<Finding>) -> Vec<Finding> {
+    fn plain(parameter: &str) -> &str {
+        let name = parameter
+            .rsplit_once('@')
+            .filter(|(_, place)| place.starts_with("param_") || *place == "header")
+            .map_or(parameter, |(name, _)| name);
+        let name = name.strip_prefix("(body).").unwrap_or(name);
+        name.strip_prefix("variables.").unwrap_or(name)
+    }
+    let key = |f: &Finding, name: &str| (f.issue_def_id, f.url.to_string(), name.to_string());
+    let mut best: HashMap<_, (usize, bool)> = HashMap::new();
+    let mut other_inputs = std::collections::HashSet::new();
+    for (index, f) in findings.iter().enumerate() {
+        let Some(parameter) = f.parameter.as_deref() else {
+            continue;
+        };
+        if parameter != "(body)" {
+            other_inputs.insert((f.issue_def_id, f.url.to_string()));
+        }
+        let is_plain = plain(parameter) == parameter;
+        let kept = best
+            .entry(key(f, plain(parameter)))
+            .or_insert((index, is_plain));
+        if is_plain && !kept.1 {
+            *kept = (index, true);
+        }
+    }
+    let mut confidence: HashMap<usize, vane_core::issue::Confidence> = HashMap::new();
+    let mut keep = Vec::with_capacity(findings.len());
+    for (index, f) in findings.iter().enumerate() {
+        let Some(parameter) = f.parameter.as_deref() else {
+            keep.push(true);
+            continue;
+        };
+        let kept = best[&key(f, plain(parameter))].0;
+        let whole =
+            parameter == "(body)" && other_inputs.contains(&(f.issue_def_id, f.url.to_string()));
+        // Distinct reports about the very same input are left to `consolidate`.
+        let same = findings[kept].parameter == f.parameter;
+        keep.push(!whole && (kept == index || same));
+        let c = confidence.entry(kept).or_insert(f.confidence);
+        *c = (*c).max(f.confidence);
+    }
+    findings
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| keep[*index])
+        .map(|(index, mut f)| {
+            if let Some(c) = confidence.get(&index) {
+                f.confidence = f.confidence.max(*c);
+            }
+            f
+        })
+        .collect()
+}
+
 /// Report one problem that shows on many pages once, listing the pages.
 ///
 /// Two findings are the same problem when nothing but the page differs: the
@@ -1319,6 +1403,30 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].confidence, Confidence::Certain);
         assert_eq!(out[0].evidence.len(), 2);
+    }
+
+    #[test]
+    fn one_input_tested_in_several_ways_is_one_finding() {
+        let at = |url: &str, parameter: &str, confidence| Finding {
+            parameter: Some(parameter.into()),
+            ..finding_with(url, confidence)
+        };
+        let u = "http://t.test/a";
+        let out = merge_repeated_points(vec![
+            at(u, "id@param_url", Confidence::Certain),
+            at(u, "id", Confidence::Firm),
+            at(u, "variables.id", Confidence::Firm),
+            at(u, "(body)", Confidence::Firm),
+            at(u, "name@param_cookie", Confidence::Firm),
+            at("http://t.test/b", "(body)", Confidence::Firm),
+            finding_with(u, Confidence::Firm),
+        ]);
+        let names: Vec<_> = out.iter().map(|f| f.parameter.as_deref()).collect();
+        assert_eq!(
+            names,
+            [Some("id"), Some("name@param_cookie"), Some("(body)"), None]
+        );
+        assert_eq!(out[0].confidence, Confidence::Certain);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! [`SendPolicy`], so redirects, throttling, per-host concurrency, timeouts,
 //! and traffic logging are enforced centrally and cannot be bypassed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -165,6 +165,15 @@ type ProxyClient = Client<HttpsConnector<ProxyConnector>, Full<Bytes>>;
 
 /// Parallel sessions opened for the active audit at most.
 const MAX_SESSIONS: usize = 10;
+
+/// Pages tried when looking for one that proves a login is alive, and how
+/// many words only the logged-in user must see on it.
+const PROOF_CANDIDATES: usize = 12;
+const PROOF_WORDS: usize = 3;
+
+/// Extra slot in which a replacement for a hung session logs in, while the
+/// other requests of the old session go on.
+const SPARE_SLOT: usize = MAX_SESSIONS;
 
 tokio::task_local! {
     static SESSION_SLOT: usize;
@@ -400,7 +409,7 @@ impl HttpStack {
             gates: Mutex::new(HashMap::new()),
             per_host_concurrency: per_host_concurrency.max(1),
             log: Arc::new(Mutex::new(TrafficLog::default())),
-            slots: (0..MAX_SESSIONS).map(|_| SessionSlot::default()).collect(),
+            slots: (0..=SPARE_SLOT).map(|_| SessionSlot::default()).collect(),
             open_slots: AtomicUsize::new(1),
             session: None,
             session_info: Mutex::new(None),
@@ -482,17 +491,28 @@ impl HttpStack {
     /// re-authentication, and traffic logging are the stack's responsibility,
     /// never the caller's.
     pub async fn send(&self, request: Request, policy: &SendPolicy) -> Result<Response, SendError> {
+        Ok(self.send_to(request, policy).await?.0)
+    }
+
+    /// [`Self::send`], also returning the address the response came from,
+    /// which differs from the request's when redirects were followed.
+    pub async fn send_to(
+        &self,
+        request: Request,
+        policy: &SendPolicy,
+    ) -> Result<(Response, url::Url), SendError> {
         let mut reauthed = false;
         loop {
             let epoch = self.slot().login_epoch.load(Ordering::Relaxed);
             let started = Instant::now();
-            let (response, redirected_to_login) = match self.walk(request.clone(), policy).await {
-                Err(e @ SendError::Timeout(_)) => {
-                    self.leave_session(started, epoch).await;
-                    return Err(e);
-                }
-                other => other?,
-            };
+            let (response, redirected_to_login, address) =
+                match self.walk_to(request.clone(), policy).await {
+                    Err(e @ SendError::Timeout(_)) => {
+                        self.leave_session(started, epoch).await;
+                        return Err(e);
+                    }
+                    other => other?,
+                };
             if !reauthed
                 && self.session.is_some()
                 && self.looks_logged_out(&response, redirected_to_login).await
@@ -501,7 +521,7 @@ impl HttpStack {
                 reauthed = true;
                 continue;
             }
-            return Ok(response);
+            return Ok((response, address));
         }
     }
 
@@ -523,13 +543,41 @@ impl HttpStack {
                 return;
             }
             *left = Some(Instant::now());
-            *slot.cookies.lock().unwrap() = CookieJar::default();
         }
         if self.session.is_none() {
+            slot.cookies.lock().unwrap().clear();
             slot.login_epoch.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.try_reauth(epoch).await;
+            return;
         }
+        let _guard = self.login_lock.lock().await;
+        if slot.login_epoch.load(Ordering::Relaxed) != epoch || !self.may_reauth() {
+            return;
+        }
+        // The old session stays in use until the new one works: requests sent
+        // without any would only see the login page.
+        let spare = &self.slots[SPARE_SLOT];
+        spare.cookies.lock().unwrap().clear();
+        let new = in_session(SPARE_SLOT, Box::pin(self.login())).await;
+        if matches!(new, Ok(info) if info.authenticated) {
+            let cookies = std::mem::take(&mut *spare.cookies.lock().unwrap());
+            *slot.cookies.lock().unwrap() = cookies;
+            slot.login_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Login storm guard: a target that keeps answering "logged out" (broken
+    /// session handling, lockout) is not logged in to again on every request.
+    fn may_reauth(&self) -> bool {
+        let Some(runtime) = &self.session else {
+            return false;
+        };
+        let min_gap = Duration::from_secs(runtime.cfg.reauth_min_interval_secs);
+        let mut last = self.slot().last_reauth.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < min_gap) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
     }
 
     /// Session-expiry detection. `401`, a redirect to the login URL, or the
@@ -559,28 +607,36 @@ impl HttpStack {
     fn slot(&self) -> &SessionSlot {
         let open = self.open_slots.load(Ordering::Relaxed);
         let slot = SESSION_SLOT.try_with(|s| *s).unwrap_or(0);
-        &self.slots[if slot < open { slot } else { 0 }]
+        let usable = slot < open || slot == SPARE_SLOT;
+        &self.slots[if usable { slot } else { 0 }]
     }
 
     /// Open parallel sessions on `target` for the active audit and return how
     /// many are usable with [`in_session`].
     ///
     /// Authenticated scans log in once per session. Some applications allow
-    /// one session per user and end the first when a second begins, so this
-    /// needs `session.check_url` to prove that the first one survived;
-    /// without it, or with a token session (which has no session state on the
+    /// one session per user and end the first when a second begins, so it has
+    /// to be shown that the first one survived: with `session.check_url`, or
+    /// with one of `pages` that looks different without the login. Without
+    /// either, or with a token session (which has no session state on the
     /// server to wait for), the scan stays on one.
-    pub async fn open_sessions(&self, target: &url::Url) -> usize {
+    pub async fn open_sessions(&self, target: &url::Url, pages: &[url::Url]) -> usize {
         let wanted = MAX_SESSIONS.min(self.per_host_concurrency);
+        let mut proof = None;
         if let Some(runtime) = &self.session {
             let logged_in = self.session_info().is_some_and(|info| info.authenticated);
             if !logged_in
-                || runtime.cfg.check_url.is_none()
                 || runtime.cfg.token_json_path.is_some()
                 // Each login would wait for a new code.
                 || runtime.wants_code()
             {
                 return 1;
+            }
+            if runtime.cfg.check_url.is_none() {
+                proof = self.page_of_the_account(pages).await;
+                if proof.is_none() {
+                    return 1;
+                }
             }
         }
         for slot in 1..wanted {
@@ -604,8 +660,14 @@ impl HttpStack {
             })
             .await;
             let first_alive = slot > 1
-                || self.session.is_none()
-                || self.session_still_valid().await == Some(true);
+                || match &proof {
+                    Some((page, own)) => {
+                        self.words_of(page).await.is_some_and(|w| own.is_subset(&w))
+                    }
+                    None => {
+                        self.session.is_none() || self.session_still_valid().await == Some(true)
+                    }
+                };
             if !opened || !first_alive {
                 self.open_slots.store(slot, Ordering::Relaxed);
                 if !first_alive {
@@ -615,6 +677,48 @@ impl HttpStack {
             }
         }
         wanted.max(1)
+    }
+
+    /// One of `pages` that shows the logged-in user something nobody else
+    /// sees, and the words it takes to recognise it.
+    async fn page_of_the_account(&self, pages: &[url::Url]) -> Option<(url::Url, HashSet<String>)> {
+        for page in pages.iter().take(PROOF_CANDIDATES) {
+            let (Some(mut own), Some(again)) =
+                (self.words_of(page).await, self.words_of(page).await)
+            else {
+                continue;
+            };
+            self.slots[SPARE_SLOT].cookies.lock().unwrap().clear();
+            // Refused without a login: everything on the page is the user's.
+            let public = in_session(SPARE_SLOT, self.words_of(page))
+                .await
+                .unwrap_or_default();
+            own.retain(|w| again.contains(w) && !public.contains(w));
+            if own.len() >= PROOF_WORDS {
+                return Some((page.clone(), own));
+            }
+        }
+        None
+    }
+
+    /// Words of the page at `url`, or `None` if it is refused or fails.
+    async fn words_of(&self, url: &url::Url) -> Option<HashSet<String>> {
+        let policy = SendPolicy {
+            redirect: RedirectPolicy::Follow,
+            timeout: Duration::from_secs(20),
+            max_redirects: 8,
+            follow_off_site: false,
+            label: "session-check".into(),
+        };
+        let (response, _) = self.walk(Request::get(url.clone()), &policy).await.ok()?;
+        if response.status() >= 400 {
+            return None;
+        }
+        let text = String::from_utf8_lossy(response.body()).into_owned();
+        let words = text.split(|c: char| !c.is_alphanumeric());
+        // Longer ones with digits are tokens that change with the session.
+        let stable = |w: &&str| w.len() > 1 && !(w.len() > 5 && w.contains(char::is_numeric));
+        Some(words.filter(stable).map(str::to_lowercase).collect())
     }
 
     /// Probe the configured `check_url`. `None` when no check URL is set.
@@ -688,6 +792,11 @@ impl HttpStack {
             }
         }
         unreachable!("loop returns via depth check")
+    }
+
+    /// Password of the account the stack logs in with.
+    pub fn account_password(&self) -> Option<&str> {
+        self.session.as_ref()?.cfg.password.as_deref()
     }
 
     /// True when the stack was configured with a login.
@@ -904,18 +1013,8 @@ impl HttpStack {
         if self.slot().login_epoch.load(Ordering::Relaxed) != epoch_before {
             return true;
         }
-        // Login storm guard: a target that keeps answering "logged out"
-        // (broken session handling, lockout) is not re-logged-in on every
-        // request.
-        let min_gap = Duration::from_secs(runtime.cfg.reauth_min_interval_secs);
-        {
-            let mut last = self.slot().last_reauth.lock().unwrap();
-            if let Some(t) = *last {
-                if t.elapsed() < min_gap {
-                    return false;
-                }
-            }
-            *last = Some(Instant::now());
+        if !self.may_reauth() {
+            return false;
         }
         matches!(self.login().await, Ok(info) if info.authenticated)
     }
@@ -998,7 +1097,14 @@ impl HttpStack {
 
         // Host slot, then rate slot; the permit is held until the response
         // body has been read.
-        let permit = self.gate(&request.url).acquire().await;
+        // A login that replaces a hung session goes first: the requests waiting
+        // here still belong to that session and would each hang as well.
+        let first_in_line = SESSION_SLOT.try_with(|s| *s) == Ok(SPARE_SLOT);
+        let gate = match first_in_line {
+            true => gate::HostGate::new(1),
+            false => self.gate(&request.url),
+        };
+        let permit = gate.acquire().await;
         self.rate_wait().await;
 
         let started = Instant::now();
@@ -2682,6 +2788,91 @@ mod tests {
         assert_eq!(response.status(), 200, "retry after re-login must succeed");
         assert_eq!(state.logins(), 2, "exactly one re-login");
         assert!(stack.session_info().is_some_and(|info| info.authenticated));
+    }
+
+    #[tokio::test]
+    async fn the_old_session_is_used_until_the_new_one_works() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let logins = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicUsize::new(0));
+        let locked = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let (count, no) = (logins.clone(), refused.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (count, no, locked) = (count.clone(), no.clone(), locked.clone());
+                tokio::spawn(async move {
+                    let (head, _) = read_http(&mut stream).await;
+                    let cookie = header_value(&head, "cookie").unwrap_or_default();
+                    let known = cookie.contains("sid=s") && cookie.contains("level=low");
+                    // Like PHP: a request that never ends holds up the others.
+                    let id = cookie.split("sid=").nth(1).unwrap_or("").to_string();
+                    if locked.lock().unwrap().contains(&id) && !head.contains("/page") {
+                        return std::future::pending::<()>().await;
+                    }
+                    let mut set = String::new();
+                    let status = if head.starts_with("GET /hang") {
+                        locked.lock().unwrap().insert(id);
+                        return std::future::pending::<()>().await;
+                    } else if head.starts_with("POST /login") {
+                        let n = count.fetch_add(1, Ordering::SeqCst);
+                        if n > 0 {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                        set = format!("Set-Cookie: sid=s{n}\r\n");
+                        "200 OK"
+                    } else if head.starts_with("GET /login") || known {
+                        "200 OK"
+                    } else {
+                        no.fetch_add(1, Ordering::SeqCst);
+                        "403 Forbidden"
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\n{set}Content-Length: 7\r\nConnection: close\r\n\r\nWelcome"
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let mut cfg = session_cfg(&base);
+        cfg.session.cookies.insert("level".into(), "low".into());
+        let stack = HttpStack::new(&cfg).unwrap();
+        assert!(stack.login().await.unwrap().authenticated);
+        let mut policy = SendPolicy::from_config(&cfg);
+        policy.timeout = Duration::from_millis(200);
+        let get = |path: &str| Request::get(format!("{base}{path}").parse().unwrap());
+        let others = async {
+            for _ in 0..30 {
+                let page = stack.send(get("/page"), &policy).await.unwrap();
+                assert_eq!(page.status(), 200);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let (hung, ()) = tokio::join!(stack.send(get("/hang"), &policy), others);
+        assert!(matches!(hung, Err(SendError::Timeout(_))));
+        assert_eq!(logins.load(Ordering::SeqCst), 2, "a new session was made");
+        assert_eq!(refused.load(Ordering::SeqCst), 0);
+
+        // With many requests waiting in the hung session, the login that
+        // helps them all does not wait behind them.
+        cfg.session.reauth_min_interval_secs = 0;
+        cfg.execution.per_host_concurrency = 2;
+        let stack = Arc::new(HttpStack::new(&cfg).unwrap());
+        assert!(stack.login().await.unwrap().authenticated);
+        let started = Instant::now();
+        let mut waiting = tokio::task::JoinSet::new();
+        for path in std::iter::once("/hang").chain([("/other"); 30]) {
+            let (stack, policy, request) = (stack.clone(), policy.clone(), get(path));
+            waiting.spawn(async move { stack.send(request, &policy).await.is_ok() });
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        waiting.join_all().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -4734,7 +4925,7 @@ mod hardening_tests {
                     let last = newest.load(Ordering::SeqCst);
                     let valid = sid > 0 && if exclusive { sid == last } else { sid <= last };
                     let text = if valid {
-                        format!("Welcome {sid}")
+                        format!("Welcome {sid}, your balance is low")
                     } else {
                         "Sign in".into()
                     };
@@ -4768,7 +4959,7 @@ mod hardening_tests {
             let stack = HttpStack::new(&cfg).unwrap();
             assert!(stack.login().await.unwrap().authenticated);
             let target: url::Url = origin.parse().unwrap();
-            assert_eq!(stack.open_sessions(&target).await, expected);
+            assert_eq!(stack.open_sessions(&target, &[]).await, expected);
 
             let policy = SendPolicy::from_config(&cfg);
             let account = Request::get(format!("{origin}/account").parse().unwrap());
@@ -4787,7 +4978,11 @@ mod hardening_tests {
             cfg.session.check_url = None;
             let stack = HttpStack::new(&cfg).unwrap();
             stack.login().await.unwrap();
-            assert_eq!(stack.open_sessions(&target).await, 1);
+            assert_eq!(stack.open_sessions(&target, &[]).await, 1);
+            // A page that only shows its content with a login is proof.
+            let account = target.join("/account").unwrap();
+            let pages = [target.clone(), account];
+            assert_eq!(stack.open_sessions(&target, &pages).await, expected);
         }
     }
 

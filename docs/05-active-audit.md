@@ -24,6 +24,8 @@ At a high level, an active scan performs four steps:
    description is supplied or served by the site. API calls are also read from
    JavaScript and from GraphQL schemas. Pages that show no parameters are
    asked for common ones (turn off with `scope.guess_parameters = false`).
+   Forms that need a real value, such as a customer number, get it from
+   `--form-value NAME=VALUE` or `[scope.form_values]`.
    Endpoints that only take POST are sent a minimal XML document and tested if
    they accept it (turn off with `scope.submit_forms = false`).
 2. **Identify test locations.** For eligible requests, Vane derives insertion
