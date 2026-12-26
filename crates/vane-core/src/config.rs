@@ -134,6 +134,13 @@ pub struct ScopeConfig {
     /// endpoints and their parameters are discovered and audited. Only
     /// applies when an active tier is selected: passive scans never submit.
     pub submit_forms: bool,
+    /// Send only what reads: no forms, no `POST`, `PUT`, `PATCH` or `DELETE`
+    /// calls from scripts, API descriptions or imported files, and no GraphQL
+    /// mutations. GraphQL queries are sent, although they use `POST`.
+    pub read_only: bool,
+    /// Look for API descriptions and GraphQL services at their usual
+    /// addresses. Active scans only.
+    pub find_apis: bool,
     /// Maximum distinct query-string variants crawled per method + path
     /// (calendars, pagination, faceted search otherwise exhaust the budget).
     pub max_variants_per_path: usize,
@@ -154,6 +161,8 @@ impl Default for ScopeConfig {
             avoid_logout: true,
             avoid_destructive: true,
             submit_forms: true,
+            read_only: false,
+            find_apis: true,
             max_variants_per_path: 20,
             js_discovery: true,
             guess_parameters: true,
@@ -948,6 +957,8 @@ impl ScanConfig {
             scd.avoid_destructive
         );
         pick!(out.scope.submit_forms, sc.submit_forms, scd.submit_forms);
+        pick!(out.scope.read_only, sc.read_only, scd.read_only);
+        pick!(out.scope.find_apis, sc.find_apis, scd.find_apis);
         pick!(
             out.scope.max_variants_per_path,
             sc.max_variants_per_path,

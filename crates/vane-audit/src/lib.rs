@@ -10,7 +10,7 @@ mod access;
 mod access_changes;
 mod browse;
 mod form_tokens;
-mod imports;
+pub mod imports;
 mod params;
 mod post_only;
 mod scheduler;

@@ -81,6 +81,18 @@ pub fn requests(
     Ok(out)
 }
 
+/// Every request in the configured files, without sending anything or leaving
+/// anything out. For showing what an import contains.
+pub fn preview(config: &ScanConfig, target: &url::Url) -> Result<Vec<Request>> {
+    let mut config = config.clone();
+    config.session.enabled = false;
+    let scope = Scope::from_config(&vane_core::ScopeConfig {
+        avoid_destructive: false,
+        ..Default::default()
+    });
+    requests(&config, target, &scope, &|_| {})
+}
+
 /// Recorded traffic often contains the login. Sending it again would replace
 /// the session of the scan.
 fn is_login(config: &ScanConfig, target: &url::Url, request: &Request) -> bool {
@@ -94,6 +106,38 @@ fn is_login(config: &ScanConfig, target: &url::Url, request: &Request) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_scans_leave_writing_operations_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            Some(path.to_string_lossy().into_owned())
+        };
+        let mut config = ScanConfig::default();
+        config.scope.read_only = true;
+        config.api.postman = file(
+            "c.json",
+            r#"{"item":[{"request":"{{u}}/a"},{"request":{"method":"POST","url":"{{u}}/b"}},
+                {"request":{"method":"PUT","url":"{{u}}/c"}},{"request":{"method":"DELETE","url":"{{u}}/d"}}]}"#,
+        );
+        config.api.graphql_schema = file(
+            "s.graphql",
+            "type Query { user(id: ID!): String } type Mutation { rename(id: ID!): String }",
+        );
+        let target = "http://t.test/".parse().unwrap();
+        let limits = vane_crawl::CrawlLimits::from_config(&config);
+        let sent = requests(&config, &target, &limits.scope, &|_| {}).unwrap();
+        let paths: Vec<&str> = sent.iter().map(|r| r.url.path()).collect();
+        assert_eq!(paths, ["/a", "/graphql"]);
+        assert!(!vane_crawl::may_change_records(&sent[1]));
+
+        let all = preview(&config, &target).unwrap();
+        assert_eq!(all.len(), 6);
+        let writing = all.iter().filter(|r| vane_crawl::may_change_records(r));
+        assert_eq!(writing.count(), 4);
+    }
 
     #[test]
     fn every_format_is_read_and_the_login_left_out() {

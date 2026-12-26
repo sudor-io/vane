@@ -101,7 +101,7 @@ impl CrawlLimits {
             scope: Scope {
                 // Submitting a form changes state on the target; a scan with
                 // no active tier only observes.
-                submit_forms: cfg.scope.submit_forms && active,
+                submit_forms: cfg.scope.submit_forms && active && !cfg.scope.read_only,
                 passive: !active,
                 ..Scope::from_config(&cfg.scope)
             },
@@ -118,6 +118,8 @@ pub struct Scope {
     avoid_destructive: bool,
     /// No active tier selected: only safe methods may be sent.
     passive: bool,
+    read_only: bool,
+    find_apis: bool,
     pub submit_forms: bool,
     pub max_variants_per_path: usize,
     pub js_discovery: bool,
@@ -185,7 +187,9 @@ impl Scope {
             avoid_logout: cfg.avoid_logout,
             avoid_destructive: cfg.avoid_destructive,
             passive: false,
-            submit_forms: cfg.submit_forms,
+            read_only: cfg.read_only,
+            find_apis: cfg.find_apis,
+            submit_forms: cfg.submit_forms && !cfg.read_only,
             max_variants_per_path: cfg.max_variants_per_path.max(1),
             js_discovery: cfg.js_discovery,
             concurrency: cfg.crawl_concurrency.max(1),
@@ -222,7 +226,10 @@ impl Scope {
     pub fn allows_operation(&self, request: &Request) -> bool {
         let method = request.parsed().method.to_ascii_uppercase();
         let safe = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
-        if self.passive && !safe {
+        if (self.passive && !safe) || (self.read_only && may_change_records(request)) {
+            return false;
+        }
+        if !self.in_listed_paths(&request.url) {
             return false;
         }
         !(self.avoid_destructive
@@ -230,13 +237,16 @@ impl Scope {
             && (method == "DELETE" || looks_destructive(request.url.path())))
     }
 
+    /// Whether the include and exclude patterns leave `url` in.
+    fn in_listed_paths(&self, url: &url::Url) -> bool {
+        let s = url.as_str();
+        (self.include.is_empty() || self.include.iter().any(|r| r.is_match(s)))
+            && !self.exclude.iter().any(|r| r.is_match(s))
+    }
+
     /// Whether `url` may be requested (origin checks happen separately).
     pub fn allows(&self, url: &url::Url) -> bool {
-        let s = url.as_str();
-        if !self.include.is_empty() && !self.include.iter().any(|r| r.is_match(s)) {
-            return false;
-        }
-        if self.exclude.iter().any(|r| r.is_match(s)) {
+        if !self.in_listed_paths(url) {
             return false;
         }
         if self.avoid_logout && logout_pattern().is_match(url.path()) {
@@ -247,6 +257,14 @@ impl Scope {
         }
         true
     }
+}
+
+/// Whether the request can create, change or delete something: every method
+/// but the reading ones, except a GraphQL query.
+pub fn may_change_records(request: &Request) -> bool {
+    let method = request.parsed().method.to_ascii_uppercase();
+    !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE")
+        && !(method == "POST" && graphql::is_query(request))
 }
 
 /// Two requests with the same key are the same page to the crawler.
@@ -395,7 +413,8 @@ async fn crawl_from(
 
     // API descriptions at their usual addresses. Unlinked pages are only
     // guessed in active scans.
-    if scope.js_discovery && scope.submit_forms && !continued {
+    let find_apis = scope.js_discovery && scope.find_apis && !scope.passive;
+    if find_apis && !continued {
         let guesses = API_DESCRIPTIONS
             .iter()
             .filter_map(|path| start.join(path).ok());
@@ -416,7 +435,7 @@ async fn crawl_from(
 
     // GraphQL services: the schema lists every operation.
     let mut schemas_read: HashSet<String> = HashSet::new();
-    if scope.js_discovery && scope.submit_forms && !continued {
+    if find_apis && !continued {
         let guesses: Vec<url::Url> = graphql::USUAL_PATHS
             .iter()
             .filter_map(|path| start.join(path).ok())
@@ -487,8 +506,7 @@ async fn crawl_from(
                     if scope.js_discovery && !is_html {
                         calls.extend(described_operations(&start, response.body(), scope));
                     }
-                    if scope.js_discovery
-                        && scope.submit_forms
+                    if find_apis
                         && graphql::is_endpoint(&url)
                         && schemas_read.insert(url.path().to_string())
                     {
@@ -595,9 +613,11 @@ async fn graphql_operations(
     let Ok(response) = stack.send(graphql::introspection(url), policy).await else {
         return Vec::new();
     };
-    graphql::operations(url, response.body(), |name| {
+    let mut operations = graphql::operations(url, response.body(), |name| {
         !(scope.avoid_destructive && looks_destructive(name))
-    })
+    });
+    operations.retain(|operation| scope.allows_operation(operation));
+    operations
 }
 
 const API_DESCRIPTIONS: &[&str] = &[
@@ -682,6 +702,12 @@ mod tests {
         assert!(!ok("http://t.test/app/logout"));
         assert!(!ok("http://t.test/app/Sign-Out"));
         assert!(ok("http://t.test/app/logging"));
+
+        // Requests from an API description or a recorded file follow them too.
+        let sent = |u: &str| scope.allows_operation(&Request::get(u.parse().unwrap()));
+        assert!(sent("http://t.test/app/home"));
+        assert!(!sent("http://t.test/other"));
+        assert!(!sent("http://t.test/app/danger/x"));
     }
 
     #[test]
@@ -745,6 +771,14 @@ mod tests {
         };
         assert_eq!(methods(true, false), ["GET /goto", "POST /users"]);
         assert_eq!(methods(false, true), ["GET /goto"]);
+        let read_only = Scope::from_config(&vane_core::ScopeConfig {
+            read_only: true,
+            ..Default::default()
+        });
+        assert!(!read_only.submit_forms);
+        let sent = described_operations(&start, spec, &read_only);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].parsed().method, "GET");
         let scope = Scope::from_config(&vane_core::ScopeConfig::default());
         for other in [
             "{\"paths\":1}",

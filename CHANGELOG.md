@@ -6,8 +6,15 @@ All notable changes to Vane are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- API descriptions and GraphQL services are looked for at their usual addresses even
+  when `scope.submit_forms` is off; `scope.find_apis = false` turns that off.
+
 ### Fixed
 
+- Operations of API descriptions and recorded files follow `scope.include` and
+  `scope.exclude`; they were sent whatever the patterns said.
 - Requests sent as the second account no longer carry credentials that a script
   of the first account had added to them.
 - SQL, NoSQL, and boolean injection findings must reproduce while all other
@@ -78,6 +85,10 @@ All notable changes to Vane are documented in this file. The format follows
 
 ### Added
 
+- `scope.read_only` sends only what reads: writing operations of API descriptions,
+  imported files, and scripts are left out, and so are forms and GraphQL mutations.
+- `vane api` lists the requests in an API description or recorded file without
+  sending anything.
 - Active checks: dangerous file upload, guessable session identifiers, exposed
   password reset secrets, web cache poisoning and deception, and race
   conditions. A passive check for password changes without the current password.

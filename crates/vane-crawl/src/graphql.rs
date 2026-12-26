@@ -60,6 +60,14 @@ pub fn document(request: &Request) -> Option<String> {
     Some(body.get("query")?.as_str()?.to_string())
 }
 
+/// Whether the request is a GraphQL query, which only reads.
+pub fn is_query(request: &Request) -> bool {
+    document(request).is_some_and(|text| {
+        let text = text.trim_start();
+        text.starts_with('{') || text.starts_with("query")
+    })
+}
+
 /// One request per operation in the introspection answer `body`, except those
 /// whose name `allows` rejects (queries too: nothing stops one from deleting)
 /// and those that take no arguments, which offer nothing to test and tend to

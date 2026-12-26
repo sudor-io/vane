@@ -291,6 +291,44 @@ impl PaceArgs {
     }
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ApiKind {
+    Openapi,
+    Postman,
+    Har,
+    Wsdl,
+    Graphql,
+}
+
+/// Print one JSON object with every request in the file.
+fn list_api(file: String, kind: ApiKind, url: &str, graphql_url: Option<String>) -> Result<()> {
+    let target: url::Url = url.parse().with_context(|| format!("address '{url}'"))?;
+    let mut config = ScanConfig::default();
+    config.api.graphql_url = graphql_url;
+    let slot = match kind {
+        ApiKind::Openapi => &mut config.api.openapi,
+        ApiKind::Postman => &mut config.api.postman,
+        ApiKind::Har => &mut config.api.har,
+        ApiKind::Wsdl => &mut config.api.wsdl,
+        ApiKind::Graphql => &mut config.api.graphql_schema,
+    };
+    *slot = Some(file);
+    let found = vane_audit::imports::preview(&config, &target)?;
+    let operations: Vec<_> = found
+        .iter()
+        .map(|request| {
+            serde_json::json!({
+                "method": request.parsed().method.to_ascii_uppercase(),
+                "url": request.url.as_str(),
+                "writes": vane_crawl::may_change_records(request),
+                "graphql": vane_crawl::graphql::document(request),
+            })
+        })
+        .collect();
+    println!("{}", serde_json::json!({ "operations": operations }));
+    Ok(())
+}
+
 #[derive(Subcommand)]
 enum TemplatesAction {
     /// Load every template under the given files/directories (recursively)
@@ -443,6 +481,20 @@ enum Commands {
         /// Emit machine-readable JSON instead of a table.
         #[arg(long)]
         json: bool,
+    },
+    /// List the requests in an API description or a recorded file. Sends nothing.
+    Api {
+        /// The file to read.
+        file: String,
+        /// Kind of file.
+        #[arg(long, value_enum)]
+        kind: ApiKind,
+        /// Address of the service. Only its host and path are used.
+        #[arg(long)]
+        url: String,
+        /// Address of the GraphQL service (default: /graphql).
+        #[arg(long, value_name = "URL")]
+        graphql_url: Option<String>,
     },
     /// Scan a URL: crawl + passive/active checks → HTML, JSON, and SARIF reports.
     Scan {
@@ -970,6 +1022,12 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Commands::Api {
+            file,
+            kind,
+            url,
+            graphql_url,
+        } => list_api(file, kind, &url, graphql_url),
         Commands::Phases { preset } => {
             let resolved = vane_core::preset::resolve_preset(preset.as_deref())?;
             let label = resolved.label();

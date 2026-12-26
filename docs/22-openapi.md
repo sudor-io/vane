@@ -612,3 +612,16 @@ Passive scans send only `GET`, `HEAD`, and `OPTIONS` operations from a spec.
 Active scans also send writes, except `DELETE` and operations whose path names
 a destructive action; set `avoid_destructive = false` under `[scope]` to
 include those.
+
+With `read_only = true` under `[scope]`, no writing operation is sent at all, from
+any file or from a description the site serves. GraphQL queries are still sent,
+since they only read; mutations and SOAP operations are left out.
+
+To see what a file contains before scanning:
+
+```sh
+vane api ./api/openapi.yaml --kind openapi --url https://api.example.test/
+```
+
+It prints every request as JSON, with `"writes": true` for those that may change
+something, and sends nothing.
