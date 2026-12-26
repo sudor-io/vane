@@ -11,12 +11,14 @@ mod access_changes;
 mod browse;
 mod form_tokens;
 mod imports;
+mod overlap;
 mod params;
 mod post_only;
 mod scheduler;
 mod websocket;
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use vane_checks::TomlCatalog;
 use vane_core::active::ActiveCheck;
@@ -402,7 +404,7 @@ async fn run_scan_inner(
                 findings.extend(raised);
             }
         }
-        findings = group_pages(merge_repeated_points(consolidate(findings)));
+        findings = group_pages(merge_cookies(merge_repeated_points(consolidate(findings))));
         if let (Some((store, _)), Some(id)) = (persistence, run_id) {
             if !cancel.is_cancelled() {
                 store.save_findings(id, &findings)?;
@@ -628,6 +630,22 @@ async fn run_scan_inner(
                 ));
             }
         }
+        if !cancel.is_cancelled() {
+            let cookies = scheduler::add_cookie_points(
+                &mut items,
+                &ip_cfg,
+                |url| stack.cookies_for(url),
+                &audit_http,
+                concurrency,
+            )
+            .await;
+            if !cookies.is_empty() {
+                on_progress(format!(
+                    "active audit: also testing cookie(s) {}",
+                    cookies.join(", ")
+                ));
+            }
+        }
         let skipped_items = result
             .sitemap
             .pages
@@ -726,6 +744,11 @@ async fn run_scan_inner(
         let lane = scheduler::Lane::new(sessions);
         let tracker = scheduler::Tracker::new(lane.work_sessions());
         let proven = scheduler::ProvenHeaders::default();
+        let overlap = overlap::Overlap::default();
+        // Tests that lost requests on the way and found nothing, or were given
+        // up because others got no answer; `true` for those without any.
+        let unsure: Mutex<Vec<(scheduler::Work, bool)>> = Mutex::default();
+        let started = std::time::Instant::now();
         let total = alone.len() + hosts.len() + units.len();
 
         let pages = &result.sitemap.pages;
@@ -733,8 +756,8 @@ async fn run_scan_inner(
             let (items, active_selected) = (&items, &active_selected);
             let (catalog, audit_http) = (&catalog, &audit_http);
             let (breaker, lane, first) = (&breaker, &lane, &first);
-            let (tracker, proven) = (&tracker, &proven);
-            let cancel = &cancel;
+            let (tracker, proven, unsure) = (&tracker, &proven, &unsure);
+            let (cancel, overlap) = (&cancel, &overlap);
             async move {
                 if cancel.is_cancelled() || breaker.tripped() {
                     return None;
@@ -750,14 +773,22 @@ async fn run_scan_inner(
                     ),
                     scheduler::Work::Item(u) => {
                         let item = &items[u.item];
-                        if !item.should_run(u.ip)
-                            || proven.contains(u.check, u.ip.map(|k| &item.ips[k]))
-                        {
+                        if !item.should_run(u.ip) {
+                            unsure.lock().unwrap().push((work, true));
                             return None;
                         }
+                        if proven.contains(u.check, u.ip.map(|k| &item.ips[k])) {
+                            return None;
+                        }
+                        let check = active_selected[u.check];
+                        // Tests for race conditions need the overlap.
+                        let http = match check.phase() {
+                            Phase::A5 => http,
+                            _ => http.minding(overlap.at(&item.page.exchange.request.url)),
+                        };
                         (
                             &item.page.exchange,
-                            active_selected[u.check],
+                            check,
                             u.ip.map(|k| &item.ips[k]),
                             &item.ips[..],
                             http,
@@ -776,6 +807,10 @@ async fn run_scan_inner(
                 let running = tracker.start(work);
                 let raised = vane_http::in_session(running.session, check.run(&ctx)).await;
                 drop(running);
+                if http.failed() > 0 && raised.is_empty() {
+                    let silent = http.failed() == http.sent();
+                    unsure.lock().unwrap().push((work, silent));
+                }
                 if let scheduler::Work::Item(u) = work {
                     items[u.item].record(u.ip, http.sent(), http.failed());
                     if !raised.is_empty() {
@@ -873,6 +908,9 @@ async fn run_scan_inner(
                     if failed > 0 {
                         pace.push_str(&format!(", {failed} timed out or failed"));
                     }
+                    if breaker.waiting() {
+                        pace.push_str(", waiting for the target to accept connections again");
+                    }
                     on_progress(format!(
                         "active audit: {done}/{total} ({}%){pace}{slowest}",
                         done * 100 / total.max(1)
@@ -881,13 +919,67 @@ async fn run_scan_inner(
             }
         }
         drop(finished);
+        // Once more what a server that was busy or restarting did not answer.
+        // Pages that never answer must not hold up the scan, so not for long.
+        let mut again = std::mem::take(&mut *unsure.lock().unwrap());
+        if !again.is_empty() && !cancel.is_cancelled() && !breaker.tripped() {
+            on_progress(format!(
+                "active audit: repeating {} test(s) that did not get all their answers",
+                again.len()
+            ));
+            again.sort_by_key(|(work, _)| work.order());
+            for item in &items {
+                item.forgive();
+            }
+            let enough = started.elapsed().div_f64(10.0).max(REPEAT_AT_LEAST);
+            let deadline = tokio::time::sleep(enough);
+            tokio::pin!(deadline);
+            let mut repeated = futures::stream::iter(again.iter())
+                .map(|(work, _)| async { (*work, run_work(*work).await) })
+                .buffer_unordered(concurrency);
+            let mut open: HashMap<scheduler::Work, bool> = again.iter().copied().collect();
+            loop {
+                let next = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = &mut deadline => break,
+                    next = repeated.next() => next,
+                };
+                let Some((work, result)) = next else {
+                    break;
+                };
+                open.remove(&work);
+                if let Some((work, phase, raised, sound)) = result {
+                    unsaved.add(work_key(work).filter(|_| sound), &raised);
+                    if !raised.is_empty() {
+                        results.push((work, phase, raised));
+                    }
+                }
+            }
+            drop(repeated);
+            unsure.lock().unwrap().extend(open);
+        }
         save(&mut unsaved)?;
+        if overlap.affected() > 0 {
+            on_progress(format!(
+                "active audit: {} page(s) or folder(s) fail when requests overlap; tested one request at a time",
+                overlap.affected()
+            ));
+        }
         if breaker.tripped() {
             incomplete = Some(format!("active audit stopped: {}", breaker.reason()));
             on_progress(format!(
                 "active audit stopped early: {} (target unresponsive, blocking, or rate limiting)",
                 breaker.reason()
             ));
+        } else {
+            let unsure = unsure.lock().unwrap();
+            let lost = unsure.iter().filter(|(_, silent)| *silent).count();
+            if lost * 20 > total {
+                let reason =
+                    format!("the target did not answer {lost} of the {total} active tests");
+                on_progress(format!("active audit: {reason}"));
+                incomplete = Some(reason);
+            }
         }
         // Deterministic order regardless of completion order.
         results.sort_by_key(|(work, _, _)| work.order());
@@ -967,7 +1059,7 @@ async fn run_scan_inner(
         })
         .collect();
 
-    let findings = group_pages(merge_repeated_points(consolidate(findings)));
+    let findings = group_pages(merge_cookies(merge_repeated_points(consolidate(findings))));
     on_progress(format!("{} findings after consolidation", findings.len()));
 
     let page_count = result.sitemap.pages.len();
@@ -1009,6 +1101,12 @@ impl Unsaved {
     }
 }
 
+fn limit_note(unvisited: usize, max_pages: usize) -> String {
+    format!(
+        "crawl stopped at its limit with {unvisited} known address(es) not visited; raise execution.crawl_max_pages (now {max_pages}) or crawl_time_limit to cover them"
+    )
+}
+
 async fn crawl_target(
     target: &url::Url,
     api_seeds: Vec<Request>,
@@ -1041,10 +1139,7 @@ async fn crawl_target(
         result.errors.len()
     ));
     if result.unvisited > 0 {
-        on_progress(format!(
-            "crawl stopped at its limit with {} known address(es) not visited; raise execution.crawl_max_pages (now {}) or crawl_time_limit to cover them",
-            result.unvisited, limits.max_pages
-        ));
+        on_progress(limit_note(result.unvisited, limits.max_pages));
     }
     result
 }
@@ -1122,6 +1217,8 @@ fn oast_late_finding(
 /// injection exchange and the detonation exchange as evidence.
 /// How often a running active audit reports its progress.
 const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Time for repeating unanswered tests; more after a long audit.
+const REPEAT_AT_LEAST: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn revisit_stored(
     registry: &StoredRegistry,
@@ -1297,6 +1394,63 @@ pub fn merge_repeated_points(findings: Vec<Finding>) -> Vec<Finding> {
         .collect()
 }
 
+/// Add the other pages with the same problem to the text of `f`.
+fn list_pages(f: &mut Finding, others: &[String]) {
+    const LISTED: usize = 10;
+    if others.is_empty() {
+        return;
+    }
+    let more = match others.len().saturating_sub(LISTED) {
+        0 => String::new(),
+        n => format!(", and {n} more"),
+    };
+    f.detail.push_str(&format!(
+        " Also on {} other page(s): {}{more}.",
+        others.len(),
+        others[..others.len().min(LISTED)].join(", ")
+    ));
+}
+
+/// Report a problem in a cookie once when it shows on many pages: every page
+/// receives the cookie, so that is one shared piece of code. A few pages with
+/// the same problem may each have their own.
+pub fn merge_cookies(findings: Vec<Finding>) -> Vec<Finding> {
+    const MANY: usize = 5;
+    let key = |f: &Finding| {
+        let name = f.parameter.as_deref()?;
+        let request = &f.evidence.last()?.request;
+        let in_address = request.url.query_pairs().any(|(n, _)| n == name);
+        let in_cookie = request.cookies().iter().any(|(n, _)| *n == name);
+        let body = String::from_utf8_lossy(request.body()).into_owned();
+        let origin = f.url.origin().ascii_serialization();
+        (in_cookie && !in_address && !body.contains(name)).then(|| {
+            let severity = f.severity.as_str();
+            (f.issue_def_id, severity, origin, name.to_string())
+        })
+    };
+    let mut pages: HashMap<_, Vec<String>> = HashMap::new();
+    for f in &findings {
+        if let Some(key) = key(f) {
+            let page = f.url[url::Position::BeforePath..].to_string();
+            pages.entry(key).or_default().push(page);
+        }
+    }
+    pages.retain(|_, pages| pages.len() > MANY);
+    let mut reported = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(findings.len());
+    for mut f in findings {
+        let key = key(&f);
+        if let Some((key, pages)) = key.and_then(|k| pages.get(&k).map(|p| (k, p))) {
+            if !reported.insert(key) {
+                continue;
+            }
+            list_pages(&mut f, &pages[1..]);
+        }
+        kept.push(f);
+    }
+    kept
+}
+
 /// Report one problem that shows on many pages once, listing the pages.
 ///
 /// Two findings are the same problem when nothing but the page differs: the
@@ -1305,7 +1459,6 @@ pub fn merge_repeated_points(findings: Vec<Finding>) -> Vec<Finding> {
 /// a different value there (`?page=a&user=` and `?page=b&user=` may be handled
 /// by different code).
 pub fn group_pages(findings: Vec<Finding>) -> Vec<Finding> {
-    const LISTED: usize = 10;
     type Others = std::collections::BTreeSet<(String, String)>;
     // The page and what identifies the problem there, plus the values of the
     // other parameters.
@@ -1349,17 +1502,7 @@ pub fn group_pages(findings: Vec<Finding>) -> Vec<Finding> {
     groups
         .into_iter()
         .map(|(mut f, others)| {
-            if !others.is_empty() {
-                let more = match others.len().saturating_sub(LISTED) {
-                    0 => String::new(),
-                    n => format!(", and {n} more"),
-                };
-                f.detail.push_str(&format!(
-                    " Also on {} other page(s): {}{more}.",
-                    others.len(),
-                    others[..others.len().min(LISTED)].join(", ")
-                ));
-            }
+            list_pages(&mut f, &others);
             f
         })
         .collect()
@@ -1393,6 +1536,28 @@ mod tests {
             oast: vec![],
             cwe: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_cookie_problem_on_many_pages_is_reported_once() {
+        let on = |page: usize, name: &str, cookie: &str| {
+            let mut f = finding_with(&format!("http://t.test/p{page}?q=1"), Confidence::Firm);
+            f.parameter = Some(name.into());
+            let raw =
+                format!("GET /p{page}?q=1 HTTP/1.1\r\nHost: t.test\r\nCookie: {cookie}=x\r\n\r\n");
+            f.evidence[0].request = Request::from_raw(f.url.clone(), Bytes::from(raw));
+            f
+        };
+        let shared = |pages: usize| (0..pages).map(|p| on(p, "level", "level")).collect();
+        let merged = merge_cookies(shared(8));
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0]
+            .detail
+            .contains("Also on 7 other page(s): /p1?q=1"));
+        assert_eq!(merge_cookies(shared(5)).len(), 5, "may be separate code");
+        // The same name in the address is another input.
+        let address = (0..8).map(|p| on(p, "q", "q")).collect();
+        assert_eq!(merge_cookies(address).len(), 8);
     }
 
     #[test]

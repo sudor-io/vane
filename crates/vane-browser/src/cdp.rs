@@ -122,6 +122,11 @@ impl Browser {
                 "--disable-extensions",
                 "--disable-component-update",
                 "--disable-background-networking",
+                // Only one tab counts as visible. In the others timers would
+                // run once a second, and scripts that load in steps never end.
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
                 "--disable-default-apps",
                 "--disable-sync",
                 "--no-first-run",

@@ -300,7 +300,7 @@ handling.
 | `per_host_concurrency` | Integer | `40` | Upper bound on requests in flight per server. The effective limit drops automatically on `429`, `503`, timeouts, and connection failures, and recovers afterwards. |
 | `request_timeout` | Duration table | `{ secs = 20, nanos = 0 }` | Per-request timeout. |
 | `crawl_max_depth` | Integer | `5` | Maximum link-following depth from the start URL. API seed requests are depth `0`. |
-| `crawl_max_pages` | Integer | `300` | Maximum number of distinct pages or API operations fetched in one scan. The scan says so when the limit is reached. |
+| `crawl_max_pages` | Integer | `300` | Maximum number of distinct pages or API operations fetched in one scan. What the browser loads by itself does not count. The scan says so when the limit is reached. |
 | `crawl_time_limit` | Duration table | `{ secs = 600, nanos = 0 }` | Maximum wall-clock time allowed for crawling before discovery stops. |
 | `javascript_analysis` | Boolean | `true` | Enables the JavaScript analysis stage (`S1`) when `selection.passive` is also `true`. |
 | `redirect` | String | `"follow"` | Scan redirect behavior: `"follow"`, `"never"`, or `"auditonlyfirst"`. Active probe traffic uses first-response auditing regardless of this setting. |

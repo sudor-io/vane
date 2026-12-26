@@ -429,8 +429,10 @@ When `reauth = true` (the default) and a login is configured:
 
 - Responses with status `401 Unauthorized` or `403 Forbidden` are treated as
   possible session expiry signals.
-- A followed redirect whose destination matches the configured login URL is
-  also treated as a session-expiry signal.
+- A redirect whose destination matches the configured login URL is also treated
+  as a session-expiry signal. Attacks do not follow redirects; there `check_url`,
+  if set, has to confirm that the login is gone, because a test value can cause
+  such a redirect too.
 - Vane performs one re-login and retries the original request once. If another
   task already completed a re-login while a request was in flight, concurrent
   work can avoid duplicating the login request.

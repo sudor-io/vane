@@ -13,16 +13,16 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use regex::Regex;
 use vane_core::active::{AuditHttp, H2Probe, H2ProbeOutcome, RawProbeOutcome};
 use vane_core::http::{Request, Response};
 use vane_crawl::CrawledPage;
-use vane_http::{HttpStack, SendPolicy};
+use vane_http::{HttpStack, SendError, SendPolicy};
 
 /// Shorter values could occur in a request by chance.
 const MIN_TOKEN: usize = 8;
@@ -41,6 +41,16 @@ const UNKNOWN: u8 = 0;
 const SESSION: u8 = 1;
 const ONE_REQUEST: u8 = 2;
 
+/// Reads in a row that may fail before the crawled value is kept. Every probe
+/// of the form waits for them. A page too slow to answer would hold up each
+/// one, the more so as every timeout ends in a new login, after which the
+/// token has to be read again.
+const FAILED_READS: u8 = 3;
+
+/// How long a token is trusted after a rejected probe and a look at the page
+/// that showed no other. The probes that follow are rejected for themselves.
+const CONFIRMED: Duration = Duration::from_secs(60);
+
 #[derive(Debug)]
 struct Token {
     /// Page with the form.
@@ -49,6 +59,53 @@ struct Token {
     /// Value seen during the crawl.
     crawled: String,
     lifetime: Arc<AtomicU8>,
+    failed: AtomicU8,
+    /// The crawled value is sent as it is: every session gets the same, or
+    /// the page can no longer be read.
+    fixed: AtomicBool,
+}
+
+impl Token {
+    fn is_fixed(&self) -> bool {
+        self.fixed.load(Ordering::Relaxed)
+    }
+
+    /// Take note of what a read of the page gave for this token.
+    fn observe(&self, read: &Read, other_session: bool) {
+        match read {
+            Read::Unreachable => {}
+            Read::Values(values) if values.contains_key(&self.field) => {
+                self.failed.store(0, Ordering::Relaxed);
+                if other_session && values.get(&self.field) == Some(&self.crawled) {
+                    self.fixed.store(true, Ordering::Relaxed);
+                }
+            }
+            _ => {
+                if self.failed.fetch_add(1, Ordering::Relaxed) + 1 >= FAILED_READS {
+                    self.fixed.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of reading the page with the form.
+enum Read {
+    /// Fields of the form; none if it is not there.
+    Values(HashMap<String, String>),
+    /// No answer in time.
+    TooSlow,
+    /// The target is down at the moment, which says nothing about the page.
+    Unreachable,
+}
+
+impl Read {
+    fn values(self) -> HashMap<String, String> {
+        match self {
+            Read::Values(values) => values,
+            _ => HashMap::new(),
+        }
+    }
 }
 
 /// The tokens last read from one page in one session.
@@ -56,6 +113,8 @@ struct Token {
 struct Current {
     login: Option<u64>,
     values: HashMap<String, String>,
+    /// When the page last showed the same tokens after a rejected probe.
+    confirmed: Option<Instant>,
 }
 
 type Endpoint = (String, String);
@@ -154,6 +213,8 @@ impl<'a> FormTokens<'a> {
                         field,
                         crawled: value,
                         lifetime,
+                        failed: AtomicU8::new(0),
+                        fixed: AtomicBool::new(false),
                     });
                 }
             }
@@ -174,20 +235,19 @@ impl<'a> FormTokens<'a> {
     }
 
     /// Read the tokens `wanted` for `target` from the page they are on.
-    async fn read(&self, page: &url::Url, target: &Endpoint) -> HashMap<String, String> {
-        let Ok(response) = self
+    async fn read(&self, page: &url::Url, target: &Endpoint) -> Read {
+        let response = match self
             .stack
             .send(Request::get(page.clone()), &self.policy)
             .await
-        else {
-            return HashMap::new();
+        {
+            Ok(response) => response,
+            Err(SendError::Timeout(_)) => return Read::TooSlow,
+            Err(_) => return Read::Unreachable,
         };
         let forms = vane_crawl::links::forms(page, &response, false);
-        forms
-            .iter()
-            .find(|f| endpoint(f) == *target)
-            .map(|f| fields(f).into_iter().collect())
-            .unwrap_or_default()
+        let form = forms.iter().find(|f| endpoint(f) == *target);
+        Read::Values(form.map_or_else(HashMap::new, |f| fields(f).into_iter().collect()))
     }
 
     async fn send_current(&self, request: Request) -> anyhow::Result<Response> {
@@ -199,7 +259,7 @@ impl<'a> FormTokens<'a> {
             .get(&target)
             .into_iter()
             .flatten()
-            .filter(|t| contains(&raw, &t.crawled))
+            .filter(|t| !t.is_fixed() && contains(&raw, &t.crawled))
             .collect();
         let Some(first) = used.first() else {
             return self.inner.send(request).await;
@@ -214,26 +274,39 @@ impl<'a> FormTokens<'a> {
             .clone();
         let mut current = cell.lock().await;
 
-        if used
+        // Others may have settled it while this one waited.
+        if used.iter().all(|t| t.is_fixed()) {
+            drop(current);
+            return self.inner.send(request).await;
+        }
+        let learning = used
             .iter()
-            .any(|t| t.lifetime.load(Ordering::Relaxed) == UNKNOWN)
-        {
-            let before = self.read(&first.page, &target).await;
-            let after = self.read(&first.page, &target).await;
-            for token in &used {
-                if let (Some(a), Some(b)) = (before.get(&token.field), after.get(&token.field)) {
-                    let lifetime = if a == b { SESSION } else { ONE_REQUEST };
-                    token.lifetime.store(lifetime, Ordering::Relaxed);
+            .any(|t| t.lifetime.load(Ordering::Relaxed) == UNKNOWN);
+        let new_login = current.login.is_some_and(|known| known != login);
+        if learning || current.login != Some(login) || one_request(&used) {
+            // The crawl was done in the first session.
+            let other_session = session != 0 || new_login;
+            let mut read = self.read(&first.page, &target).await;
+            if let (true, Read::Values(before)) = (learning, &read) {
+                let after = self.read(&first.page, &target).await;
+                if let Read::Values(after) = &after {
+                    for token in &used {
+                        let pair = (before.get(&token.field), after.get(&token.field));
+                        if let (Some(a), Some(b)) = pair {
+                            let lifetime = if a == b { SESSION } else { ONE_REQUEST };
+                            token.lifetime.store(lifetime, Ordering::Relaxed);
+                        }
+                    }
                 }
+                read = after;
+            }
+            for token in &used {
+                token.observe(&read, other_session);
             }
             *current = Current {
                 login: Some(login),
-                values: after,
-            };
-        } else if current.login != Some(login) || one_request(&used) {
-            *current = Current {
-                login: Some(login),
-                values: self.read(&first.page, &target).await,
+                values: read.values(),
+                confirmed: None,
             };
         }
 
@@ -253,8 +326,10 @@ impl<'a> FormTokens<'a> {
         }
         // Rejected: perhaps because the token was used up or has expired.
         let mut current = cell.lock().await;
-        if current.values == values {
-            current.values = self.read(&first.page, &target).await;
+        let just_confirmed = current.confirmed.is_some_and(|t| t.elapsed() < CONFIRMED);
+        if current.values == values && !just_confirmed {
+            current.values = self.read(&first.page, &target).await.values();
+            current.confirmed = (current.values == values).then(Instant::now);
         }
         let renewed = current.values.clone();
         drop(current);
@@ -294,7 +369,7 @@ impl<'a> FormTokens<'a> {
                 continue;
             }
             let raw = swap(request.raw(), old.as_bytes(), new.as_bytes());
-            request = Request::from_raw(request.url.clone(), Bytes::from(raw));
+            request = request.with_raw(Bytes::from(raw));
         }
         request
     }
@@ -346,8 +421,11 @@ fn replace(request: &Request, used: &[&Token], values: &HashMap<String, String>)
         }
         address = address.replace(&old_encoded, &new_encoded);
     }
-    let url = address.parse().unwrap_or_else(|_| request.url.clone());
-    Request::from_raw(url, with_length(raw))
+    let mut request = request.with_raw(with_length(raw));
+    if let Ok(url) = address.parse() {
+        request.url = url;
+    }
+    request
 }
 
 /// Correct `Content-Length` after the body changed.
@@ -371,6 +449,10 @@ fn with_length(raw: Vec<u8>) -> Bytes {
 }
 
 impl AuditHttp for FormTokens<'_> {
+    fn cookies_for(&self, url: &url::Url) -> Vec<(String, String)> {
+        self.inner.cookies_for(url)
+    }
+
     fn send<'b>(
         &'b self,
         request: Request,
@@ -407,6 +489,8 @@ mod tests {
             field: "csrf".into(),
             crawled: crawled.into(),
             lifetime: Arc::default(),
+            failed: AtomicU8::new(0),
+            fixed: AtomicBool::new(false),
         }
     }
 

@@ -175,6 +175,9 @@ const PROOF_WORDS: usize = 3;
 /// other requests of the old session go on.
 const SPARE_SLOT: usize = MAX_SESSIONS;
 
+/// How long a login that was just seen to hold is not checked again.
+const LOGIN_CONFIRMED: Duration = Duration::from_secs(1);
+
 tokio::task_local! {
     static SESSION_SLOT: usize;
 }
@@ -196,6 +199,8 @@ struct SessionSlot {
     last_reauth: Mutex<Option<Instant>>,
     /// When the session was last given up because a request hung in it.
     left: Mutex<Option<Instant>>,
+    /// When the check page last showed that the login still holds.
+    confirmed: Mutex<Option<Instant>>,
 }
 
 /// The scoped HTTP stack.
@@ -515,7 +520,9 @@ impl HttpStack {
                 };
             if !reauthed
                 && self.session.is_some()
-                && self.looks_logged_out(&response, redirected_to_login).await
+                && (self.looks_logged_out(&response, redirected_to_login).await
+                    || (self.sent_to_login(&response, &address, policy)
+                        && self.login_is_gone(epoch).await))
                 && self.try_reauth(epoch).await
             {
                 reauthed = true;
@@ -568,15 +575,47 @@ impl HttpStack {
     /// Login storm guard: a target that keeps answering "logged out" (broken
     /// session handling, lockout) is not logged in to again on every request.
     fn may_reauth(&self) -> bool {
+        if !self.reauth_is_due() {
+            return false;
+        }
+        *self.slot().last_reauth.lock().unwrap() = Some(Instant::now());
+        true
+    }
+
+    /// Whether the last automatic re-login is long enough ago for another.
+    fn reauth_is_due(&self) -> bool {
         let Some(runtime) = &self.session else {
             return false;
         };
         let min_gap = Duration::from_secs(runtime.cfg.reauth_min_interval_secs);
-        let mut last = self.slot().last_reauth.lock().unwrap();
-        if last.is_some_and(|t| t.elapsed() < min_gap) {
+        let last = *self.slot().last_reauth.lock().unwrap();
+        last.is_none_or(|t| t.elapsed() >= min_gap)
+    }
+
+    /// Whether a redirect that was not followed (attacks stop at the first
+    /// answer) points to the login page. Failed logins do that by themselves.
+    fn sent_to_login(&self, response: &Response, address: &url::Url, policy: &SendPolicy) -> bool {
+        !matches!(policy.redirect, RedirectPolicy::Follow)
+            && !self.is_login_url(address)
+            && redirect_location(response, address).is_some_and(|to| self.is_login_url(&to))
+    }
+
+    /// Whether the login really ended. A test payload can cause a redirect to
+    /// the login page too, so the configured `check_url` has the last word.
+    async fn login_is_gone(&self, epoch: u64) -> bool {
+        let _guard = self.login_lock.lock().await;
+        let slot = self.slot();
+        if slot.login_epoch.load(Ordering::Relaxed) != epoch {
+            return true;
+        }
+        let confirmed = *slot.confirmed.lock().unwrap();
+        if !self.reauth_is_due() || confirmed.is_some_and(|t| t.elapsed() < LOGIN_CONFIRMED) {
             return false;
         }
-        *last = Some(Instant::now());
+        if self.session_still_valid().await == Some(true) {
+            *slot.confirmed.lock().unwrap() = Some(Instant::now());
+            return false;
+        }
         true
     }
 
@@ -830,7 +869,12 @@ impl HttpStack {
 
     /// Cookies the session sends to `url`.
     pub fn cookies_for(&self, url: &url::Url) -> Vec<(String, String)> {
-        let header = self.slot().cookies.lock().unwrap().apply(url, None, true);
+        let header = self
+            .slot()
+            .cookies
+            .lock()
+            .unwrap()
+            .apply(url, None, true, &[]);
         header
             .unwrap_or_default()
             .split("; ")
@@ -1159,12 +1203,12 @@ impl HttpStack {
             } else {
                 None
             };
-            let cookie_header =
-                self.slot()
-                    .cookies
-                    .lock()
-                    .unwrap()
-                    .apply(&dest, request.header("cookie"), trusted);
+            let cookie_header = self.slot().cookies.lock().unwrap().apply(
+                &dest,
+                request.header("cookie"),
+                trusted,
+                request.tampered_cookies(),
+            );
             let mut parts = hyper::http::Request::builder()
                 .method(request.parsed().method.as_str())
                 .uri(uri);
@@ -1322,11 +1366,23 @@ impl HttpStack {
             }
         };
         // Store session cookies before logging: every hop (including login and
-        // redirect legs) contributes its Set-Cookie to the jar.
+        // redirect legs) contributes its Set-Cookie to the jar. They belong to
+        // the address asked for: a request that asks the server for a page of
+        // another host carries no cookies, and the new session it is given
+        // must not replace the scan's own.
         {
+            let asked = absolute_uri_from_target(&request.url, &request.parsed().target)
+                .ok()
+                .and_then(|uri| url::Url::parse(&uri).ok());
+            let asked = asked.as_ref().unwrap_or(&request.url);
             let mut jar = self.slot().cookies.lock().unwrap();
             for set_cookie in response.headers_all("set-cookie") {
-                jar.store_set_cookie(&request.url, set_cookie);
+                // Do not let the answer to a test payload change the session.
+                let name = set_cookie.split('=').next().unwrap_or("").trim();
+                if request.tampered_cookies().iter().any(|t| t == name) {
+                    continue;
+                }
+                jar.store_set_cookie(asked, set_cookie);
             }
         }
         self.log_exchange(request, Some(response.clone()), &policy.label);
@@ -2376,6 +2432,10 @@ impl<'a> StackAuditHttp<'a> {
 }
 
 impl vane_core::active::AuditHttp for StackAuditHttp<'_> {
+    fn cookies_for(&self, url: &url::Url) -> Vec<(String, String)> {
+        self.stack.cookies_for(url)
+    }
+
     fn send<'b>(
         &'b self,
         request: vane_core::Request,
@@ -2663,6 +2723,15 @@ mod tests {
                                 "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                             }
                         }
+                        "/area" | "/always" => {
+                            let authed = header_value(&head, "cookie")
+                                .is_some_and(|c| c.contains(&format!("sid=s{current}")));
+                            if authed && path == "/area" {
+                                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\narea".to_string()
+                            } else {
+                                "HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                        }
                         _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                     };
                     let _ = stream.write_all(response.as_bytes()).await;
@@ -2788,6 +2857,77 @@ mod tests {
         assert_eq!(response.status(), 200, "retry after re-login must succeed");
         assert_eq!(state.logins(), 2, "exactly one re-login");
         assert!(stack.session_info().is_some_and(|info| info.authenticated));
+    }
+
+    #[tokio::test]
+    async fn asking_for_another_host_does_not_replace_the_session() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut number = 0;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (head, _) = read_http(&mut stream).await;
+                let mut set = String::new();
+                if header_value(&head, "cookie").is_none() {
+                    number += 1;
+                    set = format!("Set-Cookie: sid=s{number}; path=/\r\n");
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\n{set}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        let cfg = cfg_no_throttle();
+        let stack = HttpStack::new(&cfg).unwrap();
+        let policy = SendPolicy::from_config(&cfg);
+        let url: url::Url = format!("{base}/").parse().unwrap();
+        stack
+            .send(Request::get(url.clone()), &policy)
+            .await
+            .unwrap();
+        let own = vec![("sid".to_string(), "s1".to_string())];
+        assert_eq!(stack.cookies_for(&url), own);
+
+        let raw = "GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let request = Request::from_raw(url.clone(), Bytes::from(raw));
+        let answer = stack.send(request, &policy).await.unwrap();
+        assert!(answer
+            .header("set-cookie")
+            .is_some_and(|c| c.contains("s2")));
+        assert_eq!(stack.cookies_for(&url), own);
+    }
+
+    #[tokio::test]
+    async fn a_lost_login_is_noticed_without_following_the_redirect() {
+        let (base, state) = auth_server().await;
+        let mut cfg = session_cfg(&base);
+        cfg.session.check_url = Some(format!("{base}/"));
+        let stack = HttpStack::new(&cfg).unwrap();
+        assert!(stack.login().await.unwrap().authenticated);
+        let mut policy = SendPolicy::from_config(&cfg);
+        policy.redirect = RedirectPolicy::AuditOnlyFirst;
+        let get = |path: &str| Request::get(format!("{base}{path}").parse().unwrap());
+
+        // A page that always redirects to the login does not mean it is lost.
+        for _ in 0..3 {
+            let response = stack.send(get("/always"), &policy).await.unwrap();
+            assert_eq!(response.status(), 302);
+        }
+        assert_eq!(state.logins(), 1);
+
+        state.expire();
+        tokio::time::sleep(LOGIN_CONFIRMED).await;
+        let (one, two, three) = tokio::join!(
+            stack.send(get("/area"), &policy),
+            stack.send(get("/area"), &policy),
+            stack.send(get("/area"), &policy),
+        );
+        for response in [one, two, three] {
+            assert_eq!(response.unwrap().status(), 200);
+        }
+        assert_eq!(state.logins(), 2, "one login for all of them");
     }
 
     #[tokio::test]

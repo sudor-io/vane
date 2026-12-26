@@ -12,9 +12,9 @@ pub mod sitemap;
 use futures::StreamExt;
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
-use vane_core::http::{HttpExchange, Request};
+use vane_core::http::{HttpExchange, Request, Response};
 use vane_core::ScanConfig;
-use vane_http::{HttpStack, SendPolicy};
+use vane_http::{HttpStack, SendError, SendPolicy};
 
 /// A crawled page.
 #[derive(Debug, Clone)]
@@ -495,7 +495,7 @@ async fn crawl_from(
             };
             let key = request_key(&request);
             in_flight.push_back(async move {
-                let result = stack.send_to(request.clone(), policy).await;
+                let (request, result) = send_accepted(request, stack, policy).await;
                 (request, depth, key, result)
             });
         }
@@ -663,6 +663,37 @@ async fn crawl_from(
         errors,
         unvisited: queue.len() + failed.len(),
     }
+}
+
+/// Send `request`. If the server refuses the values guessed for its fields,
+/// send it with numbers there, and keep that version if it is accepted: probes
+/// built on a request that is always refused reach no code of the page.
+async fn send_accepted(
+    request: Request,
+    stack: &HttpStack,
+    policy: &SendPolicy,
+) -> (Request, Result<(Response, url::Url), SendError>) {
+    let refused = |response: &Response| matches!(response.status(), 400 | 422);
+    let mut result = stack.send_to(request.clone(), policy).await;
+    // Some applications fail when two requests of a session overlap.
+    if result.as_ref().is_ok_and(|(r, _)| r.status() == 500) {
+        let second = stack.send_to(request.clone(), policy).await;
+        if second.as_ref().is_ok_and(|(r, _)| r.status() != 500) {
+            result = second;
+        }
+    }
+    if result.as_ref().is_ok_and(|(response, _)| refused(response)) {
+        if let Some(other) = links::with_numbers(&request) {
+            let second = stack.send_to(other.clone(), policy).await;
+            if second
+                .as_ref()
+                .is_ok_and(|(response, _)| !refused(response))
+            {
+                return (other, second);
+            }
+        }
+    }
+    (request, result)
 }
 
 /// The operations of the GraphQL service at `url`; none if there is no such

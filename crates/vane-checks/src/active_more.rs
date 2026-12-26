@@ -4,6 +4,7 @@
 //! |---|---|---|
 //! | `cmdi.echo` | shell arithmetic echoed back (`;echo vc$((a*b))vc`, `set /a`) | computed product present (payload carries only operands) |
 //! | `cmdi.time` | `sleep` / `ping` delays | delay scales across short/zero/long probes |
+//! | `cmdi.second_step` | the same, run by a later request that reads what this one stored | computed product on the later page |
 //! | `crlf.header_injection` | encoded CR/LF + header line | injected header present in the parsed response |
 //! | `host.header_injection` | `X-Forwarded-Host` and raw `Host` override | canary host in `Location` or absolute URLs, absent from baseline |
 //! | `nosqli.operator` | MongoDB-style operator objects / `name[$ne]` | operator behaves like a query predicate (differential), or a NoSQL error |
@@ -13,6 +14,7 @@
 
 use bytes::Bytes;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use vane_core::active::{ActiveCheck, ActiveCheckContext};
 use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
@@ -39,6 +41,7 @@ pub fn more_active_checks() -> Vec<Box<dyn ActiveCheck>> {
     vec![
         Box::new(CmdiEcho),
         Box::new(CmdiTime),
+        Box::new(CmdiSecondStep::default()),
         Box::new(CrlfInjection),
         Box::new(HostHeaderInjection),
         Box::new(NoSqlInjection),
@@ -240,6 +243,162 @@ impl ActiveCheck for CmdiTime {
                 f.parameter = Some(ip.name.clone());
                 f.evidence = proof.evidence;
                 return vec![f];
+            }
+            vec![]
+        })
+    }
+}
+
+/// A value is stored by one request, and a command is built from it by
+/// another. The application may check the value and remove a bad one, but
+/// between storing and removing it a second request can already use it.
+#[derive(Default)]
+struct CmdiSecondStep {
+    races: AtomicU32,
+}
+
+/// Parameters for which overlapping requests are tried, in one scan.
+const RACES: u32 = 10;
+const RACE_ROUNDS: usize = 8;
+
+impl CmdiSecondStep {
+    /// Pages that may use what `base` stores: this address without its
+    /// parameters, and its neighbours.
+    fn later_pages(ctx: &ActiveCheckContext<'_>, base: &Request) -> Vec<Request> {
+        let mut plain = base.url.clone();
+        plain.set_query(None);
+        let mut pages = Vec::new();
+        if base.parsed().method.eq_ignore_ascii_case("GET") {
+            pages.push(plain);
+        }
+        let mut near = ctx.stored.map_or(vec![], |s| s.near(&base.url));
+        near.sort_by_key(|url| url.query().is_some());
+        for url in near {
+            if url != base.url && !pages.contains(&url) {
+                pages.push(url);
+            }
+        }
+        pages.truncate(3);
+        pages.into_iter().map(Request::get).collect()
+    }
+}
+
+impl ActiveCheck for CmdiSecondStep {
+    fn id(&self) -> &str {
+        "cmdi.second_step"
+    }
+    fn phase(&self) -> Phase {
+        // What it stores stays there.
+        Phase::A3
+    }
+    fn scope(&self) -> CheckScope {
+        CheckScope::InsertionPoint
+    }
+    fn issue_def_id(&self) -> u32 {
+        CMDI_DEF
+    }
+    fn run<'a>(&'a self, ctx: &'a ActiveCheckContext<'a>) -> Fut<'a> {
+        Box::pin(async move {
+            let base = &ctx.exchange.request;
+            let stores =
+                !base.parsed().method.eq_ignore_ascii_case("GET") || base.query_pairs().len() > 1;
+            let kinds = [
+                InsertionKind::ParamUrl,
+                InsertionKind::ParamBody,
+                InsertionKind::ParamJson,
+                InsertionKind::ParamMultipart,
+            ];
+            let Some(ip) = ctx.insertion_point.filter(|ip| kinds.contains(&ip.kind)) else {
+                return vec![];
+            };
+            let o = original(ip);
+            if !stores || (!o.is_empty() && o.bytes().all(|b| b.is_ascii_digit())) {
+                return vec![];
+            }
+            // A plain word first: does any other page show it afterwards?
+            let word = crate::active_logic::unique();
+            let request = |value: &str| ip.build_request(base, &encode_splice(ip, value));
+            if ctx.http.send(request(&word)).await.is_err() {
+                return vec![];
+            }
+            let mut later = None;
+            for page in Self::later_pages(ctx, base) {
+                let shown = ctx.http.send(page.clone()).await;
+                if shown.is_ok_and(|r| r.body_contains(word.as_bytes())) {
+                    later = Some(page);
+                    break;
+                }
+            }
+            let Some(later) = later else {
+                return vec![];
+            };
+            let (a, b) = operands(ip, 0x7374);
+            let marker = format!("vc{}vc", a * b);
+            let echo = format!("echo vc$(({a}*{b}))vc");
+            let found = |payload: &str,
+                         overlapping: bool,
+                         sent: HttpExchange,
+                         seen: HttpExchange| {
+                let how = match overlapping {
+                    false => "right afterwards",
+                    true => "sent at the same moment, before the application had removed the value again",
+                };
+                let mut f = ctx.finding(
+                    CMDI_DEF,
+                    format!(
+                        "The value of parameter '{}' is stored, and a later request runs it as part of a Unix command: after '{}' was submitted, {} ({how}) showed the computed result {marker}, which only command execution can produce (the payload carries only the operands).",
+                        ip.name,
+                        payload.escape_debug(),
+                        later.url,
+                    ),
+                    Confidence::Certain,
+                );
+                f.severity = Severity::High;
+                f.parameter = Some(ip.name.clone());
+                f.evidence = vec![sent, seen];
+                vec![f]
+            };
+            let payloads = [
+                format!("1$({echo})"),
+                format!("1;{echo};"),
+                format!("1';{echo};'"),
+                format!("1\";{echo};\""),
+            ];
+            for payload in &payloads {
+                let probe = request(payload);
+                let Ok(answer) = ctx.http.send(probe.clone()).await else {
+                    continue;
+                };
+                let Ok(shown) = ctx.http.send(later.clone()).await else {
+                    continue;
+                };
+                if shown.body_contains(marker.as_bytes()) {
+                    let sent = HttpExchange::observed(probe, answer);
+                    let seen = HttpExchange::observed(later.clone(), shown);
+                    return found(payload, false, sent, seen);
+                }
+            }
+            if self.races.fetch_add(1, Ordering::Relaxed) >= RACES {
+                return vec![];
+            }
+            let payload = &payloads[0];
+            for _ in 0..RACE_ROUNDS {
+                let probe = request(payload);
+                let (answer, first, second) = futures::join!(
+                    ctx.http.send(probe.clone()),
+                    ctx.http.send(later.clone()),
+                    ctx.http.send(later.clone()),
+                );
+                let Ok(answer) = answer else { continue };
+                // The result may also be kept, and shown from now on.
+                let after = ctx.http.send(later.clone()).await;
+                for shown in [first, second, after].into_iter().flatten() {
+                    if shown.body_contains(marker.as_bytes()) {
+                        let sent = HttpExchange::observed(probe, answer);
+                        let seen = HttpExchange::observed(later.clone(), shown);
+                        return found(payload, true, sent, seen);
+                    }
+                }
             }
             vec![]
         })

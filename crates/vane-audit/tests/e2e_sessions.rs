@@ -158,6 +158,75 @@ async fn probes_carry_a_current_form_token() {
     assert_eq!(hit, ["/once", "/session"], "{messages}");
 }
 
+#[tokio::test]
+async fn a_form_page_that_stops_answering_does_not_hold_up_every_probe() {
+    // How often the form was asked for, and how often it was sent.
+    let asked = Arc::new(Mutex::new((0, 0)));
+    let count = asked.clone();
+    let site = serve(move |r| {
+        let mut n = count.lock().unwrap();
+        match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/") => page("200 OK", "", "<a href=/edit>1</a>"),
+            ("GET", "/edit") => {
+                n.0 += 1;
+                match n.0 {
+                    1 => page("200 OK", "", "<form method=post action=/save><input type=hidden name=csrf value=9f86d081884c7d659a2feaa0c55ad015><input name=note value=hello></form>"),
+                    _ => page("200 OK", "", "busy"),
+                }
+            }
+            ("POST", "/save") => {
+                n.1 += 1;
+                let note = r.params.get("note").cloned().unwrap_or_default();
+                page("200 OK", "", &format!("<p>Saved: {note}</p>"))
+            }
+            _ => page("404 Not Found", "", "none"),
+        }
+    })
+    .await;
+    let (findings, messages) = scan(site, ScanConfig::default()).await;
+    let hit = |f: &&Finding| f.issue_def_id == REFLECTED_XSS && f.url.path() == "/save";
+    assert!(findings.iter().any(|f| hit(&f)), "{messages}");
+    let (read, sent) = *asked.lock().unwrap();
+    assert!(read < sent, "form read {read} times for {sent} submissions");
+}
+
+/// A token that did not change is not read again after each rejected probe.
+#[tokio::test]
+async fn rejected_probes_do_not_ask_for_the_same_token_again() {
+    // How often each form was asked for: `/strict` rejects many probes,
+    // `/lenient` none.
+    let asked = Arc::new(Mutex::new(HashMap::<String, i32>::new()));
+    let count = asked.clone();
+    let site = serve(move |r| {
+        let form = |name: &str| {
+            format!("<form method=post action=/{name}/save><input type=hidden name=csrf value=9f86d081884c7d659a2feaa0c55ad015><input name=note value=hello></form>")
+        };
+        match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/") => page("200 OK", "", "<a href=/strict>1</a><a href=/lenient>2</a>"),
+            ("GET", "/strict" | "/lenient") => {
+                *count.lock().unwrap().entry(r.path.clone()).or_default() += 1;
+                page("200 OK", "", &form(&r.path[1..]))
+            }
+            ("POST", "/strict/save" | "/lenient/save") => {
+                let note = r.params.get("note").cloned().unwrap_or_default();
+                let bad = note.contains(['.', '\'', '|', ';']);
+                match bad && r.path.starts_with("/strict") {
+                    true => page("403 Forbidden", "", "not allowed"),
+                    false => page("200 OK", "", &format!("<p>Saved: {note}</p>")),
+                }
+            }
+            _ => page("404 Not Found", "", "none"),
+        }
+    })
+    .await;
+    let (findings, messages) = scan(site, ScanConfig::default()).await;
+    let hit = |f: &&Finding| f.issue_def_id == REFLECTED_XSS && f.url.path() == "/strict/save";
+    assert!(findings.iter().any(|f| hit(&f)), "{messages}");
+    let asked = asked.lock().unwrap();
+    let extra = asked["/strict"] - asked["/lenient"];
+    assert!(extra <= 5, "{asked:?}");
+}
+
 /// Two customers and their orders. `/order/…` does not check the owner;
 /// `/invoice/…` does; `/news` is for everybody but linked for one only.
 async fn shop() -> url::Url {

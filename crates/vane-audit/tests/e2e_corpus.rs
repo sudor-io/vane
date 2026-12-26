@@ -2,7 +2,9 @@
 //! plus direct check execution against a live HTTP fixture (SQLi boolean/time,
 //! JWT weak/unverified, CORS, HTTP PUT, disclosure, GraphQL, SSTI/SSI OAST).
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -405,8 +407,14 @@ async fn active_fixture() -> String {
                         )
                     }
                     "/sqli-time" => resp_with(200, "OK", &[("Content-Type", "text/plain")], "ok"),
-                    "/jwt" | "/jwt-unverified" => {
-                        resp_with(200, "OK", &[("Content-Type", "text/plain")], "ok")
+                    "/jwt" => resp_with(200, "OK", &[("Content-Type", "text/plain")], "ok"),
+                    // Reads the claims and never looks at the signature.
+                    "/jwt-unverified" => {
+                        let body = match param("t").starts_with("eyJ") {
+                            true => "your orders: three books",
+                            false => "please log in first",
+                        };
+                        resp_with(200, "OK", &[("Content-Type", "text/plain")], body)
                     }
                     "/cors-any" => {
                         if origin == "https://vane-cors-probe.invalid" {
@@ -683,7 +691,138 @@ async fn jwt_checks_detect_weak_hmac_and_unverified_signature() {
         "{}",
         findings[0].detail
     );
-    assert_eq!(findings[0].evidence.len(), 2);
+    assert_eq!(findings[0].evidence.len(), 3);
+
+    // A page that is the same for everybody proves nothing.
+    let ex = exchange_for(&stack, &policy, format!("{base}/jwt?t={WEAK_JWT}")).await;
+    let findings = run_request_check("jwt.unverified", &ex, &cfg, &audit_http, None).await;
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+/// `/stored`: a cache keeps the user's page under any address ending in .css.
+/// `/live`: such an address is answered anew each time, in similar words.
+/// `/header`: stored too, open to everybody, but a header changes it.
+async fn caching_site() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut kept: HashMap<String, String> = HashMap::new();
+        let mut number = 1000;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let target = head.split(' ').nth(1).unwrap_or("/").to_string();
+            number += 1;
+            let known = head.contains("session=1");
+            let body = match kept.get(&target) {
+                Some(page) if !target.starts_with("/live") => page.clone(),
+                _ if target.starts_with("/header") => {
+                    let own = head.to_lowercase().contains("x-forwarded-host");
+                    format!(
+                        "scripts come from {}",
+                        if own { "here" } else { "elsewhere, far away" }
+                    )
+                }
+                None if !known => "please log in".to_string(),
+                _ => format!("welcome back, your ticket is {number}"),
+            };
+            if known && target.ends_with(".css") {
+                kept.insert(target, body.clone());
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn cache_deception_needs_the_stored_page_itself() {
+    let base = caching_site().await;
+    let cfg = fast_config();
+    let stack = HttpStack::new(&cfg).unwrap();
+    let policy = SendPolicy::from_config(&cfg);
+    let audit_http = StackAuditHttp::new(&stack, policy.clone());
+    for (path, expected) in [("/stored", 1), ("/live", 0), ("/header", 0)] {
+        let url: url::Url = format!("{base}{path}").parse().unwrap();
+        let raw = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nCookie: session=1\r\nX-Forwarded-Host: a\r\n\r\n",
+            url.authority()
+        );
+        let request = Request::from_raw(url, Bytes::from(raw.into_bytes()));
+        let response = stack.send(request.clone(), &policy).await.unwrap();
+        let ex = HttpExchange::observed(request, response);
+        let found = run_request_check("cache.deception", &ex, &cfg, &audit_http, None).await;
+        assert_eq!(found.len(), expected, "{path}: {found:?}");
+    }
+}
+
+/// A cache that tells pages apart by path and the parameter `banner` only, in
+/// front of pages that build addresses from `X-Forwarded-Host`.
+async fn poisonable_site() -> (String, Arc<Mutex<HashMap<String, String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let kept: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    let shared = kept.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let url: url::Url = format!("http://t{}", head.split(' ').nth(1).unwrap_or("/"))
+                .parse()
+                .unwrap();
+            let banner = url.query_pairs().find(|(n, _)| n == "banner");
+            let key = format!("{}|{}", url.path(), banner.map(|b| b.1).unwrap_or_default());
+            let host = head
+                .lines()
+                .find_map(|l| {
+                    l.to_lowercase()
+                        .strip_prefix("x-forwarded-host: ")
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "cdn.example".into());
+            let (state, body) = match shared.lock().unwrap().entry(key) {
+                Entry::Occupied(page) => ("HIT", page.get().clone()),
+                Entry::Vacant(place) => (
+                    "MISS",
+                    place.insert(format!("<script src=//{host}/a.js>")).clone(),
+                ),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nX-Cache-Status: {state}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    (base, kept)
+}
+
+#[tokio::test]
+async fn cache_poisoning_is_tested_where_no_visitor_gets_the_probe() {
+    let (base, kept) = poisonable_site().await;
+    let cfg = fast_config();
+    let stack = HttpStack::new(&cfg).unwrap();
+    let policy = SendPolicy::from_config(&cfg);
+    let audit_http = StackAuditHttp::new(&stack, policy.clone());
+    // Only the first address has a part the cache looks at.
+    for (path, expected) in [("/a?size=2&banner=x", 1), ("/b?size=2", 0), ("/c", 0)] {
+        let ex = exchange_for(&stack, &policy, format!("{base}{path}")).await;
+        // Forget the page, so that the first answer is not a stored one.
+        kept.lock().unwrap().clear();
+        let found = run_request_check("cache.poisoning", &ex, &cfg, &audit_http, None).await;
+        assert_eq!(found.len(), expected, "{path}: {found:?}");
+        let kept = kept.lock().unwrap();
+        for visited in ["/a|x", "/b|", "/c|"] {
+            let page = kept.get(visited).map(String::as_str).unwrap_or("");
+            assert!(!page.contains(".test"), "{path}: visitors get {page}");
+        }
+    }
 }
 
 struct FakeCorsHttp;

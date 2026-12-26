@@ -57,7 +57,11 @@
     fresh: () => {
       if (!document.body) return [];
       const known = new Set(found);
-      return clickable().filter(e => !known.has(e)).slice(0, 80).map(e => [found.push(e) - 1, label(e)]);
+      const fresh = clickable().filter(e => !known.has(e)).slice(0, 80);
+      // One of a row of like elements: a menu, whose entries replace what is shown.
+      const like = (a, b) => a.tagName === b.tagName &&
+        (a.parentElement === b.parentElement || (a.classList[0] && a.classList[0] === b.classList[0]));
+      return fresh.map(e => [found.push(e) - 1, label(e), fresh.filter(o => like(e, o)).length > 2]);
     },
     // Text boxes that only a script reads: no form sends them to the server.
     boxes: () => boxes().map(e => e.name || e.id || e.placeholder || "text box"),

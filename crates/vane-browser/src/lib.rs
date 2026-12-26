@@ -22,7 +22,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use vane_core::config::BrowserConfig;
-use vane_core::http::{Request, Response, ResponseMeta};
+use vane_core::http::{HttpExchange, Request, Response, ResponseMeta};
 use vane_crawl::{looks_destructive, looks_like_logout, request_key, CrawledPage, Scope};
 use vane_http::{HttpStack, SendPolicy};
 
@@ -107,6 +107,19 @@ fn kind(request: &Request) -> String {
     format!("{method} {}?{}", path.join("/"), names.join("&"))
 }
 
+/// Pictures, styles, fonts, and scripts: seeing another one is no reason to
+/// press more buttons.
+fn is_decoration(exchange: &HttpExchange) -> bool {
+    let response = exchange.response.as_ref();
+    let kind = response.and_then(|r| r.header("content-type"));
+    let kind = kind.unwrap_or("").to_ascii_lowercase();
+    ["image/", "font/", "audio/", "video/", "text/css"]
+        .iter()
+        .any(|k| kind.starts_with(k))
+        || kind.contains("javascript")
+        || kind.contains("font")
+}
+
 /// A button on the page: its number there, and what led to it.
 struct Button {
     index: u64,
@@ -114,11 +127,13 @@ struct Button {
     /// Labels of the buttons pressed before it appeared, and its own.
     path: String,
     depth: usize,
+    /// Pressing it probably replaces the buttons that belong to another entry.
+    in_menu: bool,
 }
 
 async fn fresh_buttons(tab: &mut Tab<'_>, path: &str, depth: usize) -> Result<Vec<Button>> {
     let found = tab.evaluate(&script("api.fresh()")).await?;
-    Ok(found
+    let mut buttons: Vec<Button> = found
         .as_array()
         .into_iter()
         .flatten()
@@ -129,9 +144,14 @@ async fn fresh_buttons(tab: &mut Tab<'_>, path: &str, depth: usize) -> Result<Ve
                 path: format!("{path}\n{label}"),
                 label,
                 depth,
+                in_menu: b[2] == true,
             })
         })
-        .collect())
+        .collect();
+    // The first entry of a menu is often shown already, and pressing the
+    // second replaces the buttons that belong to it.
+    buttons.sort_by_key(|b| b.in_menu);
+    Ok(buttons)
 }
 
 /// `#/login`, `#!/login`, and `#lesson/3` are pages of their own; `#top` is not.
@@ -296,6 +316,7 @@ async fn explore_page(
     depth: usize,
     max_depth: usize,
 ) -> Result<()> {
+    tracing::debug!("browser: opening {url}");
     let loaded = tab.goto(url.as_str()).await;
     collect(tab, shared, progress, depth, max_depth).await?;
     loaded?;
@@ -315,15 +336,14 @@ async fn explore_page(
         {
             continue;
         }
-        let kinds_before = {
+        {
             let mut p = progress.lock().unwrap();
             let clicked = p.clicked.entry(button.path.clone()).or_insert(0);
             if *clicked == CLICKS_PER_LABEL {
                 continue;
             }
             *clicked += 1;
-            p.kinds.len()
-        };
+        }
         let mut index = Some(button.index);
         if tab.evaluate("location.href").await? != here {
             tab.goto(url.as_str()).await?;
@@ -346,14 +366,14 @@ async fn explore_page(
             continue;
         };
         fill(tab, shared).await?;
-        let pressed = tab.act(&script(&format!("api.click({index})"))).await?;
+        let pressed = tab.press(&script(&format!("api.click({index})"))).await?;
         if pressed == false {
             continue; // replaced by something else in the meantime
         }
         presses += 1;
-        collect(tab, shared, progress, depth, max_depth).await?;
-        let learned = progress.lock().unwrap().kinds.len() > kinds_before;
+        let learned = collect(tab, shared, progress, depth, max_depth).await?;
         idle = if learned { 0 } else { idle + 1 };
+        tracing::debug!("browser: pressed {:?}, learned: {learned}", button.label);
         if button.depth < MENU_DEPTH && tab.evaluate("location.href").await? == here {
             // What a menu entry opened comes before the next entry replaces it.
             let opened = fresh_buttons(tab, &button.path, button.depth + 1).await?;
@@ -383,20 +403,24 @@ async fn fill(tab: &mut Tab<'_>, shared: &Shared<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Record what the page requested and what it shows now.
+/// Record what the page requested and what it shows now. Returns whether the
+/// page made a kind of request not seen before.
 async fn collect(
     tab: &mut Tab<'_>,
     shared: &Shared<'_>,
     progress: &Mutex<Progress>,
     depth: usize,
     max_depth: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let view = tab.evaluate(&script("api.look()")).await;
     let exchanges = tab.take_exchanges();
     let opened = std::mem::take(&mut tab.opened);
     let mut p = progress.lock().unwrap();
+    let mut learned = false;
     for exchange in exchanges {
-        p.kinds.insert(kind(&exchange.request));
+        if !is_decoration(&exchange) {
+            learned |= p.kinds.insert(kind(&exchange.request));
+        }
         if p.known.insert(request_key(&exchange.request)) {
             p.out.pages.push(CrawledPage {
                 exchange,
@@ -406,10 +430,10 @@ async fn collect(
     }
     let view = view?;
     let Some(at) = view["url"].as_str().and_then(|u| url::Url::parse(u).ok()) else {
-        return Ok(());
+        return Ok(learned);
     };
     if depth >= max_depth || !shared.on_target(&at) {
-        return Ok(());
+        return Ok(learned);
     }
     let links = view["links"].as_array().into_iter().flatten();
     let found = links
@@ -450,7 +474,7 @@ async fn collect(
             p.out.follow.push(request);
         }
     }
-    Ok(())
+    Ok(learned)
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ pub use config::{
     RedirectPolicy, RewriteConfig, RewriteDirection, RewritePart, RewriteRule, ScanConfig,
     ScopeConfig, SelectionConfig, SessionConfig,
 };
-pub use derive::derive_insertion_points;
+pub use derive::{derive_insertion_points, session_cookie_points};
 pub use http::{
     HttpExchange, HttpHeader, ParsedRequest, ParsedResponse, Request, Response, ResponseMeta,
 };

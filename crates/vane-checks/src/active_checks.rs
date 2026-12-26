@@ -13,7 +13,6 @@ pub fn all_active_checks() -> Vec<Box<dyn ActiveCheck>> {
         Box::new(SqlInjectionError),
         Box::new(FilePathTraversal),
         Box::new(OpenRedirect),
-        Box::new(JwtNoneAlg),
         Box::new(StoredXss),
     ];
     checks.extend(crate::injection::injection_checks());
@@ -21,6 +20,7 @@ pub fn all_active_checks() -> Vec<Box<dyn ActiveCheck>> {
     checks.extend(crate::smuggling::smuggling_checks());
     checks.extend(crate::active_extra::extra_active_checks());
     checks.extend(crate::active_more::more_active_checks());
+    checks.extend(crate::active_jwt::jwt_checks());
     checks.extend(crate::active_logic::logic_checks());
     checks
 }
@@ -91,9 +91,21 @@ impl ActiveCheck for ReflectedXss {
 
             // Step 1: plain canary → find reflection contexts.
             let probe = probe_request(ip, base, canary.as_bytes());
-            let Ok(resp) = ctx.http.send(probe.clone()).await else {
+            let Ok(mut resp) = ctx.http.send(probe.clone()).await else {
                 return vec![];
             };
+            // Data for a script may be a page for whoever follows a link.
+            let mut as_page = false;
+            if !renders_as_html(&resp) && resp.body_contains(canary.as_bytes()) {
+                if let Some(page) = probe.as_navigation() {
+                    if let Ok(answer) = ctx.http.send(page).await {
+                        as_page = renders_as_html(&answer);
+                        if as_page {
+                            resp = answer;
+                        }
+                    }
+                }
+            }
             // Validation may refuse plain text ("must contain a tag") while
             // letting markup through.
             let refused = matches!(resp.status(), 400 | 403 | 406 | 422)
@@ -133,7 +145,10 @@ impl ActiveCheck for ReflectedXss {
             // as live code (see `confirm_execution`).
             {
                 for (context, payload) in attempts {
-                    let probe = probe_request(ip, base, &payload);
+                    let mut probe = probe_request(ip, base, &payload);
+                    if as_page {
+                        probe = probe.as_navigation().unwrap_or(probe);
+                    }
                     let Ok(resp) = ctx.http.send(probe.clone()).await else {
                         continue;
                     };
@@ -423,6 +438,10 @@ const SQL_ERROR_PATTERNS: &[(&str, &str)] = &[
     // Java databases
     (r"syntax error in sql statement \x22", "H2"),
     (r"unexpected token: .{1,80} in statement \[", "HSQLDB"),
+    // Its own words, for applications that print only the message.
+    (r"malformed (binary |unicode |bit )?string: ", "HSQLDB"),
+    (r"malformed quoted identifier: ", "HSQLDB"),
+    (r"user lacks privilege or object not found: ", "HSQLDB"),
     (r"syntax error: encountered \x22", "Derby"),
     // Generic driver layers that only appear in database exceptions
     (r"\bbad sql grammar \[", "JDBC"),
@@ -858,6 +877,7 @@ mod sql_error_tests {
                 "H2",
             ),
             ("Unexpected token: X in statement [SELECT 1 X]", "HSQLDB"),
+            (r#"{"output" : "malformed string: 'vane''<br>"}"#, "HSQLDB"),
             (
                 r#"Syntax error: Encountered "x" at line 1, column 9."#,
                 "Derby",
@@ -1015,6 +1035,8 @@ async fn resolves_dot_segments(
     };
     let mut evidence = vec![ctx.exchange.clone()];
     let mut shown = String::new();
+    // The spelling of `/../` the application follows, found in round one.
+    let mut spelling = None;
     for round in 0..2 {
         // The second round runs with all other scan traffic paused.
         let quiet = match round {
@@ -1031,21 +1053,35 @@ async fn resolves_dot_segments(
             return None;
         }
         let made_up = format!("vanedir{round}");
-        let through = format!("{lead}{made_up}/../{rest}");
         let inside = format!("{lead}{made_up}/{rest}");
-        let mut ignore = baseline.ignore_with(&payload_tokens([through.as_str(), inside.as_str()]));
-        ignore.extend(encoding_residue());
+        let ignore = |through: &str| {
+            let mut ignore = baseline.ignore_with(&payload_tokens([through, inside.as_str()]));
+            ignore.extend(encoding_residue());
+            ignore
+        };
 
         let inside_request = probe_request(ip, base, inside.as_bytes());
         let inside_response = http.send(inside_request.clone()).await.ok()?;
-        if !baseline.different(&Fingerprint::of(&inside_response), &ignore) {
+        if !baseline.different(&Fingerprint::of(&inside_response), &ignore("")) {
             return None;
         }
-        let through_request = probe_request(ip, base, through.as_bytes());
-        let through_response = http.send(through_request.clone()).await.ok()?;
-        if !baseline.equivalent(&Fingerprint::of(&through_response), &ignore) {
-            return None;
+        let candidates = match spelling {
+            Some(found) => vec![found],
+            None => PARENT_SPELLINGS.iter().collect(),
+        };
+        let mut followed = None;
+        for candidate in candidates {
+            let (up, end) = candidate;
+            let through = format!("{lead}{made_up}{up}{rest}{}", end.replace("{file}", rest));
+            let request = probe_request(ip, base, through.as_bytes());
+            let response = http.send(request.clone()).await.ok()?;
+            if baseline.equivalent(&Fingerprint::of(&response), &ignore(&through)) {
+                followed = Some((candidate, through, request, response));
+                break;
+            }
         }
+        let (candidate, through, through_request, through_response) = followed?;
+        spelling = Some(candidate);
         if round == 0 {
             shown = format!(
                 "'{through}' returned the same content as '{orig}', while '{inside}' did not"
@@ -1072,6 +1108,19 @@ async fn resolves_dot_segments(
     f.evidence = evidence;
     Some(f)
 }
+
+/// Ways to write `/../`, and what follows the file name. Filters often look
+/// for `../` or `..` in the address as it was sent, or for the allowed name
+/// anywhere in the value, also behind a NUL byte.
+const PARENT_SPELLINGS: &[(&str, &str)] = &[
+    ("/../", ""),
+    ("/..%2f", ""),
+    ("/%2e%2e/", ""),
+    ("/%2e%2e%2F", ""),
+    ("/....//", ""),
+    ("/..%252f", ""),
+    ("/%2e%2e/", "%00{file}"),
+];
 
 /// Traversal / file-inclusion payloads: relative (deep enough for any
 /// realistic web root), absolute, filter-evasion variants, and Windows.
@@ -1316,7 +1365,7 @@ mod redirect_tests {
     }
 }
 
-// ----------------------------------------------------------------- JWT none
+// ---------------------------------------------------------------------- JWT
 
 /// Decode JWT parts (no signature verification — inspection only).
 pub fn jwt_parts(token: &str) -> Option<(serde_json::Value, serde_json::Value)> {
@@ -1339,92 +1388,6 @@ pub(crate) fn b64_decode_json(s: &str) -> Option<serde_json::Value> {
 pub(crate) fn b64_encode_json(v: &serde_json::Value) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string().as_bytes())
-}
-
-struct JwtNoneAlg;
-impl ActiveCheck for JwtNoneAlg {
-    fn id(&self) -> &'static str {
-        "jwt.none"
-    }
-    fn phase(&self) -> Phase {
-        Phase::A1
-    }
-    fn scope(&self) -> CheckScope {
-        CheckScope::Request
-    }
-    fn issue_def_id(&self) -> u32 {
-        2099457
-    }
-
-    fn run<'a>(
-        &'a self,
-        ctx: &'a ActiveCheckContext<'a>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Finding>> + Send + 'a>> {
-        Box::pin(async move {
-            // Find JWT-shaped values in query params and cookies.
-            let candidates: Vec<String> = {
-                let mut v: Vec<String> = ctx
-                    .exchange
-                    .request
-                    .query_pairs()
-                    .into_iter()
-                    .map(|(_, val)| val)
-                    .collect();
-                if let Some(cookie) = ctx.exchange.request.header("cookie") {
-                    v.extend(
-                        cookie
-                            .split(';')
-                            .filter_map(|c| c.split_once('=').map(|(_, x)| x.trim().to_string())),
-                    );
-                }
-                v.retain(|t| t.split('.').count() == 3 && t.len() > 20);
-                v
-            };
-            let mut findings = Vec::new();
-            for token in candidates {
-                let Some((header, payload)) = jwt_parts(&token) else {
-                    continue;
-                };
-                if header.get("alg").and_then(|a| a.as_str()) != Some("HS256") {
-                    continue;
-                }
-                // Forge: alg=none, drop signature.
-                let mut new_header = header.clone();
-                new_header["alg"] = serde_json::json!("none");
-                let forged = format!(
-                    "{}.{}.x",
-                    b64_encode_json(&new_header),
-                    b64_encode_json(&payload)
-                );
-                // Send the forged token in every position the original appeared.
-                let mut probe = ctx.exchange.request.clone();
-                let raw = String::from_utf8_lossy(probe.raw()).replace(&token, &forged);
-                probe = Request::from_raw(probe.url.clone(), bytes::Bytes::from(raw.into_bytes()));
-                let Ok(resp) = ctx.http.send(probe.clone()).await else {
-                    continue;
-                };
-                // Accepted if not rejected: 401/403 = still verified; anything else = accepted.
-                if resp.status() != 401 && resp.status() != 403 {
-                    let mut f = ctx.finding(
-                        self.issue_def_id(),
-                        format!(
-                            "A token with alg=none (signature dropped) was accepted by the endpoint (status {}).",
-                            resp.status()
-                        ),
-                        Confidence::Firm,
-                    );
-                    f.severity = Severity::High;
-                    f.evidence = vec![
-                        ctx.exchange.clone(),
-                        vane_core::http::HttpExchange::observed(probe, resp),
-                    ];
-                    findings.push(f);
-                    break;
-                }
-            }
-            findings
-        })
-    }
 }
 
 #[cfg(test)]

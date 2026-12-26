@@ -15,8 +15,8 @@ seeding, resumable storage, and CI-ready reporting.
 
 **Experimental public preview — v0.1.0 (pre-1.0).**
 
-The repository contains a 14-crate Rust workspace, 90 built-in checks (35
-passive and 55 active) backed by 85 issue definitions, and a workspace test
+The repository contains a 14-crate Rust workspace, 93 built-in checks (35
+passive and 58 active) backed by 87 issue definitions, and a workspace test
 suite with 459 tests. The CI workflow runs formatting, clippy, workspace tests,
 and a release build, and builds the program on Windows.
 
@@ -41,7 +41,7 @@ The CLI, configuration schema, and library APIs may change before 1.0.
 - **Access control with two accounts** — pages of one account are requested as
   a second one to find records that are not checked for their owner. Optionally
   it is also tested whether the second account can change them.
-- **Passive and active auditing** — 90 built-in checks covering header and
+- **Passive and active auditing** — 93 built-in checks covering header and
   cookie hygiene, content security policy, CORS, credentials, JWT, reflected
   and stored XSS, error/boolean/time-based SQL injection, path traversal, open
   redirects, template and expression injection, GraphQL introspection and

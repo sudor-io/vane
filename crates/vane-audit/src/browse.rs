@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use vane_browser::DomFinding;
 use vane_core::check::Catalog;
 use vane_core::issue::{Confidence, Finding, Severity};
-use vane_core::ScanConfig;
+use vane_core::{Request, ScanConfig};
 use vane_crawl::{crawl_on, CrawlLimits, CrawlResult, SiteMap};
 use vane_http::{HttpStack, SendPolicy};
 
@@ -54,15 +54,25 @@ pub async fn extend(
         explored.follow.len()
     ));
     *opened = explored.visited;
+    // The page limit is for what the crawler fetches. The browser has a limit
+    // of its own, and most of what it loads are scripts and images: counted
+    // here, they would leave no room for the forms it found.
+    let max_pages = limits.max_pages;
+    let limits = CrawlLimits {
+        max_pages: max_pages + explored.pages.len(),
+        ..limits.clone()
+    };
+    let mut follow = explored.follow;
+    follow.sort_by_key(|request| !takes_input(request));
     let mut pages = std::mem::take(&mut result.sitemap.pages);
     pages.extend(explored.pages);
     let more = crawl_on(
         target.clone(),
-        explored.follow,
+        follow,
         SiteMap::from_pages(pages),
         stack,
         policy,
-        limits,
+        &limits,
         |page| {
             on_progress(format!(
                 "fetched {} (depth {})",
@@ -74,7 +84,15 @@ pub async fn extend(
     result.sitemap = more.sitemap;
     result.errors.extend(more.errors);
     result.unvisited += more.unvisited;
+    if more.unvisited > 0 {
+        on_progress(crate::limit_note(more.unvisited, max_pages));
+    }
     result
+}
+
+/// Whether a request sends something worth testing, unlike a plain link.
+fn takes_input(request: &Request) -> bool {
+    !request.parsed().method.eq_ignore_ascii_case("GET") || request.url.query().is_some()
 }
 
 /// Test the pages for DOM-based cross-site scripting.

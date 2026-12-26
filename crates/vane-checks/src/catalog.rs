@@ -131,12 +131,12 @@ mod tests {
         let passive = crate::checks::all_checks().len();
         let active = crate::active_checks::all_active_checks().len();
         assert_eq!(passive, 35);
-        assert_eq!(active, 55);
+        assert_eq!(active, 58);
         assert!(
             passive + active >= 60,
             "expected >= 60 built-in checks, got {passive} passive + {active} active"
         );
-        assert_eq!(TomlCatalog::embedded().all().len(), 85);
+        assert_eq!(TomlCatalog::embedded().all().len(), 87);
     }
 
     #[test]

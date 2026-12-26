@@ -171,7 +171,7 @@ can enable the underlying phase directly.
 | `1052448` | Expression language injection | A2 / A3 | Light (A2), Medium (A3 OAST) | Arithmetic evaluation in expression-language syntaxes (`A2`) and Java object-graph OGNL/SpEL evaluation confirmed by callback (`A3`). |
 | `3146256` | External service interaction (HTTP) | A2 | Light with OAST | Server-side request forgery or other server-initiated HTTP requests confirmed by an HTTP callback. |
 | `1049600` | XML external entity injection | A2 | Light | External entity resolution in XML request bodies, and in form or JSON requests resent as XML, confirmed in-band (local file contents returned) or by a callback with OAST. Endpoints that only take POST are tried with a minimal XML document. |
-| `1048832` | OS command injection | A2 / A3 / A4 | Light (A2), Medium (A3/A4) | Echoed arithmetic output (`A2`), an HTTP callback (`A3`), or a scaling `sleep`/`ping` delay (`A4`). |
+| `1048832` | OS command injection | A2 / A3 / A4 | Light (A2), Medium (A3/A4) | Echoed arithmetic output (`A2`), the same output on a later page that runs what was stored (`A3`), an HTTP callback (`A3`), or a scaling `sleep`/`ping` delay (`A4`). |
 | `9000420` | HTTP response header injection | A2 | Light | Encoded CR/LF sequences that create a new response header. |
 | `9000421` | Host header injection | A2 | Light | `Host` or forwarding headers reflected into redirects or absolute URLs. |
 | `9000423` | NoSQL injection | A2 | Light | Operator objects (`{"$ne": …}` / `name[$ne]=`) that change query results reproducibly, or NoSQL error signatures. |
@@ -191,9 +191,10 @@ can enable the underlying phase directly.
 
 | Rule ID | Finding name | Phase | Minimum profile | What it evaluates |
 |---:|---|---|---|---|
-| `2099457` | JWT none algorithm supported | A1 | Light | Whether an observed bearer token can be replaced with an unsigned token using `alg=none` and still be accepted. |
-| `2099459` | JWT weak HMAC secret | A1 | Light | Whether an `HS256` token is signed with a common weak secret. |
-| `9000304` | JWT signature not verified | A1 | Light | Whether a modified JWT with an invalid signature is still accepted. |
+| `2099457` | JWT none algorithm supported | A1 | Light | Whether a token with changed claims and `alg=none` gets the page of the genuine token, while a wrongly signed one does not. |
+| `2099459` | JWT weak HMAC secret | A1 | Light | Whether an `HS256`, `HS384`, or `HS512` token is signed with a common or empty secret. Checked offline, also for tokens that a page returns. |
+| `9000304` | JWT signature not verified | A1 | Light | Whether a token with changed claims and an invalid or empty signature is still accepted. |
+| `9000439` | JWT accepted with a key chosen by the sender | A1 | Light | Whether a token is accepted that brings its own public key (`jwk`), names an empty file as key (`kid`), or is signed with the site's published public key as a shared secret. |
 | `2098689` | Cross-origin resource sharing: arbitrary origin trusted | A1 | Light | Whether an arbitrary attacker-chosen origin is reflected with credentials allowed. |
 | `9000305` | Cross-origin resource sharing: all subdomains trusted | A1 | Light | Whether a sibling subdomain origin is trusted with credentials. |
 | `9000306` | Cross-origin resource sharing: null origin trusted | A1 | Light | Whether `Origin: null` is trusted with credentials. |
@@ -203,6 +204,7 @@ can enable the underlying phase directly.
 | `9000430` | Dangerous file upload | A3 | Medium | Whether an uploaded file is run by the server, or served in a way that runs scripts in the visitor's browser. |
 | `9000431` | Guessable session identifier | A2 | Light | Whether session cookies given to new visitors are short, counted up, or derived from the time. |
 | `9000432` | Password reset secret returned to the requester | A2 | Light | Whether the answer to a reset request contains the secret, a new one each time. |
+| `9000438` | Files handed out by a number that can be counted up | A2 | Light | Whether numbers next to the one in a request return other files, and a number out of range none. Tentative: whether the files belong to different people has to be checked by hand. |
 | `9000434` | Web cache poisoning | A3 | Medium | Whether a header that is not part of the cache key changes a page that is then served from the cache. A cache key of its own keeps other visitors unaffected. |
 | `9000435` | Web cache deception | A3 | Medium | Whether a private page is stored by a cache when its address is made to look like a static file. |
 | `9000436` | Cross-site WebSocket hijacking | A2 | Light | Whether a WebSocket accepts the session cookie from a page of another site. |

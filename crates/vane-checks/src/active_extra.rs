@@ -1,14 +1,11 @@
 //! Additional active checks.
 //!
-//! Adds SQL injection boolean/time-based checks, JWT weak-HMAC and
-//! unverified-signature checks, active CORS origin probing, HTTP PUT method
-//! detection, backup/source disclosure probes, and GraphQL introspection /
+//! Adds SQL injection boolean/time-based checks, active CORS origin probing,
+//! HTTP PUT method detection, backup/source disclosure probes, and GraphQL introspection /
 //! field-suggestion checks. All requests go through the scoped `AuditHttp`
 //! interface.
 
-use base64::Engine;
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
 
 use vane_core::active::{ActiveCheck, ActiveCheckContext};
 use vane_core::http::{HttpExchange, Request};
@@ -16,15 +13,12 @@ use vane_core::issue::{Confidence, Finding, Severity};
 use vane_core::task::CheckScope;
 use vane_core::Phase;
 
-use crate::active_checks::{b64_encode_json, jwt_parts};
 use crate::helpers::encode_splice;
 
 pub fn extra_active_checks() -> Vec<Box<dyn ActiveCheck>> {
     vec![
         Box::new(SqliBoolean),
         Box::new(SqliTime),
-        Box::new(JwtWeakHmac),
-        Box::new(JwtUnverified),
         Box::new(CorsOriginProbe),
         Box::new(CorsSubdomainProbe),
         Box::new(CorsNullProbe),
@@ -556,224 +550,6 @@ mod sqli_tests {
     }
 }
 
-// ---------------------------------------------------------------- JWT
-
-fn jwt_candidates(req: &Request) -> Vec<String> {
-    let mut list = Vec::new();
-    let mut push = |value: &str| {
-        let value = value.trim();
-        if value.split('.').count() == 3
-            && value.len() > 20
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        {
-            list.push(value.to_string());
-        }
-    };
-    for (_, value) in req.query_pairs() {
-        push(&value);
-    }
-    if let Some(cookie) = req.header("cookie") {
-        for part in cookie.split(';') {
-            if let Some((_, value)) = part.split_once('=') {
-                push(value);
-            }
-        }
-    }
-    if let Some(auth) = req.header("authorization") {
-        for prefix in ["Bearer ", "bearer "] {
-            if let Some(token) = auth.strip_prefix(prefix) {
-                push(token);
-            }
-        }
-    }
-    list.sort();
-    list.dedup();
-    list
-}
-
-const WEAK_JWT_SECRETS: &[&str] = &[
-    "secret",
-    "password",
-    "123456",
-    "changeme",
-    "jwtsecret",
-    "jwt-secret",
-    "your-256-bit-secret",
-    "supersecret",
-    "admin",
-    "development",
-    "test",
-];
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut key_block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let digest = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner_pad = [0x36u8; BLOCK];
-    let mut outer_pad = [0x5cu8; BLOCK];
-    for i in 0..BLOCK {
-        inner_pad[i] ^= key_block[i];
-        outer_pad[i] ^= key_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner_hash);
-    let out = outer.finalize();
-    let mut result = [0u8; 32];
-    result.copy_from_slice(&out);
-    result
-}
-
-fn jwt_hmac_valid(token: &str, secret: &str) -> bool {
-    let mut parts = token.split('.');
-    let (Some(header), Some(payload), Some(signature)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let Ok(signature_bytes) =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(signature.trim_end_matches('='))
-    else {
-        return false;
-    };
-    if signature_bytes.len() != 32 {
-        return false;
-    }
-    let expected = hmac_sha256(secret.as_bytes(), format!("{header}.{payload}").as_bytes());
-    expected.as_slice() == signature_bytes.as_slice()
-}
-
-struct JwtWeakHmac;
-impl ActiveCheck for JwtWeakHmac {
-    fn id(&self) -> &str {
-        "jwt.weak_hmac"
-    }
-    fn phase(&self) -> Phase {
-        Phase::A1
-    }
-    fn scope(&self) -> CheckScope {
-        CheckScope::Request
-    }
-    fn issue_def_id(&self) -> u32 {
-        2099459
-    }
-
-    fn run<'a>(
-        &'a self,
-        ctx: &'a ActiveCheckContext<'a>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Finding>> + Send + 'a>> {
-        Box::pin(async move {
-            for token in jwt_candidates(&ctx.exchange.request) {
-                let Some((header, _)) = jwt_parts(&token) else {
-                    continue;
-                };
-                if header.get("alg").and_then(|v| v.as_str()) != Some("HS256") {
-                    continue;
-                }
-                for secret in WEAK_JWT_SECRETS {
-                    if !jwt_hmac_valid(&token, secret) {
-                        continue;
-                    }
-                    let mut f = ctx.finding(
-                        self.issue_def_id(),
-                        format!(
-                            "An HS256 JWT in the request verifies against the weak secret '{secret}', allowing token forgery for arbitrary claims."
-                        ),
-                        Confidence::Certain,
-                    );
-                    f.severity = Severity::High;
-                    f.evidence = vec![ctx.exchange.clone()];
-                    return vec![f];
-                }
-            }
-            vec![]
-        })
-    }
-}
-
-struct JwtUnverified;
-impl ActiveCheck for JwtUnverified {
-    fn id(&self) -> &str {
-        "jwt.unverified"
-    }
-    fn phase(&self) -> Phase {
-        Phase::A1
-    }
-    fn scope(&self) -> CheckScope {
-        CheckScope::Request
-    }
-    fn issue_def_id(&self) -> u32 {
-        9000304
-    }
-
-    fn run<'a>(
-        &'a self,
-        ctx: &'a ActiveCheckContext<'a>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Finding>> + Send + 'a>> {
-        Box::pin(async move {
-            let req = &ctx.exchange.request;
-            for token in jwt_candidates(req) {
-                let Some((header, payload)) = jwt_parts(&token) else {
-                    continue;
-                };
-                let Some(alg) = header.get("alg").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if alg.eq_ignore_ascii_case("none") {
-                    continue;
-                }
-                let mut new_payload = payload.clone();
-                let Some(obj) = new_payload.as_object_mut() else {
-                    continue;
-                };
-                obj.insert("vane_probe".into(), serde_json::json!("unverified"));
-                let bogus_sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .encode(b"vane-invalid-signature");
-                let forged = format!(
-                    "{}.{}.{}",
-                    b64_encode_json(&header),
-                    b64_encode_json(&new_payload),
-                    bogus_sig
-                );
-                let raw = String::from_utf8_lossy(req.raw());
-                let replaced = raw.replace(&token, &forged);
-                if replaced == raw {
-                    continue;
-                }
-                let probe = Request::from_raw(req.url.clone(), Bytes::from(replaced.into_bytes()));
-                let Ok(resp) = ctx.http.send(probe.clone()).await else {
-                    continue;
-                };
-                if !(200..300).contains(&resp.status()) {
-                    continue;
-                }
-                let mut f = ctx.finding(
-                    self.issue_def_id(),
-                    format!(
-                        "A JWT with claims altered and an invalid signature was accepted with status {}.",
-                        resp.status()
-                    ),
-                    Confidence::Firm,
-                );
-                f.severity = Severity::High;
-                f.evidence = vec![ctx.exchange.clone(), HttpExchange::observed(probe, resp)];
-                return vec![f];
-            }
-            vec![]
-        })
-    }
-}
-
 // ---------------------------------------------------------------- CORS
 
 fn cors_accepts(resp: &vane_core::http::Response, origin: &str) -> bool {
@@ -1008,7 +784,18 @@ async fn answers_made_up_names(
         let Some(baseline) = Baseline::from_samples(&samples) else {
             continue;
         };
-        let ignore = baseline.ignore_with(&payload_tokens([variant, made_up.as_str()]));
+        // The name may be shown without its punctuation: `1.bak` as `1bak`.
+        let joined = |path: &str| -> String {
+            let name = path.rsplit('/').next().unwrap_or("");
+            name.chars().filter(char::is_ascii_alphanumeric).collect()
+        };
+        let (shown, made_up_shown) = (joined(variant), joined(&made_up));
+        let ignore = baseline.ignore_with(&payload_tokens([
+            variant,
+            made_up.as_str(),
+            shown.as_str(),
+            made_up_shown.as_str(),
+        ]));
         if baseline.equivalent(&hit, &ignore) {
             return true;
         }
@@ -1332,7 +1119,7 @@ mod tests {
     #[test]
     fn active_extra_checks_declare_unique_ids() {
         let checks = extra_active_checks();
-        assert_eq!(checks.len(), 12);
+        assert_eq!(checks.len(), 10);
         let mut ids = std::collections::HashSet::new();
         for check in &checks {
             assert!(
@@ -1344,26 +1131,6 @@ mod tests {
         }
         assert!(checks.iter().any(|c| c.id() == "sqli.boolean"));
         assert!(checks.iter().any(|c| c.id() == "graphql.introspection"));
-    }
-
-    #[test]
-    fn jwt_hmac_and_payload_helpers() {
-        let secret = "secret";
-        let h = b64_encode_json(&serde_json::json!({"alg":"HS256","typ":"JWT"}));
-        let p = b64_encode_json(&serde_json::json!({"sub":"ada"}));
-        let signing = format!("{h}.{p}");
-        let sig = hmac_sha256(secret.as_bytes(), signing.as_bytes());
-        let token = format!(
-            "{signing}.{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig)
-        );
-        assert!(jwt_hmac_valid(&token, secret));
-        assert!(!jwt_hmac_valid(&token, "wrong"));
-        let candidates = {
-            let url: url::Url = format!("http://t.test/?t={token}").parse().unwrap();
-            jwt_candidates(&Request::get(url))
-        };
-        assert_eq!(candidates, vec![token]);
     }
 
     #[test]

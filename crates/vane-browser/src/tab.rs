@@ -26,6 +26,8 @@ use crate::cdp::{Browser, Event};
 
 /// A page is done when nothing has happened for this long.
 const QUIET: Duration = Duration::from_millis(400);
+/// The same after pressing a button that has not requested anything.
+const NOTHING_HAPPENS: Duration = Duration::from_millis(150);
 const MAX_CACHED_SCRIPT: usize = 8 << 20;
 const MAX_CACHE: usize = 64 << 20;
 
@@ -104,6 +106,8 @@ pub struct Tab<'a> {
     pub opened: Vec<String>,
     /// Arguments of `vaneDomXss(…)` calls: injected code that ran.
     pub hits: HashSet<String>,
+    /// How long nothing may be requested before the page counts as settled.
+    quiet: Duration,
 }
 
 /// What to do with a request of the page.
@@ -125,6 +129,7 @@ impl<'a> Tab<'a> {
             events,
             exchanges: Vec::new(),
             opened: Vec::new(),
+            quiet: QUIET,
             hits: HashSet::new(),
         };
         for (method, params) in [
@@ -132,6 +137,10 @@ impl<'a> Tab<'a> {
             ("Network.enable", json!({})),
             ("Network.setBypassServiceWorker", json!({"bypass": true})),
             ("Page.enable", json!({})),
+            (
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled": true}),
+            ),
             ("Runtime.enable", json!({})),
             ("Runtime.addBinding", json!({"name": "vaneDomHit"})),
             ("Runtime.addBinding", json!({"name": "vaneOpened"})),
@@ -208,6 +217,14 @@ impl<'a> Tab<'a> {
         self.run_script(script, true).await
     }
 
+    /// Like [`Self::act`], for pressing a button: most only change the page.
+    pub async fn press(&mut self, script: &str) -> Result<Value> {
+        self.quiet = NOTHING_HAPPENS;
+        let result = self.run_script(script, true).await;
+        self.quiet = QUIET;
+        result
+    }
+
     async fn run_script(&mut self, script: &str, settle: bool) -> Result<Value> {
         let params = json!({"expression": script, "returnByValue": true, "userGesture": true});
         let result = self.command("Runtime.evaluate", params, settle).await?;
@@ -230,11 +247,12 @@ impl<'a> Tab<'a> {
         let mut result: Option<Result<Value>> = None;
         let mut sending = FuturesUnordered::new();
         let mut last_event = Instant::now();
+        let mut quiet = self.quiet;
         loop {
             if result.is_some() && !settle {
                 break;
             }
-            let quiet_at = last_event + QUIET;
+            let quiet_at = last_event + quiet;
             let wake = if result.is_some() && sending.is_empty() {
                 quiet_at.min(deadline)
             } else {
@@ -251,6 +269,7 @@ impl<'a> Tab<'a> {
                     };
                     if name == "Fetch.requestPaused" {
                         last_event = Instant::now();
+                        quiet = QUIET;
                         sending.extend(self.paused(params));
                     } else {
                         self.noted(&name, &params);

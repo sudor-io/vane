@@ -265,6 +265,7 @@ pub async fn test_dom(
     let found = Mutex::new(Vec::new());
     let number = AtomicUsize::new(1);
     let tested: Mutex<HashMap<String, usize>> = Mutex::default();
+    let proven: Mutex<HashSet<String>> = Mutex::default();
     let workers = (0..cfg.tabs.clamp(1, 8)).map(|_| async {
         let mut tab = Tab::open(&browser, &shared).await?;
         while !cancel.is_cancelled() {
@@ -295,7 +296,18 @@ pub async fn test_dom(
                     (url, read)
                 }
                 Job::Test(url, place) => {
+                    // The same box in the frame of every page is one flaw.
+                    let typed = matches!(place, Place::Typed(..)).then(|| format!("{place:?}"));
+                    if typed
+                        .as_ref()
+                        .is_some_and(|t| proven.lock().unwrap().contains(t))
+                    {
+                        continue;
+                    }
                     let hit = test_place(&mut tab, &url, &place, &number).await;
+                    if matches!(hit, Ok(Some(_))) {
+                        proven.lock().unwrap().extend(typed);
+                    }
                     (url, hit)
                 }
             };
@@ -316,7 +328,30 @@ pub async fn test_dom(
     browser.close().await;
     let mut found = found.into_inner().unwrap();
     found.sort_by(|a: &DomFinding, b| (&a.page, &a.parameter).cmp(&(&b.page, &b.parameter)));
+    let mut unique: Vec<DomFinding> = Vec::new();
+    for finding in found {
+        if !unique.iter().any(|known| same_flaw(known, &finding)) {
+            unique.push(finding);
+        }
+    }
+    let found = unique;
     Ok((found, stopped))
+}
+
+/// The same parameter of the same page, or of the same route of a single-page
+/// application that the server gives out under several addresses.
+fn same_flaw(a: &DomFinding, b: &DomFinding) -> bool {
+    let route = |f: &DomFinding| f.page.fragment().filter(|r| is_route(r)).map(String::from);
+    let body = |f: &DomFinding| {
+        let response = f.exchange.as_ref()?.response.as_ref()?;
+        Some(response.body().to_vec())
+    };
+    a.parameter == b.parameter
+        && (a.page == b.page
+            || (route(a).is_some()
+                && route(a) == route(b)
+                && body(a).is_some()
+                && body(a) == body(b)))
 }
 
 async fn survey(tab: &mut Tab<'_>, url: &url::Url) -> Result<Vec<Place>> {
@@ -425,6 +460,32 @@ async fn type_into(tab: &mut Tab<'_>, url: &url::Url, index: usize, text: &str) 
     Ok(())
 }
 
+/// The address the page went to with the typed text, and the text's place in
+/// it. A harmless value stands in for the text.
+async fn typed_address(tab: &mut Tab<'_>, page: &url::Url) -> Option<(url::Url, Place)> {
+    let now = tab.evaluate("location.href").await.ok()?;
+    address_with_text(&now.as_str()?.parse().ok()?, page)
+}
+
+fn address_with_text(address: &url::Url, page: &url::Url) -> Option<(url::Url, Place)> {
+    if address.origin() != page.origin() {
+        return None;
+    }
+    let holds = |text: &str| text.contains("vaneDomXss");
+    let fragment = address.fragment().unwrap_or("");
+    let route = fragment.split_once('?').map_or("", |(_, q)| q);
+    let place = places(address).into_iter().find(|place| match place {
+        Place::Fragment => holds(fragment),
+        Place::Query(name) => address.query_pairs().any(|(n, v)| n == *name && holds(&v)),
+        Place::Route(name) => {
+            url::form_urlencoded::parse(route.as_bytes()).any(|(n, v)| n == *name && holds(&v))
+        }
+        _ => false,
+    })?;
+    let plain = build(address, &place, "vane").parse().ok()?;
+    Some((plain, place))
+}
+
 async fn test_place(
     tab: &mut Tab<'_>,
     url: &url::Url,
@@ -455,9 +516,26 @@ async fn test_place(
             if returned && place.is_sent() {
                 return Ok(None);
             }
-            proven = Some((proof, exchanges.into_iter().next()));
+            // The page itself, not what its scripts asked for.
+            let mut page = url.clone();
+            page.set_fragment(None);
+            let is_page = |e: &HttpExchange| {
+                let asked = &e.request.url;
+                asked.path() == page.path() && e.request.parsed().method == "GET"
+            };
+            let document = exchanges.into_iter().find(is_page);
+            proven = Some((proof, document));
         }
         if let Some((proof, exchange)) = proven {
+            // Typing may have changed the address: then a link does it too.
+            if matches!(place, Place::Typed(..)) {
+                if let Some((address, place)) = typed_address(tab, url).await {
+                    let linked = Box::pin(test_place(tab, &address, &place, number)).await;
+                    if let Ok(Some(finding)) = linked {
+                        return Ok(Some(finding));
+                    }
+                }
+            }
             let (words, parameter) = place.describe();
             return Ok(Some(DomFinding {
                 page: url.clone(),
@@ -501,6 +579,21 @@ mod tests {
             build(&route, &Place::Route("q".into()), "v"),
             "http://t.test/#/search?q=v"
         );
+    }
+
+    #[test]
+    fn typed_text_is_found_in_the_address() {
+        let page: url::Url = "http://t.test/".parse().unwrap();
+        let find = |address: &str| address_with_text(&address.parse().unwrap(), &page);
+        let (address, place) =
+            find("http://t.test/#/find?q=%3Cimg%20vaneDomXss(7)%3E&p=1").unwrap();
+        assert_eq!(address.as_str(), "http://t.test/#/find?q=vane&p=1");
+        assert_eq!(place, Place::Route("q".into()));
+        let (address, place) = find("http://t.test/s?a=1&b='-vaneDomXss(7)-'").unwrap();
+        assert_eq!(address.as_str(), "http://t.test/s?a=1&b=vane");
+        assert_eq!(place, Place::Query("b".into()));
+        assert!(find("http://t.test/#/find?q=1").is_none());
+        assert!(find("http://other.test/#/find?q=vaneDomXss(7)").is_none());
     }
 
     #[test]

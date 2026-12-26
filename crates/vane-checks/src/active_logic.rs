@@ -8,6 +8,7 @@
 //! | `reset.token_exposed` | a password reset is requested | the secret is in the answer |
 //! | `cache.poisoning` | headers a cache does not key on | a later request without them gets the injected value |
 //! | `cache.deception` | a private page under an address ending in `.css` | the same content is returned without a session |
+//! | `access.counted_files` | the numbers next to the one in the request | they return other files, a number out of range does not |
 //! | `race.single_use` | an action meant to work once, sent several times at once | more than one succeeds, later ones do not |
 
 use std::collections::HashSet;
@@ -36,6 +37,7 @@ pub const RESET_DEF: u32 = 9000432;
 pub const CACHE_POISONING_DEF: u32 = 9000434;
 pub const CACHE_DECEPTION_DEF: u32 = 9000435;
 pub const RACE_DEF: u32 = 9000437;
+pub const COUNTED_FILES_DEF: u32 = 9000438;
 
 pub fn logic_checks() -> Vec<Box<dyn ActiveCheck>> {
     vec![
@@ -52,6 +54,7 @@ pub fn logic_checks() -> Vec<Box<dyn ActiveCheck>> {
         Box::new(CachePoisoning),
         Box::new(CacheDeception),
         Box::new(SingleUseRace),
+        Box::new(CountedFiles),
     ]
 }
 
@@ -67,7 +70,7 @@ macro_rules! pattern {
 }
 
 /// A word no page contains and no other probe uses.
-fn unique() -> String {
+pub(crate) fn unique() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -136,13 +139,26 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Fetch `url` as a visitor without any cookie or login.
-async fn as_stranger(ctx: &ActiveCheckContext<'_>, url: &url::Url) -> Option<HttpExchange> {
-    let raw = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/html,*/*;q=0.8\r\nConnection: close\r\n\r\n",
+fn plain_get(url: &url::Url, headers: &str) -> String {
+    format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/html,*/*;q=0.8\r\nConnection: close\r\n{headers}\r\n",
         target_of(url),
         authority(url)
-    );
+    )
+}
+
+/// What [`as_stranger`] sends, plus the login of `base`.
+fn plain_with_login(base: &Request, url: &url::Url) -> Request {
+    let login: String = ["Cookie", "Authorization"]
+        .iter()
+        .filter_map(|name| Some(format!("{name}: {}\r\n", base.header(name)?)))
+        .collect();
+    Request::from_raw(url.clone(), Bytes::from(plain_get(url, &login)))
+}
+
+/// Fetch `url` as a visitor without any cookie or login.
+async fn as_stranger(ctx: &ActiveCheckContext<'_>, url: &url::Url) -> Option<HttpExchange> {
+    let raw = plain_get(url, "");
     let outcome = ctx
         .http
         .send_raw(
@@ -236,7 +252,7 @@ fn mentioned(base: &url::Url, response: &Response, before: &[u8], name: &str) ->
     let body = String::from_utf8_lossy(response.body()).replace("\\/", "/");
     let before = String::from_utf8_lossy(before).replace("\\/", "/");
     let location = response.header("location").unwrap_or("").to_string();
-    let mut found: Vec<url::Url> = Vec::new();
+    let mut found: Vec<(usize, url::Url)> = Vec::new();
     for word in address()
         .find_iter(&body)
         .map(|m| m.as_str())
@@ -248,14 +264,23 @@ fn mentioned(base: &url::Url, response: &Response, before: &[u8], name: &str) ->
         if !(word.contains(stem) || renamed) {
             continue;
         }
-        if let Ok(url) = base.join(word) {
-            if url.origin() == base.origin() && !found.contains(&url) {
-                found.push(url);
+        // `upload/a.png` may be meant from the form's own folder, or from any
+        // folder above it: an answer in JSON does not say which.
+        let relative = !word.starts_with('/') && !word.contains("://");
+        let folders = base.path().matches('/').count().clamp(1, 4);
+        for up in 0..if relative { folders } else { 1 } {
+            let Ok(url) = base.join(&format!("{}{word}", "../".repeat(up))) else {
+                continue;
+            };
+            if url.origin() == base.origin() && !found.iter().any(|(_, u)| *u == url) {
+                found.push((up, url));
             }
         }
     }
-    found.truncate(6);
-    found
+    // The nearest folder of every address first.
+    found.sort_by_key(|(up, _)| *up);
+    found.truncate(12);
+    found.into_iter().map(|(_, url)| url).collect()
 }
 
 /// The name under which a server may store `name`: many filters check the name
@@ -453,11 +478,17 @@ impl DangerousUpload {
         for (extension, kind, media, severity) in [
             ("html", "text/html", "text/html", Severity::Medium),
             ("svg", "image/svg+xml", "image/svg", Severity::Medium),
+            // Filters that look for the plain extension, in lower case, or
+            // for a picture's extension anywhere in the name.
+            ("Html", "text/html", "text/html", Severity::Medium),
+            ("xhtml", "image/png", "xhtml", Severity::Medium),
+            ("png.html", "image/png", "text/html", Severity::Medium),
         ] {
             let word = unique();
             let script = format!("<script>/*{word}*/</script>");
             let data = match extension {
                 "svg" => format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{script}</svg>"),
+                "xhtml" => format!("<html xmlns=\"http://www.w3.org/1999/xhtml\">{script}</html>"),
                 _ => format!("<html>{script}</html>"),
             };
             let name = format!("vane{}.{extension}", unique());
@@ -971,10 +1002,48 @@ const UNKEYED: &[&str] = &[
     "X-Original-URL",
 ];
 
-fn with_parameter(url: &url::Url, value: &str) -> url::Url {
-    let mut url = url.clone();
-    url.query_pairs_mut().append_pair("vanecb", value);
-    url
+/// `url` made different from every address in use: with a parameter of its own,
+/// or with a longer value of the parameter `by`.
+fn own_address(url: &url::Url, by: Option<&str>, value: &str) -> url::Url {
+    let mut own = url.clone();
+    let Some(by) = by else {
+        own.query_pairs_mut().append_pair("vanecb", value);
+        return own;
+    };
+    own.query_pairs_mut()
+        .clear()
+        .extend_pairs(url.query_pairs().map(|(name, old)| {
+            let new = if name == by {
+                format!("{old}{value}")
+            } else {
+                old.into_owned()
+            };
+            (name.into_owned(), new)
+        }));
+    own
+}
+
+/// The part of the address the cache in front of `base` tells pages apart by,
+/// so that probes are stored where no visitor gets them. A cache that ignores
+/// it stores the first answer and returns it for the second address.
+async fn keyed_part(ctx: &ActiveCheckContext<'_>, base: &Request) -> Option<Option<String>> {
+    let mut parts = vec![None];
+    for (name, _) in base.url.query_pairs() {
+        if !parts.iter().flatten().any(|n| *n == name) && parts.len() < 5 {
+            parts.push(Some(name.into_owned()));
+        }
+    }
+    'parts: for part in parts {
+        for _ in 0..2 {
+            let url = own_address(&base.url, part.as_deref(), &unique());
+            let answer = ctx.http.send(variant(base, &url, &[])).await.ok()?;
+            if from_cache(&answer) != Some(false) {
+                continue 'parts;
+            }
+        }
+        return Some(part);
+    }
+    None
 }
 
 struct CachePoisoning;
@@ -999,17 +1068,14 @@ impl ActiveCheck for CachePoisoning {
                 return vec![];
             }
             // Every request here has an address of its own. If the cache
-            // ignored that part of it, real visitors would get the probe: a
-            // stored answer to an address never used before shows it does.
-            let fresh = variant(base, &with_parameter(&base.url, &unique()), &[]);
-            match ctx.http.send(fresh).await {
-                Ok(response) if from_cache(&response) == Some(false) => {}
-                _ => return vec![],
-            }
+            // ignored that part of it, real visitors would get the probe.
+            let Some(part) = keyed_part(ctx, base).await else {
+                return vec![];
+            };
             let mut proven: Option<(&str, String, Vec<HttpExchange>)> = None;
             for _ in 0..2 {
                 let word = unique();
-                let url = with_parameter(&base.url, &unique());
+                let url = own_address(&base.url, part.as_deref(), &unique());
                 let values: Vec<(&str, String)> = UNKEYED
                     .iter()
                     .enumerate()
@@ -1060,7 +1126,8 @@ impl ActiveCheck for CachePoisoning {
             let mut f = ctx.finding(
                 CACHE_POISONING_DEF,
                 format!(
-                    "The value of the header '{name}' is written into the page, and the page is then stored for everybody: after one request with '{name}: {value}', a second request without the header got the same value. Reproduced twice. The probes used an address of their own (parameter 'vanecb'), so no visitor received them."
+                    "The value of the header '{name}' is written into the page, and the page is then stored for everybody: after one request with '{name}: {value}', a second request without the header got the same value. Reproduced twice. The probes used an address of their own (parameter '{}'), so no visitor received them.",
+                    part.as_deref().unwrap_or("vanecb")
                 ),
                 Confidence::Certain,
             );
@@ -1127,7 +1194,10 @@ impl ActiveCheck for CacheDeception {
                 let Some(stolen) = as_stranger(ctx, &url).await else {
                     continue;
                 };
-                if !stolen.response.as_ref().is_some_and(same) {
+                // A stored page is returned to the letter. A similar one was
+                // made for the visitor.
+                let stored = |r: &Response| r.body() == disguised.body();
+                if !stolen.response.as_ref().is_some_and(stored) {
                     continue;
                 }
                 let Some(control) = as_stranger(ctx, &address(&unique())).await else {
@@ -1135,6 +1205,12 @@ impl ActiveCheck for CacheDeception {
                 };
                 if control.response.as_ref().is_none_or(same) {
                     continue; // everybody may read this page
+                }
+                // The login has to make that difference, not another header
+                // of the page's own request.
+                let plain = plain_with_login(base, &address(&unique()));
+                if !ctx.http.send(plain).await.is_ok_and(|r| same(&r)) {
+                    continue;
                 }
                 let mut f = ctx.finding(
                     CACHE_DECEPTION_DEF,
@@ -1235,6 +1311,149 @@ impl ActiveCheck for SingleUseRace {
                 .chain(later.first())
                 .map(|r| HttpExchange::observed(base.clone(), r.clone()))
                 .collect();
+            vec![f]
+        })
+    }
+}
+
+// ------------------------------------------------- files that can be counted
+
+/// A file meant for reading or printing, not a part of the page's design.
+fn is_document(response: &Response) -> bool {
+    pattern!(
+        kind,
+        r"(?i)^(application/(pdf|msword|rtf|zip|octet-stream|vnd\.(ms-|openxml|oasis))|text/csv)"
+    );
+    let kind_fits = kind().is_match(response.header("content-type").unwrap_or("").trim());
+    let attached = response
+        .header("content-disposition")
+        .is_some_and(|d| d.trim().to_ascii_lowercase().starts_with("attachment"));
+    response.status() == 200 && !response.body().is_empty() && (kind_fits || attached)
+}
+
+/// `value` split around its last number, and the number.
+fn numbered(value: &str) -> Option<(&str, u64, &str)> {
+    pattern!(number, r"^(.*?)(\d{1,9})(\D*)$");
+    let parts = number().captures(value)?;
+    let part = |i: usize| parts.get(i).map_or("", |m| m.as_str());
+    // `v2.0-beta` or `../a1/b` are not record numbers.
+    let plain = |text: &str| text.len() <= 12 && !text.contains(['/', '\\', ':', ' ']);
+    (plain(part(1)) && plain(part(3))).then_some((part(1), part(2).parse().ok()?, part(3)))
+}
+
+struct CountedFiles;
+impl ActiveCheck for CountedFiles {
+    fn id(&self) -> &str {
+        "access.counted_files"
+    }
+    fn phase(&self) -> Phase {
+        Phase::A2
+    }
+    fn scope(&self) -> CheckScope {
+        CheckScope::InsertionPoint
+    }
+    fn issue_def_id(&self) -> u32 {
+        COUNTED_FILES_DEF
+    }
+    fn run<'a>(&'a self, ctx: &'a ActiveCheckContext<'a>) -> Fut<'a> {
+        use vane_core::InsertionKind as Kind;
+        pattern!(
+            about_files,
+            r"(?i)(pdf|docu?|file|invoice|receipt|download|report|attachment|statement|export|contract|certificate)"
+        );
+        pattern!(
+            record_name,
+            r"(?i)(^|[^a-z])(id|no|nr|num|number)$|[a-z](Id|ID|No|Nr)$"
+        );
+        Box::pin(async move {
+            let kinds = [
+                Kind::ParamUrl,
+                Kind::ParamBody,
+                Kind::ParamJson,
+                Kind::ParamMultipart,
+                Kind::UrlPathFilename,
+            ];
+            let Some(ip) = ctx.insertion_point.filter(|ip| kinds.contains(&ip.kind)) else {
+                return vec![];
+            };
+            let base = &ctx.exchange.request;
+            let value = ip.original_text().trim_matches('"').to_string();
+            let own = ctx.exchange.response.as_ref().filter(|r| is_document(r));
+            let hint = own.is_some()
+                || about_files().is_match(&ip.name)
+                || about_files().is_match(target_of(&base.url));
+            // The form was sent with a guess: a small number is likelier.
+            let (before, numbers, after) = match (numbered(&value), own) {
+                (Some((before, n, after)), Some(_)) => {
+                    let near = [n + 1, n.wrapping_sub(1), n + 2, n.wrapping_sub(2), n + 3];
+                    (
+                        before,
+                        near.into_iter().filter(|n| *n < 1 << 40).collect(),
+                        after,
+                    )
+                }
+                (_, None) if record_name().is_match(&ip.name) => ("", (1..=10).collect(), ""),
+                _ => ("", Vec::new(), ""),
+            };
+            if !hint || numbers.is_empty() {
+                return vec![];
+            }
+            let request = |number: u64| {
+                let value = format!("{before}{number}{after}");
+                ip.build_request(base, &encode_splice(ip, &value))
+            };
+            let mut files: Vec<(u64, HttpExchange)> = Vec::new();
+            if let (Some((_, number, _)), Some(_)) = (numbered(&value), own) {
+                files.push((number, ctx.exchange.clone()));
+            }
+            for number in numbers {
+                let probe = request(number);
+                let Ok(response) = ctx.http.send(probe.clone()).await else {
+                    continue;
+                };
+                let known = |(_, file): &(u64, HttpExchange)| {
+                    let other = file.response.as_ref();
+                    other.is_some_and(|other| other.body() == response.body())
+                };
+                if is_document(&response) && !files.iter().any(known) {
+                    files.push((number, HttpExchange::observed(probe, response)));
+                }
+                if files.len() == 2 {
+                    break;
+                }
+            }
+            if files.len() < 2 {
+                return vec![];
+            }
+            // An application that makes a file for any number shows nothing.
+            let control = request(987_654_321);
+            let Ok(none) = ctx.http.send(control.clone()).await else {
+                return vec![];
+            };
+            if is_document(&none) {
+                return vec![];
+            }
+            let logged_in = base.header("authorization").is_some()
+                || base.header("cookie").is_some()
+                || !ctx.http.cookies_for(&base.url).is_empty();
+            let listed: Vec<String> = files.iter().map(|(n, _)| n.to_string()).collect();
+            let mut f = ctx.finding(
+                COUNTED_FILES_DEF,
+                format!(
+                    "The number in parameter '{}' decides which file is returned. The numbers {} returned different files, and a number out of range returned none, so all files can be collected by counting. Check whether they belong to different people: if so, one person can read the files of all others.",
+                    ip.name,
+                    listed.join(" and "),
+                ),
+                Confidence::Tentative,
+            );
+            // Without a login the files may be meant for everybody.
+            f.severity = if logged_in {
+                Severity::Medium
+            } else {
+                Severity::Low
+            };
+            f.evidence = files.into_iter().map(|(_, e)| e).collect();
+            f.evidence.push(HttpExchange::observed(control, none));
             vec![f]
         })
     }
@@ -1420,11 +1639,14 @@ mod tests {
     #[test]
     fn a_variant_keeps_headers_and_changes_the_address() {
         let base = Request::get("http://t.test/a?x=1".parse().unwrap());
-        let url = with_parameter(&base.url, "q");
+        let url = own_address(&base.url, None, "q");
         let r = variant(&base, &url, &[("X-Host", "h.test".into())]);
         assert_eq!(r.parsed().target, "/a?x=1&vanecb=q");
         assert_eq!(r.header("x-host"), Some("h.test"));
         assert_eq!(r.header("host"), Some("t.test"));
         assert_ne!(unique(), unique());
+        let url = "http://t.test/a?x=1&y=a%20b".parse().unwrap();
+        let own = own_address(&url, Some("y"), "q");
+        assert_eq!(own.as_str(), "http://t.test/a?x=1&y=a+bq");
     }
 }

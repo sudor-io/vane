@@ -399,3 +399,23 @@ cwe = ["CWE-362", "CWE-367"]
 phase = "A5"
 summary = "Several identical requests sent at the same moment all pass a check that should let only one through. Do the check and the change in one step, for example with a unique constraint, a conditional update, or a lock."
 references = ["https://owasp.org/www-community/pages/vulnerabilities/Race_Conditions"]
+
+[[def]]
+id = 9000438
+slug = "files-by-number"
+name = "Files handed out by a number that can be counted up"
+typical_severity = "medium"
+cwe = ["CWE-639", "CWE-340"]
+phase = "A2"
+summary = "A number in the request decides which file is returned, and the numbers next to it return other files. If the files belong to different people, anyone can collect them by counting. Check for every file that the current user may see it, and use identifiers that cannot be guessed."
+references = ["https://owasp.org/Top10/A01_2021-Broken_Access_Control/"]
+
+[[def]]
+id = 9000439
+slug = "jwt-sender-chosen-key"
+name = "JWT accepted with a key chosen by the sender"
+typical_severity = "high"
+cwe = ["CWE-347", "CWE-345"]
+phase = "A1"
+summary = "The header of a token decides which key it is checked with. Ignore the headers jwk, jku, x5u and x5c, look up kid in a fixed list only, and allow exactly the algorithm the application signs with."
+references = ["https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html"]

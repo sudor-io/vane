@@ -41,6 +41,63 @@ fn is_document(response: &Response) -> bool {
             .any(|k| kind.to_ascii_lowercase().contains(k))
 }
 
+/// Names such as `Report.view` that a page mentions at the end of an address,
+/// also in data from which a script builds its menu (`#lesson/Report.view`).
+fn mentioned(response: &Response) -> HashSet<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"/([\w-]+(?:\.[\w-]+)+)(?:[^\w./-]|$)").expect("static regex")
+    });
+    re.captures_iter(&String::from_utf8_lossy(response.body()))
+        .map(|c| c[1].to_string())
+        .filter(|name| name.len() >= 8)
+        .collect()
+}
+
+/// Whether `url` ends in one of `names`, as such or with an extension added.
+fn ends_in(url: &url::Url, names: &HashSet<String>) -> bool {
+    let last = url.path().rsplit('/').next().unwrap_or("");
+    names.contains(last)
+        || last
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| stem.contains('.') && names.contains(stem))
+}
+
+/// More pages than this that merely had no link are one finding: rather an
+/// area of the site that the second account's crawl did not get to.
+const SEPARATE: usize = 5;
+
+fn merge_unlinked(found: Vec<Finding>) -> Vec<Finding> {
+    const LISTED: usize = 60;
+    let (unlinked, mut out): (Vec<Finding>, Vec<Finding>) = found
+        .into_iter()
+        .partition(|f| f.confidence == Confidence::Tentative && f.severity == Severity::Medium);
+    if unlinked.len() <= SEPARATE {
+        out.extend(unlinked);
+        return out;
+    }
+    let pages: Vec<&str> = unlinked
+        .iter()
+        .skip(1)
+        .take(LISTED)
+        .map(|f| &f.url[url::Position::BeforePath..])
+        .collect();
+    let more = match unlinked.len() - 1 - pages.len() {
+        0 => String::new(),
+        n => format!(", and {n} more"),
+    };
+    let detail = format!(
+        " The same holds for {} other page(s), so this may be a part of the site that is meant for every account: {}{more}.",
+        unlinked.len() - 1,
+        pages.join(", ")
+    );
+    out.extend(unlinked.into_iter().next().map(|mut f| {
+        f.detail.push_str(&detail);
+        f
+    }));
+    out
+}
+
 /// Share of `wanted` that is in `got`.
 fn share(wanted: &Words, got: &Words) -> f64 {
     match wanted.len() {
@@ -182,6 +239,7 @@ pub async fn findings(
     // Pages with a record number, without that number.
     let mut kinds: HashSet<String> = HashSet::new();
     let mut seen: Words = Words::new();
+    let mut names: HashSet<String> = HashSet::new();
     let fill = limits.scope.fill(first.account_password());
     for page in &own.sitemap.pages {
         linked.insert(request_key(&page.exchange.request));
@@ -189,6 +247,9 @@ pub async fn findings(
             continue;
         };
         seen.extend(words(response));
+        if is_document(response) {
+            names.extend(mentioned(response));
+        }
         let links = vane_crawl::links::extract(&page.exchange.request.url, response);
         // Its forms are not submitted, but it has them: what the first account
         // got by sending the same form with the same values is no secret.
@@ -214,6 +275,7 @@ pub async fn findings(
                 && limits.scope.allows(&r.url)
                 && !looks_like_logout(r.url.path())
                 && !linked.contains(&request_key(r))
+                && !ends_in(&r.url, &names)
         })
         .take(config.access_control.max_pages)
         .collect();
@@ -246,6 +308,7 @@ pub async fn findings(
         .await;
     let mut found: Vec<Finding> = found.into_iter().flatten().collect();
     found.sort_by(|a, b| a.url.cmp(&b.url));
+    let mut found = merge_unlinked(found);
     if config.access_control.test_changes && !cancel.is_cancelled() {
         found.extend(
             changes(
@@ -446,6 +509,47 @@ async fn test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_in_a_menu_lead_to_pages() {
+        let page = |body: &str| {
+            let raw = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
+            Response::from_raw(raw.into(), vane_core::http::ResponseMeta::unmeasured())
+        };
+        let names = mentioned(&page(
+            r##"{"link":"#lesson/Report.view","api":"/api/users","v":"/a/1.2"}"##,
+        ));
+        let led = |u: &str| ends_in(&format!("http://t.test{u}").parse().unwrap(), &names);
+        assert!(led("/overview/Report.view"));
+        assert!(led("/Report.view.html"));
+        assert!(!led("/Other.view"));
+        assert!(!led("/admin/users"), "a plain word says nothing");
+    }
+
+    #[test]
+    fn many_unlinked_pages_are_one_finding() {
+        let finding = |n: usize, severity| Finding {
+            issue_def_id: ACCESS_DEF,
+            name: "Broken access control".into(),
+            severity,
+            confidence: Confidence::Tentative,
+            detail: "No link.".into(),
+            remediation: String::new(),
+            url: format!("http://t.test/p{n}").parse().unwrap(),
+            parameter: None,
+            evidence: vec![],
+            oast: vec![],
+            cwe: Default::default(),
+        };
+        let few: Vec<_> = (0..5).map(|n| finding(n, Severity::Medium)).collect();
+        assert_eq!(merge_unlinked(few).len(), 5);
+        let mut many: Vec<_> = (0..9).map(|n| finding(n, Severity::Medium)).collect();
+        many.push(finding(9, Severity::High));
+        let merged = merge_unlinked(many);
+        assert_eq!(merged.len(), 2, "a record of the first account stays");
+        assert!(merged[1].detail.contains("8 other page(s)"));
+        assert!(merged[1].detail.contains("/p8."));
+    }
 
     #[test]
     fn record_numbers_are_told_from_other_values() {

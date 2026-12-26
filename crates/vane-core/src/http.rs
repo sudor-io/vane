@@ -69,6 +69,10 @@ pub struct Request {
     pub url: Url,
     raw: Bytes,
     parsed: std::sync::OnceLock<ParsedRequest>,
+    /// Cookies whose value here is a test payload. The session's own value
+    /// must not replace them, and what the server sets for them in return is
+    /// not kept.
+    tampered_cookies: Vec<String>,
 }
 
 impl PartialEq for Request {
@@ -91,12 +95,7 @@ impl Request {
             origin_form(&url),
             host
         );
-        let raw = Bytes::from(format!("{}\r\n", head));
-        Self {
-            url,
-            raw,
-            parsed: std::sync::OnceLock::new(),
-        }
+        Self::from_raw(url, Bytes::from(format!("{}\r\n", head)))
     }
 
     /// Build a request from already-serialized raw bytes destined for `url`.
@@ -105,7 +104,81 @@ impl Request {
             url,
             raw,
             parsed: std::sync::OnceLock::new(),
+            tampered_cookies: Vec::new(),
         }
+    }
+
+    /// This request with other bytes: a rewritten or refreshed version of it.
+    pub fn with_raw(&self, raw: Bytes) -> Request {
+        let mut request = Self::from_raw(self.url.clone(), raw);
+        request.tampered_cookies = self.tampered_cookies.clone();
+        request
+    }
+
+    /// This request as a link or a form on another page would send it, if one
+    /// can: a script asks for data where a visitor's browser asks for a page.
+    pub fn as_navigation(&self) -> Option<Request> {
+        let asks_for_a_page = self
+            .header("accept")
+            .is_some_and(|a| a.to_ascii_lowercase().contains("text/html"));
+        let by_a_form = self.header("content-type").is_some_and(|c| {
+            let c = c.to_ascii_lowercase();
+            c.contains("x-www-form-urlencoded") || c.contains("multipart/form-data")
+        });
+        let possible = match self.parsed().method.to_ascii_uppercase().as_str() {
+            "GET" => self.body().is_empty(),
+            "POST" => by_a_form,
+            _ => false,
+        };
+        if asks_for_a_page || !possible {
+            return None;
+        }
+        let body = self.parsed().body.start.min(self.raw.len());
+        let mut raw = Vec::with_capacity(self.raw.len() + NAVIGATION_ACCEPT.len());
+        for (i, line) in self.raw[..body]
+            .split_inclusive(|b| *b == b'\n')
+            .enumerate()
+        {
+            let name = line.split(|b| *b == b':').next().unwrap_or_default();
+            let dropped = name.eq_ignore_ascii_case(b"accept")
+                || name.eq_ignore_ascii_case(b"x-requested-with")
+                || (!by_a_form && name.eq_ignore_ascii_case(b"content-type"));
+            if i == 0 || !dropped {
+                raw.extend_from_slice(line);
+            }
+            if i == 0 {
+                raw.extend_from_slice(format!("Accept: {NAVIGATION_ACCEPT}\r\n").as_bytes());
+            }
+        }
+        raw.extend_from_slice(&self.raw[body..]);
+        Some(self.with_raw(Bytes::from(raw)))
+    }
+
+    /// Names of the cookies that carry a test payload.
+    pub fn tampered_cookies(&self) -> &[String] {
+        &self.tampered_cookies
+    }
+
+    /// Mark every cookie whose value differs from the one in `base`.
+    pub(crate) fn mark_tampered_cookies(&mut self, base: &Request) {
+        let before = base.cookies();
+        let changed = self.cookies().into_iter().filter(|c| !before.contains(c));
+        let names: Vec<String> = changed.map(|(name, _)| name.to_string()).collect();
+        for name in names {
+            if !self.tampered_cookies.contains(&name) {
+                self.tampered_cookies.push(name);
+            }
+        }
+    }
+
+    /// Cookies in the request itself: name and value.
+    pub fn cookies(&self) -> Vec<(&str, &str)> {
+        self.header("cookie")
+            .unwrap_or("")
+            .split(';')
+            .filter_map(|c| c.split_once('='))
+            .map(|(name, value)| (name.trim(), value.trim()))
+            .collect()
     }
 
     pub fn raw(&self) -> &Bytes {
@@ -149,7 +222,7 @@ impl Request {
         // Content-Length, if present and body-unchanged-length assumptions hold,
         // is the caller's responsibility (audit requests usually go out with
         // fresh framing via the HTTP stack).
-        Request::from_raw(self.url.clone(), Bytes::from(out))
+        self.with_raw(Bytes::from(out))
     }
 }
 
@@ -338,6 +411,29 @@ mod tests {
         assert_eq!(r.parsed().target, "/a?x=1");
         assert_eq!(r.header("HOST"), Some("example.com"));
         assert_eq!(r.body(), b"hello");
+    }
+
+    #[test]
+    fn a_link_asks_for_a_page() {
+        let sent = |head: &str, body: &str| {
+            let raw = format!("{head}\r\nHost: t.test\r\nAccept: */*\r\nX-Requested-With: XMLHttpRequest\r\n\r\n{body}");
+            Request::from_raw("http://t.test/a?x=1".parse().unwrap(), Bytes::from(raw))
+        };
+        let get = "GET /a?x=<b> HTTP/1.1\r\nContent-Type: application/json";
+        let link = sent(get, "").as_navigation().unwrap();
+        assert_eq!(link.parsed().target, "/a?x=<b>");
+        assert_eq!(link.header("accept"), Some(NAVIGATION_ACCEPT));
+        assert_eq!(link.header("host"), Some("t.test"));
+        assert_eq!(link.header("content-type"), None);
+        assert_eq!(link.header("x-requested-with"), None);
+        assert!(link.as_navigation().is_none(), "it already is one");
+
+        let form = "POST /a HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded";
+        let form = sent(form, "x=1").as_navigation().unwrap();
+        assert_eq!(form.body(), b"x=1");
+        assert!(form.header("content-type").is_some());
+        let json = "POST /a HTTP/1.1\r\nContent-Type: application/json";
+        assert!(sent(json, "{}").as_navigation().is_none());
     }
 
     #[test]

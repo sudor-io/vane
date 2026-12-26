@@ -20,12 +20,92 @@ All notable changes to Vane are documented in this file. The format follows
 
 - `--form-value NAME=VALUE` and `scope.form_values`: values for form fields,
   such as a test account, without which a form only answers "unknown".
-- Browser mode types into text boxes that only a script reads.
+- Browser mode types into text boxes that only a script reads. Where the text
+  ends up in the address, the address is tested, since a link is then enough.
+- Cookies set by the site are tested on the pages that react to them. Cookies
+  that only identify a session or count visitors are left out.
+- Values stored as base64, in cookies, URL parameters, and form fields, are
+  tested in that form.
+- A target that refuses connections, for example while it restarts, is waited
+  for (up to a minute), and the test continues where it was. When more than 5 %
+  of the active tests got no answer, the scan is reported as incomplete.
+- Commands that one request stores and a later one runs are found, also where
+  the application removes a bad value again and only a request sent at the same
+  moment can use it.
+- Login tokens (JWT) are tested where they are usually kept: in cookies, and on
+  pages that hand them out. New forgeries are an empty signature, a key inside
+  the token, an empty file as key, and the public key used as a shared secret.
+  Weak secrets are also recognised for HS384 and HS512.
+- Files that are handed out by a number which can be counted up are reported as
+  a hint to check who may read them.
+- Path traversal is found behind filters that look for `..` in the address
+  before it is decoded.
 - Uploads: a parameter that names the stored file or its folder, and `../` in
   the file name, are tested.
 
 ### Fixed
 
+- "JWT none algorithm" was reported wherever the answer was not 401 or 403. The
+  forged token now has to get the user's own page, and a wrongly signed one not.
+- An uploaded file was not found when the answer named its address from a
+  folder above the form.
+- "Backup file" was reported on pages that show the requested name without its
+  punctuation.
+- "JWT signature not verified" was reported on pages that answer everybody. The
+  altered token now has to get the user's own page, and an unreadable one not.
+- "Web cache deception" was reported where every answer was made anew. The
+  visitor without a session now has to receive the stored page itself, and the
+  login, not another header, has to make the difference.
+- Cache poisoning was not tested behind caches that ignore unknown parameters.
+  Vane now uses a parameter of the page that the cache looks at, and makes sure
+  first that no visitor can receive a probe.
+- SQL injection is found where a Java application prints only the message of
+  its embedded database.
+- A problem in a cookie that shows on more than five pages is reported once,
+  with the list of pages.
+- Templates that ask the server for a page of another host could replace the
+  scan's login with a new, empty session. The rest of the tests then only saw
+  the login page.
+- A login that ended during the attack phase went unnoticed when the
+  application answered with a redirect to its login page, and the remaining
+  tests of that session found nothing. Vane now logs in again; with `check_url`
+  set it first makes sure that the login is really gone.
+- Applications that fail when two requests overlap, for example because they
+  lock the user's record, answered most probes with an error page that hid the
+  result. Such pages are recognised and tested one request at a time.
+- Forms with a number field that is not marked as one were refused by servers
+  that convert their input, and so was every test of the form. Refused guesses
+  are sent once more as numbers.
+- A slow form page was read again before each probe of the form, which held up
+  the whole scan. A hidden value that is the same in every session, or whose
+  page no longer answers, is now sent as it was found.
+- Scripts and images that the browser loads no longer use up
+  `crawl_max_pages`, which left many forms of large applications untested.
+  Forms and addresses with parameters are visited first, and a limit reached
+  after the browser stage is reported.
+- A payload in a cookie was replaced by the session's own value before it was
+  sent, and values the server set in reply could change the session.
+- `User-Agent` and `Referer` are tested on every page that mentions them, not
+  only on the first ten pages.
+- Parameters nothing mentions are looked for on all pages, also on those that
+  the browser has seen with another parameter.
+- Browser mode sees the whole of script-driven sites. The browser slowed down
+  every tab but one, so that pages which load in steps were left before they
+  had asked for anything.
+- Browser mode presses the buttons of the menu entry that is already open
+  before it presses the other entries, which replace them.
+- Access control: pages named in a menu that a script builds for the second
+  account are not reported, and more than five pages that merely had no link
+  are one finding.
+- Reflected XSS is found where the site's own scripts get plain text or JSON
+  and a visitor who opens the same address gets a page.
+- A scan that gave up on a target stays stopped and says so in the report, also
+  when the target comes back, and no longer waits for tests still running.
+- Tests that lost requests because the target was busy or restarting are
+  repeated once at the end of the active audit, for a limited time.
+- DOM XSS in one route of a single-page application is reported once.
+- Browser mode no longer goes on pressing buttons because of new pictures, and
+  waits less after a button that requests nothing.
 - Time-based SQL injection is found inside brackets, in double quotes, in a
   sort order, and where the application removes AND and OR.
 - Error-based SQL injection is found where quotes are escaped but the database

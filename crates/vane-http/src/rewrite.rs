@@ -79,7 +79,7 @@ impl RewriteRuntime {
         if !changed {
             return request.clone();
         }
-        Request::from_raw(request.url.clone(), Bytes::from(raw))
+        request.with_raw(Bytes::from(raw))
     }
 
     pub(crate) fn rewrite_response(&self, response: &Response) -> Response {

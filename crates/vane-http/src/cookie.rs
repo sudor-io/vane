@@ -66,19 +66,24 @@ impl CookieJar {
 
     /// Build the `Cookie` header value for `url`, merging any cookie header the
     /// caller already set. Jar cookies win on name collision (the session is
-    /// authoritative over caller-supplied defaults).
+    /// authoritative over caller-supplied defaults), except over the cookies
+    /// named in `keep`, which carry a test payload.
     pub fn apply(
         &self,
         url: &Url,
         existing: Option<&str>,
         include_globals: bool,
+        keep: &[String],
     ) -> Option<String> {
         let mut pairs: BTreeMap<String, String> = BTreeMap::new();
+        let mut kept: Vec<(String, String)> = Vec::new();
         if let Some(header) = existing {
             for part in header.split(';') {
                 if let Some((k, v)) = part.split_once('=') {
                     let k = k.trim();
-                    if !k.is_empty() {
+                    if keep.iter().any(|name| name == k) {
+                        kept.push((k.to_string(), v.trim().to_string()));
+                    } else if !k.is_empty() {
                         pairs.insert(k.to_string(), v.trim().to_string());
                     }
                 }
@@ -99,6 +104,7 @@ impl CookieJar {
             }
         }
 
+        pairs.extend(kept);
         if pairs.is_empty() {
             None
         } else {
@@ -245,11 +251,11 @@ mod tests {
         let login = url("http://app.test/login");
         jar.store_set_cookie(&login, "sid=abc; Path=/; HttpOnly");
         assert_eq!(
-            jar.apply(&url("http://app.test/account"), None, true)
+            jar.apply(&url("http://app.test/account"), None, true, &[])
                 .as_deref(),
             Some("sid=abc")
         );
-        assert_eq!(jar.apply(&url("http://other.test/"), None, true), None);
+        assert_eq!(jar.apply(&url("http://other.test/"), None, true, &[]), None);
     }
 
     #[test]
@@ -257,12 +263,12 @@ mod tests {
         let mut jar = CookieJar::default();
         jar.store_set_cookie(&url("http://app.test/"), "sid=abc; Domain=.test");
         assert_eq!(
-            jar.apply(&url("http://api.app.test/x"), None, true)
+            jar.apply(&url("http://api.app.test/x"), None, true, &[])
                 .as_deref(),
             Some("sid=abc")
         );
         assert_eq!(
-            jar.apply(&url("http://badexample.example/"), None, true),
+            jar.apply(&url("http://badexample.example/"), None, true, &[]),
             None
         );
     }
@@ -272,12 +278,14 @@ mod tests {
         let mut jar = CookieJar::default();
         jar.store_set_cookie(&url("http://app.test/admin/login"), "a=1; Path=/admin");
         assert!(jar
-            .apply(&url("http://app.test/admin/x"), None, true)
+            .apply(&url("http://app.test/admin/x"), None, true, &[])
             .is_some());
         assert!(jar
-            .apply(&url("http://app.test/adminx"), None, true)
+            .apply(&url("http://app.test/adminx"), None, true, &[])
             .is_none());
-        assert!(jar.apply(&url("http://app.test/"), None, true).is_none());
+        assert!(jar
+            .apply(&url("http://app.test/"), None, true, &[])
+            .is_none());
     }
 
     #[test]
@@ -285,14 +293,18 @@ mod tests {
         let mut jar = CookieJar::default();
         jar.store_set_cookie(&url("http://app.test/"), "sid=abc; Path=/");
         jar.store_set_cookie(&url("http://app.test/"), "sid=; Path=/; Max-Age=0");
-        assert!(jar.apply(&url("http://app.test/"), None, true).is_none());
+        assert!(jar
+            .apply(&url("http://app.test/"), None, true, &[])
+            .is_none());
     }
 
     #[test]
     fn secure_cookies_need_https() {
         let mut jar = CookieJar::default();
         jar.store_set_cookie(&url("http://app.test/"), "sid=abc; Secure");
-        assert!(jar.apply(&url("http://app.test/"), None, true).is_none());
+        assert!(jar
+            .apply(&url("http://app.test/"), None, true, &[])
+            .is_none());
     }
 
     #[test]
@@ -301,8 +313,16 @@ mod tests {
         jar.set_global("theme", "dark");
         jar.store_set_cookie(&url("http://app.test/"), "sid=new");
         let merged = jar
-            .apply(&url("http://app.test/"), Some("sid=old; lang=en"), true)
+            .apply(
+                &url("http://app.test/"),
+                Some("sid=old; lang=en"),
+                true,
+                &[],
+            )
             .unwrap();
+        let keep = ["sid".to_string()];
+        let tested = jar.apply(&url("http://app.test/"), Some("sid=x'"), true, &keep);
+        assert_eq!(tested.as_deref(), Some("sid=x'; theme=dark"));
         assert!(merged.contains("sid=new"), "{merged}");
         assert!(merged.contains("lang=en"), "{merged}");
         assert!(merged.contains("theme=dark"), "{merged}");

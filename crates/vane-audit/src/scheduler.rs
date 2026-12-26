@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures::StreamExt;
 use tokio::sync::OnceCell;
 
 use vane_core::active::{ActiveCheck, AuditHttp, H2Probe, H2ProbeOutcome, RawProbeOutcome};
@@ -31,6 +32,8 @@ use vane_core::config::{FailureBudgetConfig, InsertionPointConfig};
 use vane_core::task::CheckScope;
 use vane_core::{InsertionPoint, Phase, Request, Response};
 use vane_crawl::CrawledPage;
+
+use crate::overlap::Address;
 
 /// How long a target may stay silent, and how many requests must have failed
 /// meanwhile, before the audit gives up on it.
@@ -40,6 +43,8 @@ const SILENT_FAILURES: u32 = 10;
 /// add up; after this long, a handful is enough.
 const LONG_SILENCE: Duration = Duration::from_secs(120);
 const LONG_SILENT_FAILURES: u32 = 3;
+/// Pause between attempts to reach a target that refuses connections.
+const OUTAGE_RETRY: Duration = Duration::from_secs(1);
 
 /// Global consecutive-transport-failure circuit breaker.
 pub struct Breaker {
@@ -47,6 +52,13 @@ pub struct Breaker {
     threshold: u32,
     /// When the current run of failures began.
     silent_since: Mutex<Option<Instant>>,
+    /// Requests answered so far.
+    answers: AtomicU32,
+    /// Held by the request that waits for the target to come back.
+    outage: tokio::sync::Mutex<()>,
+    waiting: AtomicBool,
+    /// Why the audit gave up.
+    reason: Mutex<Option<String>>,
 }
 
 impl Breaker {
@@ -55,12 +67,73 @@ impl Breaker {
             consecutive: AtomicU32::new(0),
             threshold,
             silent_since: Mutex::default(),
+            answers: AtomicU32::new(0),
+            outage: tokio::sync::Mutex::default(),
+            waiting: AtomicBool::new(false),
+            reason: Mutex::default(),
         }
     }
 
+    /// Whether requests are held back until the target accepts connections.
+    pub fn waiting(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Send; if the target does not even accept the connection (it restarts,
+    /// or is overloaded), wait for it instead of using up the tests that are
+    /// left. Such a request was never sent, so sending it again is safe.
+    async fn send_when_up<F>(&self, send: impl Fn() -> F) -> anyhow::Result<Response>
+    where
+        F: Future<Output = anyhow::Result<Response>>,
+    {
+        let refused = |result: &anyhow::Result<Response>| {
+            result.as_ref().is_err_and(|e| {
+                matches!(
+                    e.downcast_ref::<vane_http::SendError>(),
+                    Some(vane_http::SendError::Connect(_))
+                )
+            })
+        };
+        if self.tripped() {
+            // What is still running would only wait for its timeouts.
+            return Err(vane_http::SendError::Transport("the audit was stopped".into()).into());
+        }
+        let result = send().await;
+        if !refused(&result) {
+            return result;
+        }
+        let answers = self.answers.load(Ordering::Relaxed);
+        self.silent_since
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
+        // One request asks at a time; the others follow once it gets through.
+        let _turn = self.outage.lock().await;
+        self.waiting.store(true, Ordering::Relaxed);
+        let last = loop {
+            let result = send().await;
+            // Others are being answered: only this address is closed.
+            let others = self.answers.load(Ordering::Relaxed) != answers;
+            if !refused(&result) || others || self.silence() >= SILENCE {
+                break result;
+            }
+            tokio::time::sleep(OUTAGE_RETRY).await;
+        };
+        self.waiting.store(false, Ordering::Relaxed);
+        last
+    }
+
+    /// Once true it stays true: the tests skipped meanwhile are not made up
+    /// for when the target comes back.
     pub fn tripped(&self) -> bool {
-        let failures = self.consecutive.load(Ordering::Relaxed);
-        self.threshold > 0 && (failures >= self.threshold || self.silent(failures))
+        let mut reason = self.reason.lock().unwrap();
+        if reason.is_none() {
+            let failures = self.consecutive.load(Ordering::Relaxed);
+            if self.threshold > 0 && (failures >= self.threshold || self.silent(failures)) {
+                *reason = Some(self.describe(failures));
+            }
+        }
+        reason.is_some()
     }
 
     /// A dead server lets requests time out one by one, so counting alone
@@ -76,7 +149,10 @@ impl Breaker {
     }
 
     pub fn reason(&self) -> String {
-        let failures = self.consecutive.load(Ordering::Relaxed);
+        self.reason.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    fn describe(&self, failures: u32) -> String {
         if failures >= self.threshold {
             return format!("{failures} consecutive transport failures");
         }
@@ -87,6 +163,7 @@ impl Breaker {
     }
 
     fn success(&self) {
+        self.answers.fetch_add(1, Ordering::Relaxed);
         self.consecutive.store(0, Ordering::Relaxed);
         *self.silent_since.lock().unwrap() = None;
     }
@@ -274,6 +351,7 @@ pub struct CountingHttp<'a> {
     breaker: &'a Breaker,
     lane: &'a Lane,
     first: Option<&'a FirstResponses>,
+    address: Option<Address>,
     started: AtomicBool,
     sent: AtomicU32,
     failed: AtomicU32,
@@ -286,13 +364,18 @@ struct QuietHttp<'a> {
 }
 
 impl AuditHttp for QuietHttp<'_> {
+    fn cookies_for(&self, url: &url::Url) -> Vec<(String, String)> {
+        self.http.inner.cookies_for(url)
+    }
+
     fn send<'b>(
         &'b self,
         request: Request,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response>> + Send + 'b>> {
         Box::pin(async move {
-            let send = self.http.inner.send(request);
-            let result = vane_http::in_session(self.lane.lane.quiet_session, send).await;
+            let session = self.lane.lane.quiet_session;
+            let send = || vane_http::in_session(session, self.http.inner.send(request.clone()));
+            let result = self.http.breaker.send_when_up(send).await;
             self.http.account(&result);
             result
         })
@@ -306,6 +389,7 @@ impl<'a> CountingHttp<'a> {
             breaker,
             lane,
             first: None,
+            address: None,
             started: AtomicBool::new(false),
             sent: AtomicU32::new(0),
             failed: AtomicU32::new(0),
@@ -315,6 +399,12 @@ impl<'a> CountingHttp<'a> {
     /// Share the response to this unit's first request with other units.
     pub fn sharing_first(mut self, first: &'a FirstResponses) -> Self {
         self.first = Some(first);
+        self
+    }
+
+    /// Mind that `address` may fail when requests overlap.
+    pub fn minding(mut self, address: Address) -> Self {
+        self.address = Some(address);
         self
     }
 
@@ -343,18 +433,36 @@ impl<'a> CountingHttp<'a> {
 }
 
 impl AuditHttp for CountingHttp<'_> {
+    fn cookies_for(&self, url: &url::Url) -> Vec<(String, String)> {
+        self.inner.cookies_for(url)
+    }
+
     fn send<'b>(
         &'b self,
         request: Request,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response>> + Send + 'b>> {
         Box::pin(async move {
+            // Before the lane: a confirmation waits for what is inside.
+            let _turn = match &self.address {
+                Some(address) => address.turn().await,
+                None => None,
+            };
             let _lane = self.lane.enter().await;
             let shareable = !self.started.swap(true, Ordering::Relaxed)
                 && request.parsed().method.eq_ignore_ascii_case("GET")
                 && request.parsed().body.is_empty();
             let result = match self.first {
-                Some(first) if shareable => first.get(&request, self.inner).await,
-                _ => self.inner.send(request).await,
+                Some(first) if shareable => {
+                    let send = || first.get(&request, self.inner);
+                    self.breaker.send_when_up(send).await
+                }
+                _ => {
+                    let send = || self.inner.send(request.clone());
+                    match &self.address {
+                        Some(address) => address.send(|| self.breaker.send_when_up(send)).await,
+                        None => self.breaker.send_when_up(send).await,
+                    }
+                }
             };
             self.account(&result);
             result
@@ -423,6 +531,14 @@ impl Item<'_> {
                         < self.budget.skip_insertion_point_after
             }
             None => true,
+        }
+    }
+
+    /// Give points that were given up another chance.
+    pub fn forgive(&self) {
+        self.abandoned.store(0, Ordering::Relaxed);
+        for failures in &self.ip_failures {
+            failures.store(0, Ordering::Relaxed);
         }
     }
 
@@ -643,6 +759,118 @@ fn item_signature(page: &CrawledPage, ips: &[InsertionPoint]) -> String {
 /// Pages on which headers absent from the request are tested.
 const HEADER_SAMPLE: usize = 10;
 
+/// Whether a page speaks of the visitor's `User-Agent` or `Referer`. Scripts
+/// write these names differently.
+fn shows_headers(response: &vane_core::Response) -> bool {
+    let body = String::from_utf8_lossy(response.body()).to_ascii_lowercase();
+    ["user agent", "user-agent", "referer"]
+        .iter()
+        .any(|name| body.contains(name))
+}
+
+/// Pages on which one cookie is tested: those that answer differently when it
+/// changes, and a few others, where it may be used without a visible trace.
+const COOKIE_USERS: usize = 20;
+const COOKIE_SAMPLE: usize = 4;
+
+/// Whether an application is likely to do more with a cookie than look up a
+/// session or count visitors.
+fn is_input_cookie(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let session = ["sess", "token", "csrf", "xsrf", "auth", "jwt"];
+    let statistics = [
+        "_ga", "_gid", "_fbp", "__utm", "__cf", "cf_", "ak_bmsc", "bm_", "awsalb", "incap_",
+    ];
+    if name.ends_with("sid")
+        || session.iter().any(|s| name.contains(s))
+        || statistics.iter().any(|s| name.starts_with(s))
+    {
+        return false;
+    }
+    // A long run of letters and digits is a random identifier.
+    let random = value.len() >= 20
+        && value.bytes().all(|b| b.is_ascii_alphanumeric())
+        && value.bytes().any(|b| b.is_ascii_digit());
+    !random
+}
+
+/// Add points for the cookies the site has set: the session sends them, so
+/// the recorded requests do not contain them. `cookies` gives those sent to
+/// an address. Returns the names of the cookies to be tested.
+pub async fn add_cookie_points(
+    items: &mut [Item<'_>],
+    cfg: &InsertionPointConfig,
+    cookies: impl Fn(&url::Url) -> Vec<(String, String)>,
+    http: &dyn AuditHttp,
+    concurrency: usize,
+) -> Vec<String> {
+    let mut asked = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let request = &item.page.exchange.request;
+        let mut points = Vec::new();
+        for (name, value) in cookies(&request.url) {
+            let known = item.ips.iter().any(|ip| {
+                ip.kind == vane_core::InsertionKind::ParamCookie
+                    && ip.name.split('@').next() == Some(&name)
+            });
+            if !known && is_input_cookie(&name, &value) {
+                points.extend(vane_core::session_cookie_points(
+                    request, &name, &value, cfg,
+                ));
+            }
+        }
+        if !points.is_empty() {
+            asked.push((index, request.clone(), points));
+        }
+    }
+    // Whether the page changes with the cookie, for each point.
+    let answered: Vec<(usize, Vec<(InsertionPoint, bool)>)> = futures::stream::iter(asked)
+        .map(|(index, request, points)| async move {
+            let body = |request: Request| async move {
+                let response = http.send(request).await.ok()?;
+                Some((response.status(), response.body().to_vec()))
+            };
+            let mut same = None;
+            if request.parsed().method == "GET" {
+                let first = body(request.clone()).await;
+                // A page that is different every time shows nothing.
+                let second = body(request.clone()).await;
+                same = first.filter(|first| second.as_ref() == Some(first));
+            }
+            let mut out = Vec::new();
+            for point in points {
+                let mut used = false;
+                if same.is_some() {
+                    // Another value, and one that breaks a query or a page.
+                    let other = format!("{}7'\"", point.original_text());
+                    let changed = body(point.build_request(&request, other.as_bytes())).await;
+                    used = changed.is_some() && changed != same;
+                }
+                out.push((point, used));
+            }
+            (index, out)
+        })
+        .buffered(concurrency.max(1))
+        .collect()
+        .await;
+
+    let mut pages: HashMap<(String, bool), usize> = HashMap::new();
+    let mut names = std::collections::BTreeSet::new();
+    for (index, points) in answered {
+        for (point, used) in points {
+            let count = pages.entry((point.name.clone(), used)).or_default();
+            if *count >= if used { COOKIE_USERS } else { COOKIE_SAMPLE } {
+                continue;
+            }
+            *count += 1;
+            names.insert(point.name.split('@').next().unwrap_or("").to_string());
+            items[index].ip_failures.push(AtomicU32::new(0));
+            items[index].ips.push(point);
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// A header point synthesised for a header the request does not carry.
 fn is_added_header(ip: &InsertionPoint) -> bool {
     ip.kind == vane_core::InsertionKind::Header && ip.range.is_empty()
@@ -698,8 +926,9 @@ pub fn build_items<'a>(
         }
         // Headers the request did not carry are handled by code shared across
         // the application (logging, statistics), so a sample of pages does.
+        // Pages that talk about these headers read them, so all are tested.
         header_items += 1;
-        if header_items > HEADER_SAMPLE {
+        if header_items > HEADER_SAMPLE && !shows_headers(response) {
             ips.retain(|ip| !is_added_header(ip));
         }
         let ip_failures = (0..ips.len()).map(|_| AtomicU32::new(0)).collect();
@@ -1101,7 +1330,10 @@ mod tests {
         assert!(slow.tripped());
         assert!(slow.reason().starts_with("no answer for 6"));
         slow.success();
-        assert!(!slow.tripped());
+        assert!(slow.tripped(), "tests were skipped meanwhile");
+        assert!(slow.reason().starts_with("no answer for 6"));
+
+        let slow = Breaker::new(1000);
         for _ in 0..LONG_SILENT_FAILURES {
             slow.failure();
         }
@@ -1173,6 +1405,71 @@ mod tests {
         .await
         .expect("no deadlock between measurement and load");
         assert_eq!(timed.sent(), 3);
+    }
+
+    /// Refuses connections until `up`, and always those to `/closed`.
+    struct Restarting {
+        up: Instant,
+        refused: AtomicU32,
+    }
+    impl AuditHttp for Restarting {
+        fn send<'b>(
+            &'b self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response>> + Send + 'b>> {
+            Box::pin(async move {
+                if Instant::now() < self.up || request.url.path() == "/closed" {
+                    self.refused.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!(vane_http::SendError::Connect("refused".into()));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(Response::from_raw(
+                    Bytes::from_static(b"HTTP/1.1 200 OK\r\n\r\nx"),
+                    ResponseMeta::unmeasured(),
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_outage_costs_no_tests() {
+        let net = Restarting {
+            up: Instant::now() + Duration::from_millis(1500),
+            refused: AtomicU32::new(0),
+        };
+        let (breaker, lane) = (Breaker::new(5), Lane::new(1));
+        let http = CountingHttp::new(&net, &breaker, &lane);
+        let sends = (0..30).map(|_| http.send(get("http://t.test/")));
+        let answers = futures::future::join_all(sends).await;
+        assert!(answers.iter().all(|r| r.is_ok()));
+        assert_eq!((http.sent(), http.failed()), (30, 0));
+        assert!(!breaker.tripped() && !breaker.waiting());
+        assert!(
+            net.refused.load(Ordering::SeqCst) < 40,
+            "one asks at a time"
+        );
+
+        // One closed address does not hold anything up while others answer.
+        let busy = async {
+            for _ in 0..100 {
+                http.send(get("http://t.test/")).await.unwrap();
+            }
+        };
+        let started = Instant::now();
+        let closed = async {
+            let result = http.send(get("http://t.test/closed")).await;
+            assert!(result.is_err());
+            assert!(started.elapsed() < Duration::from_secs(2));
+        };
+        futures::future::join(busy, closed).await;
+        assert_eq!(http.failed(), 1);
+
+        // Given up: what is still running ends at once.
+        for _ in 0..5 {
+            breaker.failure();
+        }
+        assert!(breaker.tripped());
+        assert!(http.send(get("http://t.test/")).await.is_err());
     }
 
     #[tokio::test]

@@ -6,6 +6,8 @@
 //! ([`derive_insertion_points`]) is a pure function of (request, config).
 
 use crate::http::Request;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -94,6 +96,44 @@ pub struct InsertionPoint {
     /// `Content-Type` header) so a parameter can be swapped into a request
     /// that had no body to begin with.
     pub create_form_body: bool,
+    /// The application stores this value as base64: the payload is encoded
+    /// the same way. `base_value` holds the decoded text.
+    pub base64: bool,
+}
+
+/// `value` decoded, if it is base64 of readable text. Ordinary words can be
+/// valid base64 too, but then decode to unreadable bytes.
+fn base64_text(value: &[u8]) -> Option<Vec<u8>> {
+    let value = percent_decoded(value);
+    let bare = value.trim_ascii_end();
+    let unpadded = bare.len() - bare.iter().rev().take_while(|b| **b == b'=').count();
+    if unpadded < 6 || (bare.len() != unpadded && !bare.len().is_multiple_of(4)) {
+        return None;
+    }
+    let text = STANDARD_NO_PAD.decode(&bare[..unpadded]).ok()?;
+    text.iter()
+        .all(|b| (b' '..0x7f).contains(b))
+        .then_some(text)
+}
+
+/// Replace `%XX`; everything else, `+` included, stays.
+fn percent_decoded(value: &[u8]) -> Vec<u8> {
+    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        match (value[i], hex(value.get(i + 1)), hex(value.get(i + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 impl InsertionPoint {
@@ -103,6 +143,9 @@ impl InsertionPoint {
     /// strings come without quotes and escapes.
     pub fn original_text(&self) -> String {
         let text = String::from_utf8_lossy(&self.base_value).into_owned();
+        if self.base64 {
+            return text;
+        }
         match self.kind {
             InsertionKind::ParamUrl | InsertionKind::ParamBody => text.replace('+', "%20"),
             InsertionKind::ParamJson => match serde_json::from_str(&text) {
@@ -128,6 +171,7 @@ impl InsertionPoint {
             prefix: Vec::new(),
             suffix: Vec::new(),
             create_form_body: false,
+            base64: false,
         }
     }
 
@@ -148,6 +192,7 @@ impl InsertionPoint {
             prefix,
             suffix: Vec::new(),
             create_form_body,
+            base64: false,
         }
     }
 
@@ -168,12 +213,49 @@ impl InsertionPoint {
             prefix,
             suffix: b"\r\n".to_vec(),
             create_form_body: false,
+            base64: false,
         }
+    }
+
+    /// The same place, with payloads encoded as base64, if that is how the
+    /// application keeps this value.
+    pub fn in_base64(&self) -> Option<Self> {
+        use InsertionKind::{ParamBody, ParamCookie, ParamUrl};
+        if self.base64 || !matches!(self.kind, ParamUrl | ParamBody | ParamCookie) {
+            return None;
+        }
+        Some(Self {
+            name: format!("{}@base64", self.name),
+            base_value: base64_text(&self.base_value)?,
+            base64: true,
+            ..self.clone()
+        })
     }
 
     /// Build the payload-bearing request for `base` by splicing `payload`
     /// (with this point's prefix) into its range.
     pub fn build_request(&self, base: &Request, payload: &[u8]) -> Request {
+        let mut request = self.with_payload(base, payload);
+        // Points inside a cookie's value have another kind.
+        if self.kind == InsertionKind::ParamCookie || base.header("cookie").is_some() {
+            request.mark_tampered_cookies(base);
+        }
+        request
+    }
+
+    fn with_payload(&self, base: &Request, payload: &[u8]) -> Request {
+        let encoded;
+        let payload = if self.base64 {
+            // Payloads arrive encoded for their place in the request.
+            encoded = STANDARD
+                .encode(percent_decoded(payload))
+                .replace('+', "%2B")
+                .replace('/', "%2F")
+                .replace('=', "%3D");
+            encoded.as_bytes()
+        } else {
+            payload
+        };
         let mut injected =
             Vec::with_capacity(self.prefix.len() + payload.len() + self.suffix.len());
         injected.extend_from_slice(&self.prefix);
@@ -207,6 +289,45 @@ fn build_with_form_body(base: &Request, body: &[u8]) -> Request {
 mod tests {
     use super::*;
     use bytes::Bytes;
+
+    #[test]
+    fn base64_values_get_base64_payloads() {
+        let url = url::Url::parse("http://x.test/?u=YWRtaW4%3D").unwrap();
+        let base = Request::get(url);
+        let point = |value: &[u8]| {
+            let at = base.raw().windows(2).position(|w| w == b"u=").unwrap() + 2;
+            InsertionPoint::splice(InsertionKind::ParamUrl, "u", value.to_vec(), at..at + 10)
+        };
+        let inside = point(b"YWRtaW4%3D").in_base64().expect("readable text");
+        assert_eq!(inside.original_text(), "admin");
+        let built = inside.build_request(&base, b"admin'%20--%20");
+        assert_eq!(built.parsed().target, "/?u=YWRtaW4nIC0tIA%3D%3D");
+        for plain in [
+            "admin",
+            "password",
+            "12345678",
+            "index.php",
+            "YWRtaW4=x",
+            "",
+        ] {
+            assert!(point(plain.as_bytes()).in_base64().is_none(), "{plain}");
+        }
+    }
+
+    #[test]
+    fn a_payload_in_a_cookie_is_marked() {
+        let url = url::Url::parse("http://x.test/").unwrap();
+        let raw = b"GET / HTTP/1.1\r\nHost: x.test\r\nCookie: a=1; b=2\r\n\r\n";
+        let base = Request::from_raw(url, Bytes::from_static(raw));
+        let at = raw.windows(4).position(|w| w == b"; b=").unwrap() + 4;
+        let kind = InsertionKind::ParamCookie;
+        let built =
+            InsertionPoint::splice(kind, "b", b"2".to_vec(), at..at + 1).build_request(&base, b"x");
+        assert_eq!(built.tampered_cookies(), ["b"]);
+        assert!(base.tampered_cookies().is_empty());
+        let rewritten = built.with_raw(built.raw().clone());
+        assert_eq!(rewritten.tampered_cookies(), ["b"]);
+    }
 
     #[test]
     fn insertion_point_splices() {

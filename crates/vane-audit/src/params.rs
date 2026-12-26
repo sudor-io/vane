@@ -7,7 +7,7 @@
 
 use crate::scheduler::is_static_asset;
 use futures::StreamExt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use vane_checks::diff::{payload_tokens, Baseline, Fingerprint};
 use vane_core::active::AuditHttp;
 use vane_core::http::{HttpExchange, Request, Response};
@@ -392,19 +392,27 @@ pub async fn discover(
 ) -> Vec<CrawledPage> {
     let mut names: Vec<String> = COMMON.iter().map(|n| n.to_string()).collect();
     names.extend(site_names(pages));
-    // Paths already seen with parameters are tested with those.
-    let known: HashSet<&str> = pages
+    // Parameters already seen on a path are tested anyway. It may take others:
+    // what a page's own script sends is not all its server reads.
+    let mut known: HashMap<&str, HashSet<String>> = HashMap::new();
+    for page in pages {
+        let url = &page.exchange.request.url;
+        let seen = url.query_pairs().map(|(name, _)| name.into_owned());
+        known.entry(url.path()).or_default().extend(seen);
+    }
+    let (names, known) = (&names, &known);
+    let mut asked = HashSet::new();
+    let candidates: Vec<&CrawledPage> = pages
         .iter()
-        .filter(|p| p.exchange.request.url.query().is_some())
-        .map(|p| p.exchange.request.url.path())
+        .filter(|p| is_candidate(p) && asked.insert(p.exchange.request.url.path()))
         .collect();
-    let names = &names;
-    let candidates = pages
-        .iter()
-        .filter(|p| is_candidate(p) && !known.contains(p.exchange.request.url.path()));
     futures::stream::iter(candidates)
         .map(|page| async move {
-            let found = parameters_of(page, names, http).await?;
+            let mut found = parameters_of(page, names, http).await?;
+            if let Some(seen) = known.get(page.exchange.request.url.path()) {
+                // Any name does on such a page, so another adds nothing.
+                found.retain(|n| !seen.contains(n) && (n != ANY_NAME || seen.is_empty()));
+            }
             if found.is_empty() {
                 return None;
             }
@@ -484,7 +492,16 @@ mod tests {
         let http = App::default();
         let mut pages = Vec::new();
         for path in [
-            "/greet", "/item", "/odd", "/stock", "/echo", "/clock", "/plain",
+            "/greet",
+            "/item",
+            "/odd",
+            "/stock",
+            "/echo",
+            "/clock",
+            "/plain",
+            // Seen with a parameter: that one is known, others may exist.
+            "/item?colour=red",
+            "/greet?name=Jo",
         ] {
             let request = Request::get(format!("http://t.test{path}").parse().unwrap());
             let response = http.send(request.clone()).await.unwrap();
@@ -502,7 +519,6 @@ mod tests {
         assert_eq!(
             found,
             [
-                "/greet?name=Vane",
                 "/item?id=1",
                 "/odd?zorkValue=vane",
                 "/stock?productId=1",
@@ -510,6 +526,6 @@ mod tests {
             ]
         );
         let sent = http.0.load(Ordering::Relaxed) - sent;
-        assert!(sent < 150, "{sent} requests for 7 pages");
+        assert!(sent < 150, "{sent} requests for 9 pages");
     }
 }

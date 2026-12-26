@@ -135,6 +135,12 @@ Finding parameter names reflect how the point was discovered:
   forwarded URL or `user.profile.bio` for a JSON object.
 - A swapped parameter uses `<name>@<kind>`, such as `tenant@param_cookie` when a
   query parameter named `tenant` is also tested in a cookie location.
+- `<name>@base64` is a value the application keeps as base64. Payloads are
+  encoded the same way.
+- Cookies set by the site are tested although the crawled requests do not show
+  them: on up to 20 pages that answer differently when the cookie changes, and
+  on up to 4 others. Session identifiers, tokens, and statistics cookies are
+  left out.
 - Whole-body and filename targets appear as `(body)` and `(filename)`.
 
 ### Nested input exploration

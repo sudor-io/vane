@@ -80,15 +80,50 @@ pub fn derive_insertion_points(req: &Request, cfg: &InsertionPointConfig) -> Vec
         derive_swapped_points(raw, parsed, &mut ips);
     }
 
-    ips.retain(|ip| {
-        let name = ip.name.to_ascii_lowercase();
-        !cfg.skip_parameters.iter().any(|p| {
-            let p = p.to_ascii_lowercase();
-            name == p || name.ends_with(&format!(".{p}")) || name.starts_with(&format!("{p}@"))
-        })
-    });
+    let encoded: Vec<_> = ips.iter().filter_map(InsertionPoint::in_base64).collect();
+    ips.extend(encoded);
+    ips.retain(|ip| !skipped(ip, cfg));
     ips.truncate(cfg.max_per_request);
     ips
+}
+
+fn skipped(ip: &InsertionPoint, cfg: &InsertionPointConfig) -> bool {
+    let name = ip.name.to_ascii_lowercase();
+    cfg.skip_parameters.iter().any(|p| {
+        let p = p.to_ascii_lowercase();
+        name == p || name.ends_with(&format!(".{p}")) || name.starts_with(&format!("{p}@"))
+    })
+}
+
+/// Points for a cookie that the session adds when the request is sent, and
+/// that the request itself therefore does not show.
+pub fn session_cookie_points(
+    request: &Request,
+    name: &str,
+    value: &str,
+    cfg: &InsertionPointConfig,
+) -> Vec<InsertionPoint> {
+    let (raw, parsed) = (request.raw(), request.parsed());
+    if !cfg.kinds.iter().any(|k| k == "param_cookie") {
+        return Vec::new();
+    }
+    let kind = InsertionKind::ParamCookie;
+    let mut point = match cookie_line_end(raw, parsed) {
+        Some(end) => {
+            InsertionPoint::appended(kind, name, end, format!("; {name}=").into_bytes(), false)
+        }
+        None => {
+            let end = parsed.head.end.saturating_sub(2);
+            InsertionPoint::added_header(kind, name, end, format!("Cookie: {name}=").into_bytes())
+        }
+    };
+    point.base_value = value.as_bytes().to_vec();
+    // A value kept as base64 is only read in that form.
+    let point = point.in_base64().unwrap_or(point);
+    if skipped(&point, cfg) {
+        return Vec::new();
+    }
+    vec![point]
 }
 
 /// Raw (not percent-decoded) pairs of an `a=1&b=2` string.

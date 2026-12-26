@@ -1,8 +1,11 @@
 //! HTML link extraction (spec-grade via html5ever/scraper).
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use scraper::{Html, Selector};
 use url::Url;
-use vane_core::http::Response;
+use vane_core::http::{Request, Response};
 
 fn selector(expr: &str) -> Selector {
     Selector::parse(expr).expect("static selector must compile")
@@ -106,8 +109,8 @@ pub fn forms_as(
 }
 
 /// Names of lists that change a setting instead of opening something.
-static SETTING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
+static SETTING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
         r"(?i)level|lang|locale|currency|theme|security|role|status|sort|order|country|state|city|month|day|year|zone|size|limit|qty|quantity|amount",
     )
     .expect("static regex")
@@ -232,11 +235,7 @@ pub fn read_forms(
                 }
                 ("textarea", _) => {
                     let t: String = el.text().collect();
-                    FieldValue::Text(if t.trim().is_empty() {
-                        "vane".into()
-                    } else {
-                        t
-                    })
+                    FieldValue::Text(if t.trim().is_empty() { GUESS.into() } else { t })
                 }
                 (_, "submit" | "image") => {
                     if submit_done {
@@ -350,9 +349,74 @@ pub fn smart_value(ty: &str, name: &str) -> String {
         _ if n.contains("name") => "Vane",
         _ if n.contains("city") => "Springfield",
         _ if n.contains("country") => "US",
-        _ => "vane",
+        _ => GUESS,
     };
     v.to_string()
+}
+
+/// What [`smart_value`] enters where nothing tells what is expected.
+const GUESS: &str = "vane";
+
+/// `request` with numbers where a value was only guessed, or `None` if there
+/// are none. Servers that convert their input refuse words for a number before
+/// they run any code of the page.
+pub fn with_numbers(request: &Request) -> Option<Request> {
+    static IN_JSON: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r#"(:\s*)"{GUESS}""#)).expect("static regex"));
+    static IN_PART: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"(name="[^"]*"\r\n\r\n){GUESS}\r\n"#)).expect("static regex")
+    });
+    fn pairs(text: &str) -> String {
+        let number = |pair: &str| match pair.split_once('=') {
+            Some((name, GUESS)) => format!("{name}=1"),
+            _ => pair.to_string(),
+        };
+        text.split('&').map(number).collect::<Vec<_>>().join("&")
+    }
+
+    let mut url = request.url.clone();
+    if let Some(query) = request.url.query() {
+        url.set_query(Some(&pairs(query)));
+    }
+    let raw = std::str::from_utf8(request.raw()).ok()?;
+    let (head, body) = raw.split_once("\r\n\r\n")?;
+    let kind = request
+        .header("content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let new_body = if kind.contains("urlencoded") {
+        pairs(body)
+    } else if kind.contains("json") {
+        IN_JSON.replace_all(body, "${1}\"1\"").into_owned()
+    } else if kind.contains("multipart") {
+        IN_PART.replace_all(body, "${1}1\r\n").into_owned()
+    } else {
+        body.to_string()
+    };
+    if url == request.url && new_body == body {
+        return None;
+    }
+    let (first, headers) = head.split_once("\r\n")?;
+    let mut parts = first.splitn(3, ' ');
+    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    let target = match target.split_once('?') {
+        Some((path, query)) => format!("{path}?{}", pairs(query)),
+        None => target.to_string(),
+    };
+    let headers: Vec<String> = headers
+        .split("\r\n")
+        .map(|line| match line.split_once(':') {
+            Some((name, _)) if name.eq_ignore_ascii_case("content-length") => {
+                format!("{name}: {}", new_body.len())
+            }
+            _ => line.to_string(),
+        })
+        .collect();
+    let raw = format!(
+        "{method} {target} {version}\r\n{}\r\n\r\n{new_body}",
+        headers.join("\r\n")
+    );
+    Some(Request::from_raw(url, raw.into()))
 }
 
 fn json_form_request(action: &Url, fields: &[(String, FieldValue)]) -> vane_core::http::Request {
@@ -633,6 +697,34 @@ mod discovery_tests {
             "{post}"
         );
         assert_eq!(reqs[1].url.as_str(), "http://t.test/search?q=vane");
+    }
+
+    #[test]
+    fn guessed_words_become_numbers() {
+        let base: Url = "http://t.test/".parse().unwrap();
+        let page = html(
+            "<form method=post action=/a><input name=stars><input name=mail><input name=k value='a vane'></form>\
+             <form action=/b><input name=stars></form>\
+             <form method=post action=/c enctype=multipart/form-data><input name=stars><input type=file name=f></form>\
+             <form method=post action=/d><input name=n type=number></form>",
+        );
+        let sent = forms(&base, &page, true);
+        let first = with_numbers(&sent[0]).unwrap();
+        assert_eq!(first.body(), b"stars=1&mail=vane%40example.com&k=a+vane");
+        assert_eq!(first.header("content-length"), Some("40"));
+        let second = with_numbers(&sent[1]).unwrap();
+        assert_eq!(second.url.as_str(), "http://t.test/b?stars=1");
+        assert!(second.raw().starts_with(b"GET /b?stars=1 HTTP/1.1\r\n"));
+        let third = with_numbers(&sent[2]).unwrap();
+        let body = String::from_utf8_lossy(third.body()).into_owned();
+        assert!(body.contains("name=\"stars\"\r\n\r\n1\r\n"), "{body}");
+        assert!(body.contains("text/plain\r\n\r\nvane\r\n"), "{body}");
+        assert_eq!(with_numbers(&sent[3]), None);
+
+        let raw = "POST /j HTTP/1.1\r\nHost: t.test\r\nContent-Type: application/json\r\nContent-Length: 26\r\n\r\n{\"a\": \"vane\",\"b\":\"vanes\"}";
+        let request = Request::from_raw("http://t.test/j".parse().unwrap(), raw.into());
+        let sent = with_numbers(&request).unwrap();
+        assert_eq!(sent.body(), br#"{"a": "1","b":"vanes"}"#);
     }
 
     #[test]

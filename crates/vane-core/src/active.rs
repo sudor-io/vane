@@ -86,6 +86,11 @@ pub trait AuditHttp: Send + Sync {
         Box::pin(async { Ok(H2ProbeOutcome::default()) })
     }
 
+    /// Cookies the session adds to a request for `url`: name and value.
+    fn cookies_for(&self, _url: &Url) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// A handle for response-time measurements: while it is held, the audit
     /// runner sends nothing else, so concurrent load cannot distort timings.
     /// The default (single-request clients, test doubles) just forwards.
@@ -120,6 +125,10 @@ impl<T: AuditHttp + ?Sized> AuditHttp for Forward<'_, T> {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<H2ProbeOutcome>> + Send + 'a>> {
         self.0.send_h2(url, probe, timeout)
+    }
+
+    fn cookies_for(&self, url: &Url) -> Vec<(String, String)> {
+        self.0.cookies_for(url)
     }
 
     // Re-wrap the inner client: the default would nest `Forward` forever.

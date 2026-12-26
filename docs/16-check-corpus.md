@@ -29,12 +29,13 @@ transport connectivity, and OAST availability.
 | SQL injection | `1049088` | `A2`/`A4` | Light / Medium | Input positions; timing confirmation needs `A4` |
 | Path traversal and open redirect | `1049344`, `5243136` | `A2`/`A1` | Light | Eligible positions and redirect behavior |
 | Template and expression evaluation | `1052800`, `1052448` | `A2`/`A3` | Light / Medium with OAST | Arithmetic evaluation context; callbacks for `A3` |
-| JWT handling | `2099457`, `2099459`, `9000304` | `A1` | Light | Observed JWT-shaped values in requests |
+| JWT handling | `2099457`, `2099459`, `9000304`, `9000439` | `A1` | Light | Tokens in requests, session cookies, or answers that hand them out |
 | CORS active probes | `2098689`, `9000305`, `9000306` | `A1` | Light | Credentialed cross-origin response headers |
 | Platform exposure (HTTP `PUT`, backup/source, GraphQL) | `9000307`, `9000308`, `9000309`, `9000310`, `9000311` | `A2` | Light | Discovered paths / GraphQL-looking requests |
 | Out-of-band blind checks (SSRF, XXE, command injection, JNDI, OGNL/SpEL, SSTI/SSI, language code injection) | `3146256`, `1049600`, `1048832`, `3146240`, `1052448`, `1052800`, `9000312`, `1051648`, `1051904`, `1052160`, `1052416`, `1052432` | `A2`/`A3` | Medium (or custom OAST profile) | Target reachability to OAST listener |
 | File upload | `9000430` | `A3` | Medium | Upload forms, and an address at which the file can be found again |
 | Session IDs and password reset | `9000431`, `9000432`, `9000433` | `A2`, `P1` | Light / Passive | Cookies set for new visitors; reset and password forms |
+| Files by number | `9000438` | `A2` | Light | Requests in which a number selects a document |
 | Web caches | `9000434`, `9000435` | `A3` | Medium | Responses with cache headers |
 | WebSockets | `9000436` | `A2` | Light | Addresses in crawled scripts; a session cookie |
 | Race conditions | `9000437` | `A5` | Intrusive | Requests for something that can be used once |
@@ -272,25 +273,30 @@ and language-specific code injection through DNS or HTTP callbacks.
 
 **Covered checks:**
 
-- `2099457` — JWT `alg=none` accepted (HS256 tokens only).
-- `2099459` — weak HMAC secret (HS256 tokens checked against common weak secret
-  candidates; a recovered secret is reported as evidence).
-- `9000304` — JWT signature not verified (claims are modified and signature
-  invalidated; acceptance indicates verification is absent).
+- `2099457` — a token with changed claims and `alg=none` is accepted.
+- `2099459` — weak HMAC secret (`HS256`, `HS384`, and `HS512` tokens are checked
+  offline against common secrets; a recovered secret is reported as evidence).
+- `9000304` — JWT signature not verified (changed claims with an invalid or
+  empty signature).
+- `9000439` — the sender chooses the key: a public key inside the token
+  (`jwk`), an empty file named as key (`kid`), or the public key from
+  `/.well-known/jwks.json` used as a shared secret.
 
-**How Vane finds tokens:** JWT-shaped values are identified from discovered
-requests. The `alg=none` check (`2099457`) reads only HS256 tokens from query
-parameters and cookies. The weak HMAC secret and unverified-signature checks
-also read tokens from `Authorization: Bearer` headers.
+**How Vane finds tokens:** in query parameters, in the `Authorization` header
+with or without `Bearer`, in the session's cookies, and in the `Set-Cookie` or
+`Authorization` header of a page that hands out a token. A session cookie is
+tested on the first page that depends on it, not on every page.
+
+**What counts as proof:** the forged token gets the same page as the genuine
+one, twice, and a wrongly signed token does not. Pages that answer everybody are
+not reported.
 
 **Tuning and interpretation:**
 
 - Ensure the scan includes requests carrying the tokens you want tested. OpenAPI
   seeding, authenticated sessions, or rewrite rules that add an `Authorization`
   header can expose protected endpoints and tokens.
-- The built-in JWT checks cover basic unsigned/weak-secret/invalid-signature
-  scenarios. They do not cover every JWT attack class (for example algorithm
-  confusion with public keys, key URL injection, or embedded-key trust issues).
+- Keys fetched from an address in the token (`jku`, `x5u`) are not tested.
 - A weak HMAC secret finding includes the recovered secret in evidence; protect
   reports accordingly.
 
