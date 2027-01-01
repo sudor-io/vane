@@ -135,12 +135,22 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// The headers that say who is scanning `url`, as lines of a raw request.
+pub(crate) fn identification_lines(ctx: &ActiveCheckContext<'_>, url: &url::Url) -> String {
+    let headers = ctx.http.identification(url);
+    headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect()
+}
+
 /// Fetch `url` as a visitor without any cookie or login.
 async fn as_stranger(ctx: &ActiveCheckContext<'_>, url: &url::Url) -> Option<HttpExchange> {
     let raw = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/html,*/*;q=0.8\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\n{}Accept: text/html,*/*;q=0.8\r\nConnection: close\r\n\r\n",
         target_of(url),
-        authority(url)
+        authority(url),
+        identification_lines(ctx, url)
     );
     let outcome = ctx
         .http

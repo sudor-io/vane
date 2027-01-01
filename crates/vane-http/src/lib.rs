@@ -462,6 +462,19 @@ impl HttpStack {
         trusted.iter().any(|t| same_site(dest, t))
     }
 
+    /// The configured headers that say who is scanning, for requests to `url`
+    /// that are written byte by byte. See [`identifies`].
+    pub fn identification(&self, url: &url::Url) -> Vec<(String, String)> {
+        if !self.is_trusted(url, url) {
+            return Vec::new();
+        }
+        let headers = self.static_headers.iter();
+        headers
+            .filter(|(name, value)| identifies(name, value))
+            .cloned()
+            .collect()
+    }
+
     fn log_exchange(&self, request: &Request, response: Option<Response>, label: &str) {
         let entry = LoggedExchange {
             exchange: HttpExchange {
@@ -1448,6 +1461,53 @@ impl HttpStack {
     }
 }
 
+/// Whether a configured header can go into a hand-written request that must
+/// not be signed in. Headers that describe the connection or the wanted answer
+/// belong to the check, and everything that may be a credential stays out.
+fn identifies(name: &str, value: &str) -> bool {
+    const OWN: &[&str] = &[
+        "accept",
+        "accept-encoding",
+        "connection",
+        "content-encoding",
+        "content-length",
+        "content-type",
+        "expect",
+        "host",
+        "http2-settings",
+        "keep-alive",
+        "range",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    const SECRET: &[&str] = &[
+        "auth",
+        "bearer",
+        "cookie",
+        "cred",
+        "csrf",
+        "jwt",
+        "key",
+        "pass",
+        "secret",
+        "session",
+        "sid",
+        "signature",
+        "token",
+        "xsrf",
+    ];
+    let name = name.to_ascii_lowercase();
+    let scheme = value.split(' ').next().unwrap_or("");
+    hyper::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
+        && hyper::header::HeaderValue::from_str(value).is_ok()
+        && !OWN.contains(&name.as_str())
+        && !name.starts_with("proxy-")
+        && !SECRET.iter().any(|word| name.contains(word))
+        && !["basic", "bearer", "digest"].contains(&scheme.to_ascii_lowercase().as_str())
+}
+
 async fn tls_handshake<S>(
     tls_config: &Arc<rustls::ClientConfig>,
     host: &str,
@@ -2270,6 +2330,10 @@ impl<'a> StackAuditHttp<'a> {
 }
 
 impl vane_core::active::AuditHttp for StackAuditHttp<'_> {
+    fn identification(&self, url: &url::Url) -> Vec<(String, String)> {
+        self.stack.identification(url)
+    }
+
     fn send<'b>(
         &'b self,
         request: vane_core::Request,
@@ -4594,6 +4658,32 @@ mod hardening_tests {
         cfg.http.headers.insert("X-Api-Key".into(), "s3cret".into());
         cfg.session.cookies.insert("sid".into(), "s3cret".into());
         cfg
+    }
+
+    #[test]
+    fn hand_written_requests_get_identifying_headers_but_no_credentials() {
+        let mut cfg = ScanConfig::default();
+        for (name, value) in [
+            ("User-Agent", "scanner"),
+            ("X-Tester", "me"),
+            ("Authorization", "Bearer s3cret"),
+            ("Cookie", "sid=s3cret"),
+            ("X-Api-Key", "s3cret"),
+            ("X-Auth-Token", "s3cret"),
+            ("X-Login", "Basic s3cret"),
+            ("Transfer-Encoding", "chunked"),
+            ("X-Broken", "a\r\nX-Other: b"),
+        ] {
+            cfg.http.headers.insert(name.into(), value.into());
+        }
+        let stack = HttpStack::new(&cfg).unwrap();
+        let target: url::Url = "http://site.test/".parse().unwrap();
+        stack.trust_target(&target);
+        let sent = stack.identification(&target);
+        let names: Vec<&str> = sent.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["User-Agent", "X-Tester"]);
+        let elsewhere = "http://other.test/".parse().unwrap();
+        assert!(stack.identification(&elsewhere).is_empty());
     }
 
     #[tokio::test]

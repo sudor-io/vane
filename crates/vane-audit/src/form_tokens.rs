@@ -378,6 +378,10 @@ impl AuditHttp for FormTokens<'_> {
         Box::pin(self.send_current(request))
     }
 
+    fn identification(&self, url: &url::Url) -> Vec<(String, String)> {
+        self.inner.identification(url)
+    }
+
     fn send_raw<'b>(
         &'b self,
         url: url::Url,

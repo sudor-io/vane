@@ -260,6 +260,10 @@ impl AuditHttp for QuietHttp<'_> {
             result
         })
     }
+
+    fn identification(&self, url: &url::Url) -> Vec<(String, String)> {
+        self.http.identification(url)
+    }
 }
 
 impl<'a> CountingHttp<'a> {
@@ -306,6 +310,10 @@ impl<'a> CountingHttp<'a> {
 }
 
 impl AuditHttp for CountingHttp<'_> {
+    fn identification(&self, url: &url::Url) -> Vec<(String, String)> {
+        self.inner.identification(url)
+    }
+
     fn send<'b>(
         &'b self,
         request: Request,

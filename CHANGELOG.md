@@ -13,6 +13,10 @@ All notable changes to Vane are documented in this file. The format follows
 
 ### Fixed
 
+- Every request carries the headers of `[http.headers]` that say who is scanning.
+  Requests written byte by byte (framing probes, the changed `Host` header, and
+  visits without a session) were sent without them. Headers that may be
+  credentials are still left out of those.
 - Operations of API descriptions and recorded files follow `scope.include` and
   `scope.exclude`; they were sent whatever the patterns said.
 - Requests sent as the second account no longer carry credentials that a script

@@ -549,6 +549,14 @@ Configured credentials (static headers, captured tokens, and `[session.cookies]`
 are only sent to the scan target and to the configured login and check URLs.
 They are never sent to another host, including after a redirect.
 
+Some requests are written byte by byte and must not be signed in: framing
+probes, requests with a changed `Host` header, and visits without a session.
+They carry the static headers that say who is scanning, such as `User-Agent` or
+`X-Scan-Owner`, but none that may be a credential. Those are headers whose name
+contains a word such as `auth`, `cookie`, `key`, `secret`, `session`, or
+`token`, and values that start with `Basic`, `Bearer`, or `Digest`. Choose a
+name without these words for a header that identifies the scan.
+
 ### Parallel sessions
 
 Many servers, including PHP with its default session storage, process one

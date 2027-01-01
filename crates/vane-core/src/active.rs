@@ -61,6 +61,15 @@ pub trait AuditHttp: Send + Sync {
         request: Request,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response>> + Send + 'a>>;
 
+    /// The configured headers that say who is scanning. Requests written byte
+    /// by byte ([`send_raw`](Self::send_raw), [`send_h2`](Self::send_h2)) are
+    /// sent as they are, so their builders must add these themselves. Headers
+    /// that may sign the scanner in are left out.
+    fn identification(&self, url: &Url) -> Vec<(String, String)> {
+        let _ = url;
+        Vec::new()
+    }
+
     /// Send raw request bytes over a fresh TCP connection to `url` and read
     /// HTTP responses until one completes (plus a short idle grace for any
     /// pipelined/smuggled follow-up response) or `timeout` expires. The
@@ -102,6 +111,10 @@ impl<T: AuditHttp + ?Sized> AuditHttp for Forward<'_, T> {
         request: Request,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response>> + Send + 'a>> {
         self.0.send(request)
+    }
+
+    fn identification(&self, url: &Url) -> Vec<(String, String)> {
+        self.0.identification(url)
     }
 
     fn send_raw<'a>(

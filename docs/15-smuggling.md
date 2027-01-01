@@ -46,6 +46,9 @@ for every crawled page.
 
 ### Detection approach at a high level
 
+Every probe carries the headers of `[http.headers]` that identify the scan, but
+no credentials; see [sessions](07-sessions.md).
+
 - **Timing checks (CL.TE and TE.CL):** Vane sends a probe with conflicting
   framing headers and measures whether the connection stalls without a complete
   response. To reduce false positives from unreachable or slow targets, a

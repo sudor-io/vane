@@ -293,3 +293,67 @@ async fn stalls_caused_by_a_disguised_header_are_reported_as_such() {
     assert!(detail.contains("an unknown value"), "{detail}");
     assert!(found.is_empty(), "{found:?}");
 }
+
+/// A site that gives every visitor a session and records the request heads.
+async fn recording_site() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&heads);
+    tokio::spawn(async move {
+        let mut visitors = 0;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            visitors += 1;
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                let head = text.split("\r\n\r\n").next().unwrap().to_string();
+                seen.lock().unwrap().push(head + "\r\n");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sessionid={visitors}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (base, heads)
+}
+
+#[tokio::test]
+async fn every_request_says_who_is_scanning() {
+    let (base, heads) = recording_site().await;
+    let mut cfg = intrusive_cfg();
+    cfg.http.headers.insert("X-Tester".into(), "me".into());
+    cfg.http.headers.insert("X-Api-Key".into(), "s3cret".into());
+    run_passive_scan(base.parse().unwrap(), cfg, CancellationToken::new(), |_| {})
+        .await
+        .unwrap();
+
+    let heads = heads.lock().unwrap();
+    let missing: Vec<_> = heads
+        .iter()
+        .filter(|h| !h.contains("\r\nx-tester: me\r\n"))
+        .collect();
+    assert!(missing.is_empty(), "{missing:#?}");
+    // Requests written by hand were among them, without the credential.
+    for (what, sign) in [
+        ("framing probe", "transfer-encoding: chunked"),
+        ("changed Host", "\r\nhost: vane-host-canary.test"),
+        (
+            "new visitor",
+            "accept: text/html,*/*;q=0.8\r\nconnection: close",
+        ),
+    ] {
+        let sent: Vec<_> = heads.iter().filter(|h| h.contains(sign)).collect();
+        assert!(!sent.is_empty(), "no {what} was sent");
+        assert!(sent.iter().all(|h| !h.contains("s3cret")), "{what}");
+    }
+}

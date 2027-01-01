@@ -424,8 +424,12 @@ impl ActiveCheck for HostHeaderInjection {
             // 2. The Host header itself, over a raw connection (the HTTP
             //    client always derives Host from the URL).
             let target = base.parsed().target.clone();
+            let mut who = crate::active_logic::identification_lines(ctx, &base.url);
+            if !who.to_ascii_lowercase().contains("user-agent: ") {
+                who.push_str("User-Agent: Mozilla/5.0 (compatible; vane)\r\n");
+            }
             let raw = format!(
-                "GET {target} HTTP/1.1\r\nHost: {HOST_CANARY}\r\nUser-Agent: Mozilla/5.0 (compatible; vane)\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                "GET {target} HTTP/1.1\r\nHost: {HOST_CANARY}\r\n{who}Accept: */*\r\nConnection: close\r\n\r\n"
             );
             let timeout = std::time::Duration::from_secs(10);
             if let Ok(out) = ctx
